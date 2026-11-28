@@ -196,6 +196,14 @@ if name:
         f"<string>{name}</string>{nl}\t<key>CFBundleDisplayName</key>{nl}\t<string>$(PRODUCT_NAME)</string>"
         f"{nl}\t<key>LSHasLocalizedDisplayName</key>{nl}\t<true/>",
     )])
+    # Fork: Android: launcher and app display name only (InputService's "RustDesk Input" label,
+    # applicationId and package names stay as they are).
+    patch("flutter/android/app/src/main/AndroidManifest.xml", [
+        ('android:label="RustDesk"', f'android:label="{name}"'),
+    ])
+    patch("flutter/android/app/src/main/res/values/strings.xml", [
+        ('<string name="app_name">RustDesk</string>', f'<string name="app_name">{name}</string>'),
+    ])
     if env:
         with open(env, "a", encoding="utf-8") as f:
             f.write(f"CUSTOM_APP_DISPLAY_NAME={name}\n")
