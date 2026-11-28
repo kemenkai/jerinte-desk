@@ -117,6 +117,34 @@ pub fn fallback() -> Option<ServerEntry> {
     Some(entry)
 }
 
+/// Fork: Android run as a controller only starts no server, and so never picks an entry (the
+/// server's rendezvous loop does): the app picks one once in the background when it starts. The
+/// server, when it starts later, picks again as on any other system. A change of network is
+/// picked up the next time either starts.
+#[cfg(target_os = "android")]
+pub fn pick_once_in_background() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        match hbb_common::tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => {
+                if rt.block_on(pick()).is_none() {
+                    fallback();
+                }
+            }
+            Err(err) => {
+                log::error!("[ENTRY] no runtime to pick an entry: {err}");
+                fallback();
+            }
+        }
+    });
+}
+
 /// Sets `entry` as the one in use.
 fn use_entry(entry: &ServerEntry) {
     if Config::get_server_entry().as_ref() == Some(entry) {

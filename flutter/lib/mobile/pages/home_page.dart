@@ -150,7 +150,8 @@ class HomePageState extends State<HomePage> {
         ],
       );
     }
-    return Text(bind.mainGetAppNameSync());
+    // Fork: show the custom display name rather than app-name (which stays RustDesk).
+    return Text(appDisplayName);
   }
 }
 

@@ -66,8 +66,15 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
-        crate::common::test_rendezvous_server();
-        crate::common::test_nat_type();
+        // Fork: when Android runs as a controller only, MainService / RendezvousMediator never
+        // starts, so pick an entry once in the background (network changes are picked up the next
+        // time the app starts or the server starts). Picking also tests NAT via use_entry().
+        if crate::server_entries::active() {
+            crate::server_entries::pick_once_in_background();
+        } else {
+            crate::common::test_rendezvous_server();
+            crate::common::test_nat_type();
+        }
     }
     #[cfg(target_os = "ios")]
     {
@@ -3144,11 +3151,16 @@ pub mod server_side {
         }
         #[cfg(not(debug_assertions))]
         crate::platform::android_log::initialize();
-        if let Ok(custom_client_config) = env.get_string(&custom_client_config) {
-            if !custom_client_config.is_empty() {
-                let custom_client_config: String = custom_client_config.into();
-                crate::read_custom_client(&custom_client_config);
-            }
+        // Fork: keep the built-in custom client config (as initialize() does) when MainService
+        // passes an empty or unreadable string, e.g. on boot before the UI starts.
+        let custom_client_config: String = env
+            .get_string(&custom_client_config)
+            .map(Into::into)
+            .unwrap_or_default();
+        if custom_client_config.is_empty() {
+            crate::load_custom_client();
+        } else {
+            crate::read_custom_client(&custom_client_config);
         }
         std::thread::spawn(move || start_server(true));
     }
