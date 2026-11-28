@@ -32,7 +32,11 @@ class SettingsPage extends StatefulWidget implements PageShape {
   final icon = Icon(Icons.settings);
 
   @override
-  final appBarActions = bind.isDisableSettings() ? [] : [ScanButton()];
+  // Fork: hide the QR server-config scanner when server settings are hidden too.
+  final appBarActions = bind.isDisableSettings() ||
+          bind.mainGetBuildinOption(key: kOptionHideServerSetting) == 'Y'
+      ? []
+      : [ScanButton()];
 
   @override
   State<SettingsPage> createState() => _SettingsState();
@@ -1059,18 +1063,23 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         SettingsSection(
           title: Text(translate("About")),
           tiles: [
+            // Fork: a custom client links to neither rustdesk.com page.
             SettingsTile(
-                onPressed: (context) async {
-                  await launchUrl(Uri.parse(url));
-                },
+                onPressed: bind.isCustomClient()
+                    ? null
+                    : (context) async {
+                        await launchUrl(Uri.parse(url));
+                      },
                 title: Text(translate("Version: ") + version),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text('rustdesk.com',
-                      style: TextStyle(
-                        decoration: TextDecoration.underline,
-                      )),
-                ),
+                value: bind.isCustomClient()
+                    ? null
+                    : Padding(
+                        padding: EdgeInsets.symmetric(vertical: 8),
+                        child: Text('rustdesk.com',
+                            style: TextStyle(
+                              decoration: TextDecoration.underline,
+                            )),
+                      ),
                 leading: Icon(Icons.info)),
             SettingsTile(
                 title: Text(translate("Build Date")),
@@ -1096,12 +1105,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   child: Text(_myId),
                 ),
                 leading: Icon(Icons.perm_identity)),
-            SettingsTile(
-              title: Text(translate("Privacy Statement")),
-              onPressed: (context) =>
-                  launchUrlString('https://rustdesk.com/privacy.html'),
-              leading: Icon(Icons.privacy_tip),
-            )
+            if (!bind.isCustomClient())
+              SettingsTile(
+                title: Text(translate("Privacy Statement")),
+                onPressed: (context) =>
+                    launchUrlString('https://rustdesk.com/privacy.html'),
+                leading: Icon(Icons.privacy_tip),
+              )
           ],
         ),
       ],
