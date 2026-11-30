@@ -70,10 +70,15 @@ class ChannelInfo {
         stun = _map(m['stun']) == null ? null : StunInfo(_map(m['stun'])!),
         ice = _map(m['ice']) == null ? null : IceInfo(_map(m['ice'])!);
 
-  String? get address {
+  /// The host as shown: an IPv6 address has colons of its own, and is put in brackets.
+  String? get shownHost {
     if (host == null) return null;
-    // An IPv6 address has colons of its own.
-    final h = host!.contains(':') && !host!.startsWith('[') ? '[$host]' : host!;
+    return host!.contains(':') && !host!.startsWith('[') ? '[$host]' : host!;
+  }
+
+  String? get address {
+    final h = shownHost;
+    if (h == null) return null;
     return port == null ? h : '$h:$port';
   }
 }
@@ -316,12 +321,20 @@ class ChannelRow extends StatelessWidget {
             ),
           ],
           const SizedBox(width: 6),
+          // A long host is cut short, never the port: the port is what one looks for.
           Expanded(
               flex: 4,
-              child: Text(c.address ?? '',
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  style: const TextStyle(color: _kText, fontSize: 10))),
+              child: Row(children: [
+                Flexible(
+                    child: Text(c.shownHost ?? '',
+                        overflow: TextOverflow.ellipsis,
+                        maxLines: 1,
+                        style: const TextStyle(color: _kText, fontSize: 10))),
+                if (c.shownHost != null && c.port != null)
+                  Text(':${c.port}',
+                      maxLines: 1,
+                      style: const TextStyle(color: _kText, fontSize: 10)),
+              ])),
         ]),
         Padding(
           padding: const EdgeInsets.only(left: 12),

@@ -307,6 +307,22 @@ void main() {
       await pump(tester, 400, snapshot: snap, expanded: true);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('a long host is cut short, not its port', (tester) async {
+      final snap = parseChannelSnapshot({
+        'channels': [
+          for (final id in ids)
+            channel(id, 'reachable', extra: {
+              'host': 'a-very-long-host-name-of-some-office.example.com',
+              'port': 8443,
+            })
+        ]
+      });
+      await pump(tester, 400, snapshot: snap, expanded: true);
+      expect(tester.takeException(), isNull);
+      // Every server row shows its port whole, as a text of its own.
+      expect(find.text(':8443'), findsWidgets);
+    });
   });
 
   group('the app in the background', () {
