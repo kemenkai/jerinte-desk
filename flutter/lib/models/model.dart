@@ -3970,11 +3970,22 @@ class QualityMonitorModel with ChangeNotifier {
   // the FFI.
   final String Function(String key) _getOption;
   final void Function(String key, String value) _setOption;
+  // And the session's, for the same reason.
+  final Future<bool?> Function(SessionID) _getShow;
+  final void Function(SessionID, String name, String value) _setSessionOption;
 
   QualityMonitorModel(this.parent,
       {String Function(String key)? getOption,
-      void Function(String key, String value)? setOption})
-      : _getOption = getOption ?? ((k) => bind.mainGetLocalOption(key: k)),
+      void Function(String key, String value)? setOption,
+      Future<bool?> Function(SessionID)? getShow,
+      void Function(SessionID, String name, String value)? setSessionOption})
+      : _getShow = getShow ??
+            ((id) => bind.sessionGetToggleOption(
+                sessionId: id, arg: 'show-quality-monitor')),
+        _setSessionOption = setSessionOption ??
+            ((id, n, v) =>
+                bind.sessionPeerOption(sessionId: id, name: n, value: v)),
+        _getOption = getOption ?? ((k) => bind.mainGetLocalOption(key: k)),
         _setOption = setOption ??
             ((k, v) => bind.mainSetLocalOption(key: k, value: v));
   var _show = false;
@@ -3982,6 +3993,8 @@ class QualityMonitorModel with ChangeNotifier {
   ChannelSnapshot? _channels;
   // True while the app in the background has told the session to stop probing.
   bool _probeSuspended = false;
+  // The app is not in the foreground, as the last onAppVisibility said.
+  bool _background = false;
   final _data = QualityMonitorData();
 
   bool get show => _show;
@@ -4006,17 +4019,35 @@ class QualityMonitorModel with ChangeNotifier {
     notifyListeners();
   }
 
-  /// A phone's app in the background must not keep probing: tell the session, only while the
-  /// monitor is shown, and only to undo what was told.
+  /// A phone's app in the background must not keep probing: tell the session (whether or not
+  /// the monitor is shown yet, it costs nothing then), and undo only what was told.
   void onAppVisibility(SessionID sessionId, bool visible) {
+    _background = !visible;
     if (visible == !_probeSuspended) return;
-    if (!visible && !_show) return;
+    _sendVisible(sessionId, visible);
+  }
+
+  void _sendVisible(SessionID sessionId, bool visible) {
     _probeSuspended = !visible;
     // Not saved: the session takes this option for itself (src/ui_session_interface.rs).
-    bind.sessionPeerOption(
-        sessionId: sessionId,
-        name: 'quality-monitor-visible',
-        value: visible ? 'Y' : 'N');
+    _setSessionOption(
+        sessionId, 'quality-monitor-visible', visible ? 'Y' : 'N');
+  }
+
+  /// A new session on the same model (the phone has one): nothing of the last one stays.
+  void reset() {
+    _show = false;
+    _channels = null;
+    _probeSuspended = false;
+    _background = false;
+    _data
+      ..speed = null
+      ..fps = null
+      ..delay = null
+      ..targetBitrate = null
+      ..codecFormat = null
+      ..chroma = null;
+    notifyListeners();
   }
 
   // Only a WebRTC session on the web names its transport here: web has no
@@ -4032,13 +4063,13 @@ class QualityMonitorModel with ChangeNotifier {
   }
 
   checkShowQualityMonitor(SessionID sessionId) async {
-    final show = await bind.sessionGetToggleOption(
-            sessionId: sessionId, arg: 'show-quality-monitor') ==
-        true;
+    final show = await _getShow(sessionId) == true;
     if (_show != show) {
       _show = show;
       notifyListeners();
     }
+    // The session may have been told nothing yet, when the app went to the background first.
+    if (_background) _sendVisible(sessionId, false);
   }
 
   updateQualityStatus(Map<String, dynamic> evt) {
@@ -4494,6 +4525,7 @@ class FFI {
       platformFFI.clearVideoFrameCallback();
     }
     chatModel.close();
+    qualityMonitorModel.reset();
     // Close all terminal models
     for (final model in _terminalModels.values) {
       model.dispose();

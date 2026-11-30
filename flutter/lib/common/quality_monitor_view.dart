@@ -43,12 +43,10 @@ class StunInfo {
 }
 
 class IceInfo {
-  final String? state, localAddr, remoteAddr;
+  final String? state;
   final bool? relayed;
   IceInfo(Map<String, dynamic> m)
       : state = _str(m['state']),
-        localAddr = _str(m['local_addr']),
-        remoteAddr = _str(m['remote_addr']),
         relayed = m['relayed'] is bool ? m['relayed'] as bool : null;
 }
 
@@ -74,7 +72,9 @@ class ChannelInfo {
 
   String? get address {
     if (host == null) return null;
-    return port == null ? host : '$host:$port';
+    // An IPv6 address has colons of its own.
+    final h = host!.contains(':') && !host!.startsWith('[') ? '[$host]' : host!;
+    return port == null ? h : '$h:$port';
   }
 }
 
@@ -148,12 +148,20 @@ const _states = {
   kQmDisabled: 'Disabled',
   kQmChecking: 'Checking',
 };
-const _details = {
+/// The codes src/channel_monitor.rs gives as `detail`; any other text is an error to show as is.
+const kChannelDetailCodes = {
   'udp_probe_unsupported': 'UDP cannot be probed',
+  'udp_nat_timeout': 'UDP NAT test timed out',
   'not_used': 'Not used in this session',
+  'lost_race': 'Not used (another channel connected first)',
+  'udp_punch_not_used': 'UDP hole punching not used',
+  'not_configured': 'Not configured',
+  'public_api': 'Public API address, not probed',
   'disabled_by_option': 'Turned off by an option',
   'force_relay': 'Relay is forced',
-  'proxy': 'Not probed through a proxy',
+  'proxy': 'Disabled because a proxy is set',
+  'timeout': 'Timed out',
+  'http_5xx': 'Server error (HTTP 5xx)',
 };
 
 String channelName(String id, Translate tr) =>
@@ -169,7 +177,7 @@ String channelStateText(String? state, Translate tr) =>
 String channelDetailText(String? detail, Translate tr) =>
     detail == null
         ? ''
-        : (_details.containsKey(detail) ? tr(_details[detail]!) : detail);
+        : (kChannelDetailCodes.containsKey(detail) ? tr(kChannelDetailCodes[detail]!) : detail);
 
 Color channelColor(String? state) {
   switch (state) {
@@ -261,10 +269,9 @@ class ChannelRow extends StatelessWidget {
     final iceLine = ice == null
         ? ''
         : [
-            if (ice.state != null) 'ICE ${ice.state}',
+            if (ice.state != null) 'ICE ${channelStateText(ice.state, tr)}',
             if (ice.relayed != null)
               tr(ice.relayed! ? 'Relayed' : 'Direct connection'),
-            if (ice.remoteAddr != null) ice.remoteAddr!,
           ].join(' · ');
     final stun = c.stun;
     final stunLine = stun == null
@@ -286,20 +293,31 @@ class ChannelRow extends StatelessWidget {
         Row(crossAxisAlignment: CrossAxisAlignment.center, children: [
           ChannelDot(c.state),
           const SizedBox(width: 4),
-          Text(channelName(c.id, tr),
-              style: const TextStyle(color: Colors.white, fontSize: 11)),
+          Flexible(
+              flex: 3,
+              child: Text(channelName(c.id, tr),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: Colors.white, fontSize: 11))),
           if (c.entry != null) ...[
             const SizedBox(width: 4),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              decoration: BoxDecoration(
-                  border: Border.all(color: _kDim),
-                  borderRadius: BorderRadius.circular(3)),
-              child: _small(entryText(c.entry, tr)),
+            Flexible(
+              flex: 2,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                decoration: BoxDecoration(
+                    border: Border.all(color: _kDim),
+                    borderRadius: BorderRadius.circular(3)),
+                child: Text(entryText(c.entry, tr),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: _kDim, fontSize: 10)),
+              ),
             ),
           ],
           const SizedBox(width: 6),
           Expanded(
+              flex: 4,
               child: Text(c.address ?? '',
                   overflow: TextOverflow.ellipsis,
                   maxLines: 1,
@@ -324,6 +342,15 @@ class ChannelRow extends StatelessWidget {
       ]),
     );
   }
+}
+
+/// The largest the monitor may be in the space it is given (the page, or its safe area): 420 wide
+/// at most when expanded, 260 collapsed, and always a margin left; three quarters of the height,
+/// the rows scrolling in it.
+Size qualityMonitorMaxSize(Size available, {required bool expanded}) {
+  final w = (available.width - 24).clamp(0.0, expanded ? 420.0 : 260.0);
+  final h = (available.height * 0.75).clamp(0.0, double.infinity);
+  return Size(w.toDouble(), h.toDouble());
 }
 
 /// The monitor's panel: [metrics] (the speed, fps and the rest, as they were), then the channel
@@ -373,7 +400,7 @@ class QualityMonitorPanel extends StatelessWidget {
       child: Container(
         constraints: BoxConstraints(maxWidth: maxWidth, maxHeight: maxHeight),
         padding: const EdgeInsets.all(8),
-        color: background ?? const Color(0x96000000),
+        color: background ?? const Color(0xCC1E1E1E),
         child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,

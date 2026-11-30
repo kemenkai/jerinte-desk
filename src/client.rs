@@ -843,12 +843,17 @@ impl Client {
         debug_assert!(!servers.contains(&rendezvous_server));
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
+        if socket.is_ok() {
+            crate::channel_monitor::note_rendezvous(&interface.get_lch(), &rendezvous_server, rtt);
+        }
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
             for server in servers {
                 let server = check_port(server, RENDEZVOUS_PORT);
+                let attempt = Instant::now();
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
+                    crate::channel_monitor::note_rendezvous(&interface.get_lch(), &server, attempt.elapsed());
                     rendezvous_server = server;
                     break;
                 }
@@ -859,7 +864,6 @@ impl Client {
         }
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
-        crate::channel_monitor::note_rendezvous(&interface.get_lch(), &rendezvous_server, rtt);
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -940,8 +944,11 @@ impl Client {
             .take()
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
+        let udp_tested = udp.1.is_some();
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
-        crate::channel_monitor::note_udp_nat(&interface.get_lch(), udp_nat_port);
+        if udp_tested {
+            crate::channel_monitor::note_udp_nat(&interface.get_lch(), udp_nat_port);
+        }
         let webrtc_sdp_offer = webrtc_offerer
             .as_ref()
             .and_then(|g| g.stream())
@@ -1084,15 +1091,22 @@ impl Client {
                             rr.relay_server
                         );
                         start = Instant::now();
+                        let lch = interface.get_lch();
                         let mut connect_futures = Vec::new();
                         if let Some(s) = ipv6.0 {
                             let addr = AddrMangle::decode(&rr.socket_addr_v6);
                             if addr.port() > 0 {
                                 if s.connect(addr).await.is_ok() {
+                                    let (lch, started) = (lch.clone(), start);
+                                    crate::channel_monitor::note_tried(&lch, crate::channel_monitor::Tried { ipv6: true, ..Default::default() });
                                     connect_futures.push(
                                         async move {
-                                            let (conn, kcp, typ) =
-                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await?;
+                                            let (conn, kcp, typ) = crate::channel_monitor::track(
+                                                &lch,
+                                                crate::channel_monitor::BranchId::Ipv6,
+                                                udp_nat_connect(s, "IPv6", CONNECT_TIMEOUT).await,
+                                                || started.elapsed(),
+                                            )?;
                                             Ok((conn, kcp, typ, true))
                                         }
                                         .boxed(),
@@ -1153,6 +1167,7 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        crate::channel_monitor::note_relay(&lch, &relay_server_rr);
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1181,8 +1196,15 @@ impl Client {
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
+                            let (lch, started) = (lch.clone(), start);
+                            crate::channel_monitor::note_tried(&lch, crate::channel_monitor::Tried { webrtc: true, ..Default::default() });
                             let webrtc_fut = async move {
-                                raced.wait_connected(CONNECT_TIMEOUT).await?;
+                                crate::channel_monitor::track(
+                                    &lch,
+                                    crate::channel_monitor::BranchId::Webrtc,
+                                    raced.wait_connected(CONNECT_TIMEOUT).await,
+                                    || started.elapsed(),
+                                )?;
                                 // Resolve relayed-ness here, not from the label: WebRTC is only a
                                 // P2P path when ICE nominated a non-TURN pair, and the race has to
                                 // know which it got. Committing a TURN pair as if it were direct
@@ -1222,6 +1244,7 @@ impl Client {
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
                         let (mut conn, kcp, mut typ, mut direct) = race_result?;
+                        crate::channel_monitor::note_won(&lch, typ);
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let pk = match Self::secure_connection(
@@ -1243,6 +1266,7 @@ impl Client {
                                     "WebRTC secure handshake failed ({}), falling back to relay",
                                     e
                                 );
+                                crate::channel_monitor::note_failed_after_win(&lch, typ, &e, start.elapsed());
                                 drop(webrtc_guard.take());
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
@@ -1455,6 +1479,7 @@ impl Client {
         // awaits below, the relay override, or a secure_connection failure — closes its pc via the
         // guard's drop. Disarmed only once WebRTC is the confirmed winning, secured transport.
         let mut webrtc_guard = webrtc_offerer.map(OffererGuard::new);
+        let lch = interface.get_lch();
         let direct_failures = interface.get_lch().read().unwrap().direct_failures;
         let mut connect_timeout = 0;
         const MIN: u64 = 1000;
@@ -1504,35 +1529,52 @@ impl Client {
             ipv6: udp_socket_v6.is_some(),
             webrtc: webrtc_guard.is_some(),
         };
+        crate::channel_monitor::note_peer(&lch, peer, tried);
         let mut direct_futures = Vec::new();
         if allow_tcp_punch || lan_over_ws {
             // The LAN leg over ws binds no address: there is no punch to reuse a port for, the
             // rendezvous socket's being that of its connection through the ws server.
             let bind = if lan_over_ws { None } else { Some(local_addr) };
             let fut = connect_tcp_local(peer, bind, connect_timeout);
+            let lch = lch.clone();
             direct_futures.push(
                 async move {
-                    let conn = fut.await?;
+                    let conn = crate::channel_monitor::track(
+                        &lch,
+                        crate::channel_monitor::BranchId::Tcp,
+                        fut.await,
+                        || start.elapsed(),
+                    )?;
                     Ok((conn, None, "TCP", true))
                 }
                 .boxed(),
             );
         }
         if let Some(udp_socket_nat) = udp_socket_nat {
+            let lch = lch.clone();
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await?;
+                    let (conn, kcp, typ) = crate::channel_monitor::track(
+                        &lch,
+                        crate::channel_monitor::BranchId::Udp,
+                        udp_nat_connect(udp_socket_nat, "UDP", connect_timeout).await,
+                        || start.elapsed(),
+                    )?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
             );
         }
         if let Some(udp_socket_v6) = udp_socket_v6 {
+            let lch = lch.clone();
             direct_futures.push(
                 async move {
-                    let (conn, kcp, typ) =
-                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await?;
+                    let (conn, kcp, typ) = crate::channel_monitor::track(
+                        &lch,
+                        crate::channel_monitor::BranchId::Ipv6,
+                        udp_nat_connect(udp_socket_v6, "IPv6", connect_timeout).await,
+                        || start.elapsed(),
+                    )?;
                     Ok((conn, kcp, typ, true))
                 }
                 .boxed(),
@@ -1551,8 +1593,14 @@ impl Client {
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
                 let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
+                let lch = lch.clone();
                 async move {
-                    raced.wait_connected(webrtc_timeout).await?;
+                    crate::channel_monitor::track(
+                        &lch,
+                        crate::channel_monitor::BranchId::Webrtc,
+                        raced.wait_connected(webrtc_timeout).await,
+                        || start.elapsed(),
+                    )?;
                     // Resolve the pair here: a TURN win is relayed, not direct, and must be held
                     // behind still-racing direct attempts rather than committed as P2P.
                     let relayed = raced.is_relayed().await.unwrap_or(true);
@@ -1577,8 +1625,9 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let outcome = direct_result.as_ref().map(|r| r.2).map_err(|e| e.to_string());
-        crate::channel_monitor::note_direct_race(&interface.get_lch(), peer, tried, outcome, start.elapsed());
+        if let Ok(won) = &direct_result {
+            crate::channel_monitor::note_won(&lch, won.2);
+        }
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
@@ -1617,6 +1666,7 @@ impl Client {
                 }
                 typ = "Relay";
                 direct = false;
+                crate::channel_monitor::note_relay(&lch, relay_server);
             } else {
                 bail!("Failed to make direct connection to remote desktop");
             }
@@ -1644,6 +1694,7 @@ impl Client {
                 // something on the way can complete at the TCP level without being the peer: a
                 // TUN proxy answering for the address, or another host with the same LAN address.
                 log::warn!("{} secure handshake failed ({}), falling back to relay", typ, e);
+                crate::channel_monitor::note_failed_after_win(&lch, typ, &e, start.elapsed());
                 drop(webrtc_guard.take());
                 match Self::request_relay(
                     peer_id,
@@ -1665,6 +1716,7 @@ impl Client {
                                 conn = relay_conn;
                                 typ = "Relay";
                                 direct = false;
+                                crate::channel_monitor::note_relay(&lch, relay_server);
                                 pk
                             }
                             Err(e) => {
