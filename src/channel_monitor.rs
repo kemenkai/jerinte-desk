@@ -499,6 +499,9 @@ pub struct BranchRecord {
     pub won: bool,
     pub failure: Option<String>,
     pub ms: Option<u64>,
+    /// Fork: why a branch that could have run was not started (a detail code), e.g. the UDP leg
+    /// without a NAT test answer.
+    pub skipped: Option<&'static str>,
 }
 
 /// The UDP NAT test the ID server is asked in, as it went.
@@ -564,6 +567,13 @@ impl SessionChannelRecord {
         }
     }
 
+    fn skipped(&mut self, id: BranchId, reason: &'static str) {
+        let b = &mut self.branches[id.index()];
+        if !b.tried {
+            b.skipped = Some(reason);
+        }
+    }
+
     fn udp_nat(&mut self, answered_port: u16) {
         self.udp_nat = match (self.udp_nat, answered_port) {
             (_, p) if p > 0 => UdpNat::Answered(p),
@@ -611,6 +621,11 @@ pub fn note_peer(lc: &RwLock<LoginConfigHandler>, peer: SocketAddr, tried: Tried
         r.peer = Some(peer);
         r.tried(tried);
     });
+}
+
+/// Fork: the branch `id` was not started, for the reason `reason` (a detail code).
+pub fn note_skipped(lc: &RwLock<LoginConfigHandler>, id: BranchId, reason: &'static str) {
+    with_record(lc, |r| r.skipped(id, reason));
 }
 
 pub fn note_tried(lc: &RwLock<LoginConfigHandler>, tried: Tried) {
@@ -832,7 +847,10 @@ fn peer_item(
             item.source = "config";
             item.detail(reason)
         }
-        None => item.detail("not_used"),
+        None => match branches.iter().find_map(|b| rec.branch(*b).skipped) {
+            Some(reason) => item.detail(reason),
+            None => item.detail("not_used"),
+        },
     }
 }
 
@@ -1997,6 +2015,20 @@ mod tests {
         );
         assert_eq!(item(&s, ChannelId::Kcp).detail.as_deref(), Some("udp_punch_not_used"));
         assert_eq!(item(&s, ChannelId::Webrtc).detail.as_deref(), Some("not_used"));
+
+        // The UDP leg was not started: its reason is the row's detail; a start overrides it.
+        let mut v = lost_view("Relay");
+        v.record.skipped(BranchId::Udp, "symmetric_nat");
+        let s = snapshot(&targets, &probes, &v);
+        let u = item(&s, ChannelId::UdpPunch);
+        assert_eq!((u.state, u.detail.as_deref()), (ChannelState::NotTried, Some("symmetric_nat")));
+        v.record.failed(BranchId::Udp, "refused by server".to_owned(), Duration::from_millis(30));
+        let s = snapshot(&targets, &probes, &v);
+        let u = item(&s, ChannelId::UdpPunch);
+        assert_eq!(
+            (u.state, u.detail.as_deref()),
+            (ChannelState::Unreachable, Some("refused by server"))
+        );
 
         // Won over UDP: the punch and KCP in use, KCP before any switch.
         let mut v = view("UDP", true);

@@ -175,6 +175,14 @@ impl PunchPool {
     }
 }
 
+/// Fork: whether the WebRTC answer is returned over the encrypted TCP channel instead of by the
+/// UDP punch reply. True with an offer when there is no UDP port to punch, or when there is one
+/// but also an answer to carry (plain UDP must not carry it, and hbbs takes one reply per
+/// request). Without an answer the UDP punch goes ahead as it always did.
+fn answer_goes_over_tcp(has_offer: bool, udp_port: i32, has_answer: bool) -> bool {
+    has_offer && (udp_port <= 0 || has_answer)
+}
+
 /// One of a pool's places, given back on drop.
 pub(crate) struct PunchSlot(&'static PunchPool);
 
@@ -1227,7 +1235,14 @@ impl RendezvousMediator {
             || Config::get_nat_type() == NatType::SYMMETRIC as i32
             || relay
             || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
-        let punch_udp = !relay_v4 && ph.udp_port > 0;
+        // Fork: decided before any UDP place is taken, so a request whose answer goes over TCP
+        // (and therefore never punches UDP) neither holds a v4 place nor costs its v6 punch one.
+        let answer_over_tcp = answer_goes_over_tcp(
+            !ph.webrtc_sdp_offer.is_empty(),
+            ph.udp_port,
+            !webrtc_sdp_answer.is_empty(),
+        );
+        let punch_udp = !relay_v4 && ph.udp_port > 0 && !answer_over_tcp;
         let punch_tcp = !relay_v4 && ph.udp_port <= 0 && ph.webrtc_sdp_offer.is_empty();
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
@@ -1289,24 +1304,44 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
-        if ph.udp_port > 0 {
-            peer_addr.set_port(ph.udp_port as u16);
-            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
-                .await?;
-            return Ok(());
-        }
-        if !ph.webrtc_sdp_offer.is_empty() {
+        // Fork: an answer is never put in the UDP PunchHoleSent: the mediator channel is plain
+        // UDP and carries no `secure_tcp_required` guarantee. With an answer to return, the
+        // reply goes over the encrypted TCP channel, which hbbs forwards as the one response to
+        // the controller (it takes a single PunchHoleSent per request), so the UDP punch is
+        // not made for this request and ICE carries the direct path. If that channel cannot be
+        // secured, a UDP punch without the answer is still better than nothing.
+        if answer_over_tcp {
+            let mut msg_out = Message::new();
+            msg_out.set_punch_hole_sent(msg_punch.clone());
             // Return the answer over its own short-lived TCP connection rather than the mediator
             // channel: that channel is UDP by default, and hbbs applies UDP-punch semantics
             // (source-address observation) to a PunchHoleSent that arrives on it. No TCP punch
             // is made — the controller keeps its request socket for trickled ICE.
-            let mut msg_out = Message::new();
-            msg_out.set_punch_hole_sent(msg_punch);
-            let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
-            // The answer goes out only on a channel that is actually encrypted; otherwise this
-            // WebRTC attempt is abandoned and the controller falls back to its other transports.
-            crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
-            socket.send(&msg_out).await?;
+            let sent = async {
+                let mut socket = connect_tcp(&*self.host, CONNECT_TIMEOUT).await?;
+                // The answer goes out only on a channel that is actually encrypted; otherwise
+                // this WebRTC attempt is abandoned and the controller falls back to its other
+                // transports.
+                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+                socket.send(&msg_out).await
+            }
+            .await;
+            match sent {
+                Ok(()) => return Ok(()),
+                Err(err) if ph.udp_port > 0 => {
+                    log::warn!("WebRTC answer not sent over TCP ({err}), UDP punch without it");
+                    peer_addr.set_port(ph.udp_port as u16);
+                    return self
+                        .punch_udp_hole(peer_addr, server, msg_punch, meta, UDP_PUNCHES.take())
+                        .await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        if ph.udp_port > 0 {
+            peer_addr.set_port(ph.udp_port as u16);
+            self.punch_udp_hole(peer_addr, server, msg_punch, meta, slot_udp)
+                .await?;
             return Ok(());
         }
         log::debug!("Punch tcp hole to {:?}", peer_addr);
@@ -1346,16 +1381,19 @@ impl RendezvousMediator {
         &self,
         peer_addr: SocketAddr,
         server: ServerPtr,
-        msg_punch: PunchHoleSent,
+        mut msg_punch: PunchHoleSent,
         meta: ConnectionMeta,
         slot: Option<PunchSlot>,
     ) -> ResultType<()> {
+        // Fork: this datagram is plain UDP; the SDP answer travels only over the encrypted TCP
+        // channel (see the caller), never here.
+        msg_punch.webrtc_sdp_answer.clear();
         let mut msg_out = Message::new();
         msg_out.set_punch_hole_sent(msg_punch);
         let (socket, addr) = new_direct_udp_for(&self.host).await?;
         let data = msg_out.write_to_bytes()?;
         socket.send_to(&data, addr).await?;
-        // The reply is out, and with it the answer and the v6 address: declined is the listen
+        // The reply is out, and with it the v6 address: declined is the listen
         // alone, and the socket goes at once - a declined request is not worth one kept for its
         // resends, and the controller re-asks on its own. Its v4 attempt at a mapping that no
         // longer answers fails on its own while its other transports go on.
@@ -2037,7 +2075,7 @@ mod tests {
             .unwrap();
         let sent = RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
         let sent = sent.punch_hole_sent();
-        assert_eq!(sent.webrtc_sdp_answer, "answer");
+        assert!(sent.webrtc_sdp_answer.is_empty(), "the answer must not go in plain UDP");
         assert_eq!(&sent.socket_addr_v6[..], b"v6");
     }
 
@@ -2060,6 +2098,29 @@ mod tests {
             queued.push(candidate);
         }
         assert_eq!(queued, vec!["host".to_owned(), "relay".to_owned()]);
+    }
+
+    #[test]
+    fn answer_route_and_udp_slot_order() {
+        // (offer, udp_port, answer) -> over TCP
+        for (offer, port, answer, tcp) in [
+            (false, 0, false, false),
+            (false, 5000, false, false),
+            (true, 0, true, true),
+            (true, 0, false, true),
+            (true, 5000, true, true),
+            // no answer to protect: the UDP punch keeps its reply
+            (true, 5000, false, false),
+        ] {
+            assert_eq!(super::answer_goes_over_tcp(offer, port, answer), tcp, "{offer} {port} {answer}");
+        }
+        // With one place left, a request not punching UDP v4 leaves it to its v6 punch.
+        static POOL: super::PunchPool = super::PunchPool::new(1);
+        let (v4, v6) = POOL.take_pair(false, true);
+        assert!(v4.is_none() && v6.is_some());
+        drop(v6);
+        let (v4, v6) = POOL.take_pair(true, true);
+        assert!(v4.is_some() && v6.is_none());
     }
 
     #[test]
@@ -2124,6 +2185,30 @@ mod tests {
             m.register_pk()
                 .unknown_fields()
                 .get(crate::REGISTER_PK_WS_LAN_DIRECT),
+            Some(UnknownValueRef::Varint(1))
+        );
+    }
+
+    // The "direct only" declaration of the UDP leg is an unknown field of the request: it has to
+    // reach the wire as the varint 1 under 1002, and a request without it carries nothing.
+    #[test]
+    fn test_punch_request_direct_only_reaches_the_wire() {
+        use hbb_common::protobuf::UnknownValueRef;
+        let plain = hbb_common::rendezvous_proto::PunchHoleRequest::default();
+        assert!(plain.unknown_fields().get(1002).is_none());
+        let mut req = hbb_common::rendezvous_proto::PunchHoleRequest {
+            id: "123456789".to_owned(),
+            ..Default::default()
+        };
+        crate::mark_punch_direct_only(&mut req);
+        let mut m = RendezvousMessage::new();
+        m.set_punch_hole_request(req);
+        let m = RendezvousMessage::parse_from_bytes(&m.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(crate::PUNCH_HOLE_REQUEST_DIRECT_ONLY, 1002);
+        assert_eq!(
+            m.punch_hole_request()
+                .unknown_fields()
+                .get(crate::PUNCH_HOLE_REQUEST_DIRECT_ONLY),
             Some(UnknownValueRef::Varint(1))
         );
     }

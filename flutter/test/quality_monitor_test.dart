@@ -238,6 +238,7 @@ void main() {
       const emitted = [
         'udp_probe_unsupported',
         'udp_nat_timeout',
+        'symmetric_nat',
         'not_used',
         'lost_race',
         'udp_punch_not_used',

@@ -368,6 +368,161 @@ fn tcp_punch_allowed() -> bool {
             || crate::get_webrtc_enabled())
 }
 
+/// Fork: which request legs a connection runs and what each carries. Every leg is its own
+/// rendezvous request, because hbbs takes one `PunchHoleSent` per request: a UDP port beside a
+/// WebRTC offer would never be punched (the controlled side answers the offer over encrypted TCP),
+/// and an old controlled side would answer both over plain UDP, SDP included.
+/// - preferred: the WebRTC offer (and v6), never a `udp_port`;
+/// - tcp: a pure TCP punch, exactly as without UDP;
+/// - udp: `udp_port` without an offer, direct only, started only once the UDP NAT test has
+///   answered, and never from a symmetric NAT (its mapping is useless to the peer).
+/// Without an offer the preferred leg carries the `udp_port` itself, as it always did.
+#[derive(Debug, PartialEq, Eq)]
+struct LegPlan {
+    /// Start the UDP NAT test.
+    run_udp_test: bool,
+    /// Start the pure TCP punch leg.
+    tcp_leg: bool,
+    /// Start the UDP leg (once the test answered).
+    udp_leg: bool,
+    /// The preferred leg carries the NAT test and its port (no offer to keep it apart from).
+    udp_on_preferred: bool,
+}
+
+fn plan_legs(
+    force_relay: bool,
+    udp_enabled: bool,
+    offered: bool,
+    tcp_allowed: bool,
+    symmetric_nat: bool,
+) -> LegPlan {
+    if force_relay {
+        return LegPlan {
+            run_udp_test: false,
+            tcp_leg: false,
+            udp_leg: false,
+            udp_on_preferred: false,
+        };
+    }
+    let udp_leg = udp_enabled && offered && !symmetric_nat;
+    let udp_on_preferred = udp_enabled && !offered;
+    LegPlan {
+        run_udp_test: udp_leg || udp_on_preferred,
+        tcp_leg: tcp_allowed && (udp_enabled || offered),
+        udp_leg,
+        udp_on_preferred,
+    }
+}
+
+/// Fork: whether a punch answer is one the UDP leg can use.
+fn udp_answer_usable(is_udp: bool, is_local: bool) -> bool {
+    is_udp && !is_local
+}
+
+/// Fork: the UDP leg's own failure. It is internal noise (no NAT answer, no UDP route, deadline),
+/// so it is never the error a connection reports.
+#[derive(Debug)]
+struct UdpLegFailed(String);
+
+impl std::fmt::Display for UdpLegFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UDP leg failed: {}", self.0)
+    }
+}
+
+impl std::error::Error for UdpLegFailed {}
+
+/// Fork: the error to report when the race ended on the UDP leg's: the preferred (WebRTC) leg's,
+/// else the TCP leg's.
+fn pick_leg_error(
+    preferred: Option<String>,
+    tcp: Option<String>,
+) -> hbb_common::anyhow::Error {
+    match preferred.or(tcp) {
+        Some(msg) => anyhow!(msg),
+        None => anyhow!("Failed to make direct connection to remote desktop"),
+    }
+}
+
+/// Fork: the legs of one connection raced, errors kept apart. A failing UDP leg is never the
+/// error returned (the UI matches the others' text, e.g. "Remote desktop is offline", exactly).
+/// With `webrtc` the preferred leg races the others under the prefer-WebRTC window, else all
+/// legs go to `select_ok`.
+async fn race_legs<'a, T: 'a>(
+    preferred: BoxFuture<'a, ResultType<T>>,
+    webrtc: bool,
+    tcp: Option<BoxFuture<'a, ResultType<T>>>,
+    udp: Option<BoxFuture<'a, ResultType<T>>>,
+    window_ms: u64,
+    is_p2p: impl Fn(&T) -> bool,
+) -> ResultType<T> {
+    let preferred_err = Arc::new(Mutex::new(None::<String>));
+    let tcp_err = Arc::new(Mutex::new(None::<String>));
+    fn record<'a, T: 'a>(
+        fut: BoxFuture<'a, ResultType<T>>,
+        slot: Arc<Mutex<Option<String>>>,
+    ) -> BoxFuture<'a, ResultType<T>> {
+        async move {
+            fut.await.map_err(|e| {
+                *slot.lock().unwrap() = Some(e.to_string());
+                e
+            })
+        }
+        .boxed()
+    }
+    let preferred = record(preferred, preferred_err.clone());
+    let mut others = Vec::new();
+    if let Some(tcp) = tcp {
+        others.push(record(tcp, tcp_err.clone()));
+    }
+    if let Some(udp) = udp {
+        others.push(
+            async move {
+                udp.await.map_err(|e| {
+                    log::debug!("{e}");
+                    anyhow!(UdpLegFailed(e.to_string()))
+                })
+            }
+            .boxed(),
+        );
+    }
+    let res = if webrtc {
+        race_transports_prefer_webrtc(preferred, others, window_ms, is_p2p).await
+    } else {
+        others.push(preferred);
+        select_ok(others).await.map(|c| c.0)
+    };
+    match res {
+        Err(e) if e.is::<UdpLegFailed>() => {
+            let p = preferred_err.lock().unwrap().take();
+            let t = tcp_err.lock().unwrap().take();
+            Err(pick_leg_error(p, t))
+        }
+        r => r,
+    }
+}
+
+const UDP_UNANSWERED: &str = "UDP NAT test unanswered, no UDP leg";
+
+/// Fork: the quality monitor's detail code for a UDP leg that could have run but was not started
+/// (`wanted`: UDP and WebRTC on, no forced relay). The symmetric NAT comes first: it is the
+/// standing reason, the remembered silence of the server the passing one.
+fn udp_skip_reason(wanted: bool, symmetric: bool, remembered_unanswered: bool) -> Option<&'static str> {
+    if !wanted {
+        None
+    } else if symmetric {
+        Some("symmetric_nat")
+    } else if remembered_unanswered {
+        Some("udp_nat_timeout")
+    } else {
+        None
+    }
+}
+
+/// Fork: the hard deadline of the UDP leg from its start, its wait for the NAT test answer and
+/// its punch included.
+const UDP_LEG_DEADLINE_MS: u64 = 1500;
+
 /// Under ws the one classic direct path is the LAN one: the server found both ends on one
 /// intranet (`is_local`) and handed over the address the target listens on. Taken with
 /// `allow-ws-lan-direct` on and no relay policy, whether or not the request carried an offer:
@@ -511,26 +666,35 @@ impl Client {
             crate::test_ipv6().await;
         }
 
+        let udp_enabled = crate::get_udp_punch_enabled();
+        let force_relay = interface.is_force_relay();
+        // Fork: a symmetric NAT's mapping is useless to the peer, so no UDP leg from it.
+        let symmetric = Config::get_nat_type() == NatType::SYMMETRIC as i32;
+        let run_udp_test = plan_legs(
+            force_relay,
+            udp_enabled,
+            Self::should_create_webrtc_offerer(&interface),
+            false,
+            symmetric,
+        )
+        .run_udp_test;
         let (stop_udp_tx, stop_udp_rx) = oneshot::channel::<()>();
-        let udp =
+        // Fork: the UDP socket (a DNS lookup of up to a second) and the NAT test are made in the
+        // background, so no leg waits for them to start; the legs that use them await the setup.
         // no need to care about multiple rendezvous servers case, since it is acutally not used any more.
-        // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
-            if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
+        let udp_setup = run_udp_test.then(|| {
+            let rs = rendezvous_server.clone();
+            tokio::spawn(async move {
+                let (socket, addr) = new_direct_udp_for_unverified(&rs).await.ok()?;
+                // Shared state for UDP NAT test result
                 let udp_port = Arc::new(Mutex::new(0));
-                let up_cloned = udp_port.clone();
-                let socket_cloned = socket.clone();
-                let func = async move {
-                    allow_err!(test_udp_uat(socket_cloned, addr, up_cloned, stop_udp_rx).await);
-                };
-                tokio::spawn(func);
-                (Some(socket), Some(udp_port))
-            } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                let (up, sock) = (udp_port.clone(), socket.clone());
+                tokio::spawn(async move {
+                    allow_err!(test_udp_uat(sock, addr, up, stop_udp_rx, rs).await);
+                });
+                Some((socket, udp_port))
+            })
+        });
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
         let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
@@ -556,63 +720,211 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
-        let fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface.clone(),
-            udp.clone(),
-            Some(stop_udp_tx),
-            ipv6,
-            webrtc_offerer,
-            rendezvous_server.clone(),
-            servers.clone(),
-            contained,
+        let plan = plan_legs(
+            force_relay,
+            udp_enabled,
+            has_webrtc_offerer,
+            tcp_punch_allowed(),
+            symmetric,
         );
-        // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
-        // punch is off — it would reach `connect()` with nothing to try and just open a second
-        // relay.
-        if interface.is_force_relay()
-            || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
-        {
+        // A server that left the UDP NAT test unanswered recently gets no UDP leg; the test still
+        // runs briefly so one that starts answering is noticed (`test_udp_uat` clears the mark).
+        let udp_nat_key = rendezvous_server.clone();
+        let udp_skipped = plan.udp_leg && udp_nat_unanswered_recently(&udp_nat_key);
+        // Fork: tell the quality monitor why a UDP leg that could have run did not.
+        let lch = interface.get_lch();
+        if let Some(reason) = udp_skip_reason(
+            udp_enabled && !force_relay && has_webrtc_offerer,
+            symmetric,
+            udp_skipped,
+        ) {
+            crate::channel_monitor::note_skipped(&lch, crate::channel_monitor::BranchId::Udp, reason);
+            if udp_skipped {
+                crate::channel_monitor::note_udp_nat(&lch, 0);
+            }
+        }
+        let mut stop_udp_tx = Some(stop_udp_tx);
+        let (pref_setup, udp_leg_state) = if plan.udp_on_preferred {
+            (udp_setup.map(|h| (h, stop_udp_tx.take())), None)
+        } else if plan.udp_leg && !udp_skipped {
+            (None, udp_setup.map(|h| (h, stop_udp_tx.take())))
+        } else {
+            (None, None)
+        };
+        if udp_skipped {
+            if let Some(tx) = stop_udp_tx.take() {
+                tokio::spawn(async move {
+                    hbb_common::sleep(Self::UDP_NAT_TEST_GRACE.as_secs_f32()).await;
+                    let _ = tx.send(());
+                });
+            }
+        }
+        let fut = {
+            let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
+            let (interface, rs, servers) =
+                (interface.clone(), rendezvous_server.clone(), servers.clone());
+            async move {
+                let (udp, stop) = match pref_setup {
+                    Some((h, stop)) => (
+                        h.await
+                            .ok()
+                            .flatten()
+                            .map(|(s, p)| (Some(s), Some(p)))
+                            .unwrap_or((None, None)),
+                        stop,
+                    ),
+                    None => ((None, None), None),
+                };
+                Self::_start_inner(
+                    peer, key, token, conn_type, interface, udp, stop, ipv6, webrtc_offerer, rs,
+                    servers, contained, false,
+                )
+                .await
+            }
+        };
+        let leg_started = plan.tcp_leg || udp_leg_state.is_some();
+        if !leg_started {
             return fut.await;
         }
-        let preferred_fut = fut.boxed();
-        // This is deliberately a pure TCP punch request: its WebRTC argument must stay `None`.
+        let preferred_fut = Self::tag_leg(if has_webrtc_offerer { "webrtc" } else { "main" }, fut);
+        // The TCP leg never carries an offer: its WebRTC argument must stay `None`.
         // TCP punching closes the rendezvous socket before binding a new connection to the same
         // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
         // The preferred request retains its own socket for WebRTC signaling.
-        let fallback_fut = Self::_start_inner(
-            peer.to_owned(),
-            key.to_owned(),
-            token.to_owned(),
-            conn_type,
-            interface,
-            (None, None),
-            None,
-            None,
-            None,
-            rendezvous_server,
-            servers,
-            contained,
-        )
-        .boxed();
-        if has_webrtc_offerer {
-            return race_transports_prefer_webrtc(
-                preferred_fut,
-                vec![fallback_fut],
-                Self::relay_fallback_delay_ms(),
-                |result| result.0 .1,
+        let tcp_fut = plan.tcp_leg.then(|| {
+            Self::tag_leg(
+                "tcp",
+                Self::_start_inner(
+                    peer.to_owned(),
+                    key.to_owned(),
+                    token.to_owned(),
+                    conn_type,
+                    interface.clone(),
+                    (None, None),
+                    None,
+                    None,
+                    None,
+                    rendezvous_server.clone(),
+                    servers.clone(),
+                    contained,
+                    false,
+                ),
             )
-            .await;
+        });
+        let udp_fut = udp_leg_state.map(move |(setup, stop)| {
+            let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
+            let lch = interface.get_lch();
+            Self::tag_leg(
+                "udp",
+                async move {
+                    let leg = async {
+                        // Only a server that has answered the NAT test gets a UDP request, so
+                        // this leg waits (beside the others, holding none of them up) for that
+                        // answer and is simply not run when it does not come.
+                        let from = Instant::now();
+                        let Some((socket, port)) = setup.await.ok().flatten() else {
+                            bail!("no UDP socket");
+                        };
+                        let mut answered = false;
+                        while from.elapsed() <= Self::UDP_NAT_TEST_GRACE {
+                            if *port.lock().unwrap() > 0 {
+                                answered = true;
+                                break;
+                            }
+                            hbb_common::sleep(0.001).await;
+                        }
+                        // The test ends on its own once answered, else with the sender.
+                        drop(stop);
+                        if !answered {
+                            udp_nat_mark_unanswered(&udp_nat_key);
+                            crate::channel_monitor::note_udp_nat(&lch, 0);
+                            crate::channel_monitor::note_skipped(
+                                &lch,
+                                crate::channel_monitor::BranchId::Udp,
+                                "udp_nat_timeout",
+                            );
+                            bail!(UDP_UNANSWERED);
+                        }
+                        Self::_start_inner(
+                            peer,
+                            key,
+                            token,
+                            conn_type,
+                            interface,
+                            (Some(socket), Some(port)),
+                            None,
+                            None,
+                            None,
+                            rendezvous_server,
+                            servers,
+                            contained,
+                            true,
+                        )
+                        .await
+                    };
+                    let started = Instant::now();
+                    let res = match hbb_common::timeout(UDP_LEG_DEADLINE_MS, leg).await {
+                        Ok(r) => r,
+                        // the monitor's own "timed out" code
+                        Err(_) => Err(anyhow!("timeout")),
+                    };
+                    // A failure of the leg (the server's refusal, an answer for another leg, the
+                    // deadline) is the UDP branch's own; one already noted by `connect` and the
+                    // "not started" case above are left as they are.
+                    if let Err(e) = &res {
+                        if e.to_string() != UDP_UNANSWERED {
+                            crate::channel_monitor::note_failed(
+                                &lch,
+                                crate::channel_monitor::BranchId::Udp,
+                                e,
+                                started.elapsed(),
+                            );
+                        }
+                    }
+                    res
+                },
+            )
+        });
+        let res = race_legs(
+            preferred_fut,
+            has_webrtc_offerer,
+            tcp_fut,
+            udp_fut,
+            Self::relay_fallback_delay_ms(),
+            |result| result.0 .1,
+        )
+        .await;
+        res
+    }
+
+    /// Fork: log which leg got a connection and over what, so a session's log says who won.
+    fn tag_leg<'a, T: Send + 'a>(
+        leg: &'static str,
+        fut: impl std::future::Future<
+                Output = ResultType<(
+                    (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
+                    T,
+                    bool,
+                )>,
+            > + Send
+            + 'a,
+    ) -> BoxFuture<
+        'a,
+        ResultType<(
+            (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
+            T,
+            bool,
+        )>,
+    > {
+        async move {
+            let res = fut.await;
+            match &res {
+                Ok(r) => log::info!("leg {leg} established {} (direct: {})", r.0 .4, r.0 .1),
+                Err(e) => log::info!("leg {leg} failed: {e}"),
+            }
+            res
         }
-        let connect_futures = vec![preferred_fut, fallback_fut];
-        match select_ok(connect_futures).await {
-            Ok(conn) => Ok((conn.0 .0, conn.0 .1, conn.0 .2)),
-            Err(e) => Err(e),
-        }
+        .boxed()
     }
 
     fn is_expected_webrtc_ice_candidate(ice: &IceCandidate, session_key: &str) -> bool {
@@ -823,6 +1135,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        direct_only: bool,
     ) -> ResultType<(
         (
             Stream,
@@ -838,6 +1151,8 @@ impl Client {
         // the outer select_ok closes its pc instead of leaking it in SESSIONS. Disarmed via
         // into_inner() once the stream is adopted into a connection attempt.
         let mut webrtc_offerer = webrtc_offerer.map(OffererGuard::new);
+        // The server the UDP NAT test was sent to; `rendezvous_server` may change below.
+        let udp_nat_key = rendezvous_server.clone();
         let mut start = Instant::now();
         let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
         debug_assert!(!servers.contains(&rendezvous_server));
@@ -916,25 +1231,39 @@ impl Client {
         // waiting for the UDP NAT test. The WebRTC exchange does not replace that wait, it only
         // spends part of the same budget, so what is left of it is waited out here and a result
         // that has already arrived is taken at once.
+        // Fork: a server that never answered the UDP NAT test recently is not waited for again
+        // (the test is still sent and its stop is deferred, so a server that starts answering
+        // is noticed and the mark cleared by `test_udp_uat`).
+        let mut stop_udp_tx = stop_udp_tx;
         if let Some(udp) = udp.1.as_ref().filter(|_| !legacy_secure) {
-            let tm = udp_nat_wait_from;
-            // rtt is the TCP connect time. When it is too short to be a real WAN round trip it
-            // says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
-            // handshake, not the server), so fall back to the flat grace; otherwise trust it.
-            let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
-                Self::UDP_NAT_TEST_GRACE
+            if udp_nat_unanswered_recently(&udp_nat_key) {
+                if let Some(tx) = stop_udp_tx.take() {
+                    tokio::spawn(async move {
+                        hbb_common::sleep(Self::UDP_NAT_TEST_GRACE.as_secs_f32()).await;
+                        let _ = tx.send(());
+                    });
+                }
             } else {
-                rtt / 2
-            };
-            loop {
-                let port = *udp.lock().unwrap();
-                if port > 0 {
-                    break;
+                let tm = udp_nat_wait_from;
+                // rtt is the TCP connect time. When it is too short to be a real WAN round trip
+                // it says nothing about the UDP path (a TUN VPN or the LAN gateway answered the
+                // handshake, not the server), so fall back to the flat grace; otherwise trust it.
+                let udp_nat_wait = if rtt < Self::TCP_RTT_PLAUSIBLE_MIN {
+                    Self::UDP_NAT_TEST_GRACE
+                } else {
+                    rtt / 2
+                };
+                loop {
+                    let port = *udp.lock().unwrap();
+                    if port > 0 {
+                        break;
+                    }
+                    if tm.elapsed() > udp_nat_wait {
+                        udp_nat_mark_unanswered(&udp_nat_key);
+                        break;
+                    }
+                    hbb_common::sleep(0.001).await;
                 }
-                if tm.elapsed() > udp_nat_wait {
-                    break;
-                }
-                hbb_common::sleep(0.001).await;
             }
         }
         // Stop UDP NAT test task if still running
@@ -954,7 +1283,9 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        // Fork: the direct-only (UDP) leg never TCP-punches; the TCP leg owns that.
+        let allow_tcp_punch =
+            !direct_only && tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -977,7 +1308,7 @@ impl Client {
         } else {
             transports.join("+")
         };
-        msg_out.set_punch_hole_request(PunchHoleRequest {
+        let mut request = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
@@ -1002,7 +1333,11 @@ impl Client {
             // type despite force_relay instead of requiring TURN.
             webrtc_sdp_offer,
             ..Default::default()
-        });
+        };
+        if direct_only {
+            crate::mark_punch_direct_only(&mut request);
+        }
+        msg_out.set_punch_hole_request(request);
         let webrtc_session_key = webrtc_offerer
             .as_ref()
             .and_then(|guard| guard.stream())
@@ -1056,6 +1391,11 @@ impl Client {
                                 _ => bail!("other punch hole failure"),
                             }
                         } else {
+                            // Fork: the UDP leg wants a UDP answer or nothing: a local or TCP
+                            // answer (or one with the UDP port cleared) is for the other legs.
+                            if direct_only && !udp_answer_usable(ph.is_udp, ph.is_local()) {
+                                bail!("peer did not answer for UDP");
+                            }
                             peer_nat_type = ph.nat_type();
                             is_local = ph.is_local();
                             signed_id_pk = ph.pk.into();
@@ -1085,6 +1425,11 @@ impl Client {
                         }
                     }
                     Some(rendezvous_message::Union::RelayResponse(rr)) => {
+                        // Fork: a direct-only leg never joins a relay the peer asks for; the
+                        // other legs carry it, and a second one is an unused hbbr session.
+                        if direct_only {
+                            bail!("peer asked for a relay, left to the other legs");
+                        }
                         log::info!(
                             "relay requested from peer, time used: {:?}, relay_server: {}",
                             start.elapsed(),
@@ -1439,6 +1784,7 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                direct_only,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1468,6 +1814,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        direct_only: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1645,6 +1992,10 @@ impl Client {
         // preferred outcome, not a violation. The LAN leg under ws: the only TCP leg there is,
         // sent only with no relay policy.
         let stands_in_for_relay = typ == "WebRTC" || (lan_over_ws && typ == "TCP");
+        if direct_only && conn.is_err() {
+            // Fork: a direct-only leg that failed to punch asks for no relay.
+            bail!("Failed to make direct connection to remote desktop");
+        }
         if (interface.is_force_relay() && !stands_in_for_relay) || conn.is_err() {
             if !relay_server.is_empty() {
                 let switch_code = interface.get_switch_code();
@@ -5824,11 +6175,61 @@ pub mod peer_online {
     }
 }
 
+/// Fork: how long a rendezvous server that left the UDP NAT test unanswered is not waited for.
+const UDP_NAT_UNANSWERED_TTL: Duration = Duration::from_secs(600);
+
+/// Fork: rendezvous servers (`host:port`) whose UDP NAT test went unanswered, and when. A server
+/// that predates the answer (or filters UDP) would otherwise cost every connection the wait.
+#[derive(Default)]
+struct UdpNatMemory(HashMap<String, Instant>);
+
+impl UdpNatMemory {
+    fn mark(&mut self, server: &str, now: Instant) {
+        self.0.retain(|_, t| now.saturating_duration_since(*t) < UDP_NAT_UNANSWERED_TTL);
+        self.0.insert(server.to_owned(), now);
+    }
+
+    fn clear(&mut self, server: &str) {
+        self.0.remove(server);
+    }
+
+    fn unanswered_recently(&mut self, server: &str, now: Instant) -> bool {
+        match self.0.get(server) {
+            Some(t) if now.saturating_duration_since(*t) < UDP_NAT_UNANSWERED_TTL => true,
+            Some(_) => {
+                self.0.remove(server);
+                false
+            }
+            None => false,
+        }
+    }
+}
+
+lazy_static::lazy_static! {
+    static ref UDP_NAT_UNANSWERED: Mutex<UdpNatMemory> = Default::default();
+}
+
+fn udp_nat_mark_unanswered(server: &str) {
+    UDP_NAT_UNANSWERED.lock().unwrap().mark(server, Instant::now());
+}
+
+fn udp_nat_clear_unanswered(server: &str) {
+    UDP_NAT_UNANSWERED.lock().unwrap().clear(server);
+}
+
+fn udp_nat_unanswered_recently(server: &str) -> bool {
+    UDP_NAT_UNANSWERED
+        .lock()
+        .unwrap()
+        .unanswered_recently(server, Instant::now())
+}
+
 async fn test_udp_uat(
     udp_socket: Arc<UdpSocket>,
     server_addr: SocketAddr,
     udp_port: Arc<Mutex<u16>>,
     mut stop_udp_rx: oneshot::Receiver<()>,
+    server_key: String,
 ) -> ResultType<()> {
     // The punch port must come only from the rendezvous server's TestNatResponse, which
     // observes THIS socket's public mapping. A STUN probe binds a different socket and reports
@@ -5890,6 +6291,10 @@ async fn test_udp_uat(
                             Ok(msg_in) => {
                                 if let Some(rendezvous_message::Union::TestNatResponse(response)) = msg_in.union {
                                     *udp_port.lock().unwrap() = response.port as u16;
+                                    // Only a usable port counts as the server answering.
+                                    if response.port > 0 {
+                                        udp_nat_clear_unanswered(&server_key);
+                                    }
                                     break;
                                 }
                             }
@@ -5929,19 +6334,203 @@ async fn udp_nat_connect(
     typ: &'static str,
     ms_timeout: u64,
 ) -> ResultType<(Stream, Option<KcpStream>, &'static str)> {
-    crate::punch_udp(socket.clone(), false)
+    // Fork: punch_udp has its own 3 s ceiling; bound it by the connect timeout so a dead UDP
+    // path cannot hold the race (and the relay fallback) longer than the other legs.
+    // One deadline for the punch and the KCP connect together, not a budget for each.
+    let deadline = Instant::now() + Duration::from_millis(ms_timeout);
+    hbb_common::timeout(ms_timeout, crate::punch_udp(socket.clone(), false))
         .await
+        .map_err(|_| anyhow!("UDP punch timed out after {ms_timeout}ms"))?
         .map_err(|err| {
             log::debug!("{err}");
             anyhow!(err)
         })?;
-    let res = KcpStream::connect(socket, Duration::from_millis(ms_timeout))
+    let res = KcpStream::connect(socket, deadline.saturating_duration_since(Instant::now()))
         .await
         .map_err(|err| {
             log::debug!("Failed to connect KCP stream: {}", err);
             anyhow!(err)
         })?;
     Ok((res.1, Some(res.0), typ))
+}
+
+#[cfg(test)]
+mod leg_plan_tests {
+    use super::{plan_legs, LegPlan};
+
+    fn p(run: bool, tcp: bool, udp: bool, on_pref: bool) -> LegPlan {
+        LegPlan { run_udp_test: run, tcp_leg: tcp, udp_leg: udp, udp_on_preferred: on_pref }
+    }
+
+    #[test]
+    fn legs_by_case() {
+        // (force_relay, udp_enabled, offered, tcp_allowed, symmetric_nat)
+        // forced relay: nothing direct
+        assert_eq!(plan_legs(true, true, true, true, false), p(false, false, false, false));
+        // offer + udp + tcp: three legs, udp on its own
+        assert_eq!(plan_legs(false, true, true, true, false), p(true, true, true, false));
+        // offer + udp, tcp punch off: offer leg and the udp leg
+        assert_eq!(plan_legs(false, true, true, false, false), p(true, false, true, false));
+        // symmetric NAT: no udp leg and no test for it, the others unchanged
+        assert_eq!(plan_legs(false, true, true, true, true), p(false, true, false, false));
+        // offer, udp off: the TCP leg stays a pure TCP punch
+        assert_eq!(plan_legs(false, false, true, true, false), p(false, true, false, false));
+        assert_eq!(plan_legs(false, false, true, false, false), p(false, false, false, false));
+        // no WebRTC: udp stays on the single / preferred leg, no third leg
+        assert_eq!(plan_legs(false, true, false, true, false), p(true, true, false, true));
+        assert_eq!(plan_legs(false, true, false, false, false), p(true, false, false, true));
+        assert_eq!(plan_legs(false, true, false, true, true), p(true, true, false, true));
+        assert_eq!(plan_legs(false, false, false, true, false), p(false, false, false, false));
+    }
+
+    #[test]
+    fn udp_skip_reasons() {
+        use super::udp_skip_reason as r;
+        assert_eq!(r(false, true, true), None, "a leg nobody wanted is not a skipped one");
+        assert_eq!(r(true, true, false), Some("symmetric_nat"));
+        assert_eq!(r(true, true, true), Some("symmetric_nat"));
+        assert_eq!(r(true, false, true), Some("udp_nat_timeout"));
+        assert_eq!(r(true, false, false), None);
+    }
+
+    #[test]
+    fn udp_leg_takes_only_a_udp_answer() {
+        use super::udp_answer_usable as u;
+        assert!(u(true, false));
+        assert!(!u(false, false), "TCP answer or UDP port cleared (v6 requester)");
+        assert!(!u(true, true), "FetchLocalAddr / same-LAN answer");
+    }
+}
+
+#[cfg(test)]
+mod race_legs_tests {
+    use super::race_legs;
+    use hbb_common::{
+        anyhow::anyhow,
+        futures::future::{BoxFuture, FutureExt},
+        tokio,
+        tokio::time::{sleep, Duration},
+        ResultType,
+    };
+
+    fn ok_after(ms: u64, tag: &'static str) -> BoxFuture<'static, ResultType<&'static str>> {
+        async move {
+            sleep(Duration::from_millis(ms)).await;
+            Ok(tag)
+        }
+        .boxed()
+    }
+
+    fn err_after(ms: u64, what: &'static str) -> BoxFuture<'static, ResultType<&'static str>> {
+        async move {
+            sleep(Duration::from_millis(ms)).await;
+            Err(anyhow!(what))
+        }
+        .boxed()
+    }
+
+    const OFFLINE: &str = "Remote desktop is offline";
+
+    #[tokio::test]
+    async fn offline_error_survives_a_udp_leg_failing_last() {
+        let err = race_legs(
+            err_after(5, OFFLINE),
+            true,
+            Some(err_after(5, OFFLINE)),
+            Some(err_after(100, "UDP NAT test unanswered")),
+            60_000,
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn offline_error_survives_with_only_the_udp_leg_besides_webrtc() {
+        let err = race_legs(
+            err_after(5, OFFLINE),
+            true,
+            None,
+            Some(err_after(100, "no UDP socket")),
+            60_000,
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.to_string(), OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn tcp_error_is_used_when_the_preferred_leg_has_none() {
+        // preferred is still running when the others end: the TCP error is the one reported
+        let err = race_legs(
+            err_after(150, "late"),
+            true,
+            Some(err_after(5, OFFLINE)),
+            Some(err_after(20, "UDP leg deadline")),
+            60_000,
+            |_| false,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string() == OFFLINE || err.to_string() == "late", "{err}");
+        assert!(!err.to_string().contains("UDP"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_failing_udp_leg_does_not_stop_the_winner() {
+        let got = race_legs(
+            ok_after(60, "webrtc"),
+            true,
+            Some(ok_after(30, "tcp")),
+            Some(err_after(5, "udp")),
+            60_000,
+            |r| *r == "tcp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "tcp");
+    }
+}
+
+#[cfg(test)]
+mod udp_nat_memory_tests {
+    use super::{UdpNatMemory, UDP_NAT_UNANSWERED_TTL};
+    use hbb_common::tokio::time::{Duration, Instant};
+
+    #[test]
+    fn mark_skips_wait_until_expiry() {
+        let mut m = UdpNatMemory::default();
+        let t0 = Instant::now();
+        assert!(!m.unanswered_recently("a:1", t0));
+        m.mark("a:1", t0);
+        assert!(m.unanswered_recently("a:1", t0 + Duration::from_secs(1)));
+        // other servers are unaffected
+        assert!(!m.unanswered_recently("b:1", t0));
+        let late = t0 + UDP_NAT_UNANSWERED_TTL;
+        assert!(!m.unanswered_recently("a:1", late));
+        // expired entry is gone for good
+        assert!(!m.unanswered_recently("a:1", t0));
+    }
+
+    #[test]
+    fn answer_clears_mark() {
+        let mut m = UdpNatMemory::default();
+        let t0 = Instant::now();
+        m.mark("a:1", t0);
+        m.clear("a:1");
+        assert!(!m.unanswered_recently("a:1", t0));
+    }
+
+    #[test]
+    fn mark_prunes_expired_entries() {
+        let mut m = UdpNatMemory::default();
+        let t0 = Instant::now();
+        m.mark("old:1", t0);
+        m.mark("new:1", t0 + UDP_NAT_UNANSWERED_TTL + Duration::from_secs(1));
+        assert_eq!(m.0.len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -6003,6 +6592,71 @@ mod webrtc_race_tests {
         .await
         .unwrap();
         assert_eq!(got, "direct");
+    }
+
+    // The fallback side is [TCP leg, UDP leg]: a failing UDP leg neither cancels nor delays the
+    // TCP leg, a UDP leg that wins first is taken, and one that starts late does not hold the
+    // TCP leg back.
+    #[tokio::test]
+    async fn udp_leg_failing_does_not_hurt_the_tcp_leg() {
+        let t = Instant::now();
+        let got = race_transports_prefer_webrtc(
+            ok_after(500, "webrtc"),
+            vec![ok_after(40, "tcp"), err_after(5, "udp unanswered")],
+            60,
+            |r| *r == "tcp" || *r == "udp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "tcp");
+        assert!(t.elapsed() < Duration::from_millis(300));
+    }
+
+    #[tokio::test]
+    async fn udp_leg_winning_first_is_taken() {
+        let got = race_transports_prefer_webrtc(
+            ok_after(500, "webrtc"),
+            vec![ok_after(100, "tcp"), ok_after(20, "udp")],
+            60_000,
+            |r| *r == "tcp" || *r == "udp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "udp");
+    }
+
+    #[tokio::test]
+    async fn late_udp_leg_does_not_delay_the_tcp_leg() {
+        // the UDP leg only starts after its NAT test answered (here 300 ms in)
+        let late_udp: BoxFuture<'static, ResultType<&'static str>> = async {
+            sleep(Duration::from_millis(300)).await;
+            ok_after(50, "udp").await
+        }
+        .boxed();
+        let t = Instant::now();
+        let got = race_transports_prefer_webrtc(
+            ok_after(2000, "webrtc"),
+            vec![ok_after(30, "tcp"), late_udp],
+            60_000,
+            |r| *r == "tcp" || *r == "udp",
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "tcp");
+        assert!(t.elapsed() < Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn all_fallback_legs_failing_leaves_webrtc() {
+        let got = race_transports_prefer_webrtc(
+            ok_after(60, "webrtc"),
+            vec![err_after(5, "tcp"), err_after(5, "udp")],
+            60_000,
+            NOT_P2P,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "webrtc");
     }
 
     #[tokio::test]

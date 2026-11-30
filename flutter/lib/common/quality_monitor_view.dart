@@ -157,6 +157,7 @@ const _states = {
 const kChannelDetailCodes = {
   'udp_probe_unsupported': 'UDP cannot be probed',
   'udp_nat_timeout': 'UDP NAT test timed out',
+  'symmetric_nat': 'Symmetric NAT, UDP not used',
   'not_used': 'Not used in this session',
   'lost_race': 'Not used (another channel connected first)',
   'udp_punch_not_used': 'UDP hole punching not used',

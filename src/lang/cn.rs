@@ -934,5 +934,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("connected in {} ms", "建连 {} 毫秒"),
         ("Expand", "展开"),
         ("Collapse", "收起"),
+        ("Symmetric NAT, UDP not used", "对称型 NAT，未使用 UDP"),
     ].iter().cloned().collect();
 }

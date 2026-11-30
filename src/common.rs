@@ -1474,6 +1474,18 @@ pub fn ws_lan_direct_declared(via: SocketAddr) -> bool {
 /// so any other server skips it as unknown.
 pub const REGISTER_PK_WS_LAN_DIRECT: u32 = 1001;
 
+/// Fork: private `PunchHoleRequest` field (varint, 1 = "direct only"), set by the UDP leg: the
+/// sender takes a direct path or nothing, so the server may refuse the request instead of
+/// forwarding it to a controlled side that would then connect to the relay for nothing. Above
+/// upstream's field numbers, so a server that does not know it skips it.
+pub const PUNCH_HOLE_REQUEST_DIRECT_ONLY: u32 = 1002;
+
+pub fn mark_punch_direct_only(req: &mut PunchHoleRequest) {
+    use hbb_common::protobuf::Message as _;
+    req.mut_unknown_fields()
+        .add_varint(PUNCH_HOLE_REQUEST_DIRECT_ONLY, 1);
+}
+
 /// This host's address the OS would send from towards `target`. A UDP socket's connect only
 /// picks the route; nothing is sent.
 pub fn local_ip_towards(target: SocketAddr) -> Option<IpAddr> {
@@ -2989,6 +3001,38 @@ async fn test_bind_ipv6() -> ResultType<SocketAddr> {
     Ok(socket.local_addr()?)
 }
 
+/// Fork: the STUN servers for the IPv6 address probe, as `host:port`. The configured
+/// `ice-servers` come first (the defaults are often unreachable on the networks we run on);
+/// only plain UDP `stun:` entries qualify, and the defaults are the fallback when none does.
+fn ipv6_probe_stun_servers(ice_servers: &str) -> Vec<String> {
+    let configured: Vec<String> = ice_servers
+        .split(',')
+        .filter_map(|url| {
+            let rest = url.trim().strip_prefix("stun:")?;
+            let hostport = rest.trim_start_matches("//");
+            if hostport.is_empty() {
+                None
+            } else if hostport.starts_with('[') {
+                // bracketed IPv6 literal, with or without a port
+                Some(if hostport.contains("]:") {
+                    hostport.to_owned()
+                } else {
+                    format!("{hostport}:3478")
+                })
+            } else if hostport.contains(':') {
+                Some(hostport.to_owned())
+            } else {
+                Some(format!("{hostport}:3478"))
+            }
+        })
+        .collect();
+    if configured.is_empty() {
+        hbb_common::webrtc::WebRTCStream::default_stun_servers()
+    } else {
+        configured
+    }
+}
+
 pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
     {
         // One look and one claim of the minute, under one lock: two connections arriving
@@ -3054,7 +3098,7 @@ pub async fn test_ipv6() -> Option<tokio::task::JoinHandle<()>> {
 
     Some(tokio::spawn(async {
         use hbb_common::futures::future::{select_ok, FutureExt};
-        let tests = hbb_common::webrtc::WebRTCStream::default_stun_servers()
+        let tests = ipv6_probe_stun_servers(&Config::get_option(keys::OPTION_ICE_SERVERS))
             .into_iter()
             .map(|stun| stun_ipv6_test(stun).boxed())
             .collect::<Vec<_>>();
@@ -3286,6 +3330,19 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ipv6_probe_prefers_configured_stun() {
+        use super::ipv6_probe_stun_servers as f;
+        assert_eq!(
+            f("stun:a.example:3478, stun:b.example, stuns:c.example:5349,turn:t.example:3478"),
+            vec!["a.example:3478", "b.example:3478"]
+        );
+        assert_eq!(f("stun:[2001:db8::1]:19302"), vec!["[2001:db8::1]:19302"]);
+        let defaults = hbb_common::webrtc::WebRTCStream::default_stun_servers();
+        assert_eq!(f(""), defaults);
+        assert_eq!(f("turn:t.example:3478,garbage"), defaults);
+    }
+
     use super::*;
     use hbb_common::tokio::{
         self,
