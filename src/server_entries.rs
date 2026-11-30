@@ -359,11 +359,11 @@ async fn answer(entry: &ServerEntry, key: Option<&str>, budget: Duration) -> Res
     let ms = budget.as_millis() as u64;
     let mut stream = if entry.is_ws() {
         // A WebSocket URL is dialled as one whatever `use_ws` says.
-        socket_client::connect_tcp(entry.id.as_str(), ms).await?
+        socket_client::connect_tcp_single(entry.id.as_str(), ms).await?
     } else {
         // Not `connect_tcp`, which under a WebSocket entry would make a WebSocket URL of this.
         let target = socket_client::check_port(&entry.id, RENDEZVOUS_PORT);
-        socket_client::connect_tcp_local(target.as_str(), None, ms).await?
+        socket_client::connect_tcp_local_single(target.as_str(), None, ms).await?
     };
     let Some(key) = key else {
         return Ok(());

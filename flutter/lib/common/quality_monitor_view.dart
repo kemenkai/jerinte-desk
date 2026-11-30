@@ -53,7 +53,7 @@ class IceInfo {
 class ChannelInfo {
   final String id;
   final String? entry, host, proxy, state, detail, source;
-  final int? port, rttMs, checkedAgoS;
+  final int? port, rttMs, checkedAgoS, tcpRaceCount, tcpHandshakeMs;
   final StunInfo? stun;
   final IceInfo? ice;
   ChannelInfo(Map<String, dynamic> m)
@@ -67,6 +67,8 @@ class ChannelInfo {
         port = _int(m['port']),
         rttMs = _int(m['rtt_ms']),
         checkedAgoS = _int(m['checked_ago_s']),
+        tcpRaceCount = _int(m['tcp_race_count']),
+        tcpHandshakeMs = _int(m['tcp_handshake_ms']),
         stun = _map(m['stun']) == null ? null : StunInfo(_map(m['stun'])!),
         ice = _map(m['ice']) == null ? null : IceInfo(_map(m['ice'])!);
 
@@ -204,6 +206,11 @@ String agoText(int? s, Translate tr) =>
 
 String rttText(int? ms) => ms == null ? '' : '$ms ms';
 
+String tcpRaceText(ChannelInfo c, Translate tr) =>
+    c.tcpRaceCount == null || c.tcpHandshakeMs == null || c.tcpRaceCount! <= 1
+        ? ''
+        : '${tr('TCP {${c.tcpHandshakeMs}} ms')} · ${tr('{${c.tcpRaceCount}} handshakes')}';
+
 String entryText(String? entry, Translate tr) =>
     entry == null ? '' : tr(entry);
 
@@ -271,6 +278,7 @@ class ChannelRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final showDetail = c.state != kQmInUse && c.state != kQmReachable;
     final detail = showDetail ? channelDetailText(c.detail, tr) : '';
+    final tcpRace = tcpRaceText(c, tr);
     final ice = c.ice;
     final iceLine = ice == null
         ? ''
@@ -292,6 +300,7 @@ class ChannelRow extends StatelessWidget {
     final sub = [
       if (iceLine.isNotEmpty) iceLine,
       if (detail.isNotEmpty) detail,
+      if (tcpRace.isNotEmpty) tcpRace,
     ].join(' · ');
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),

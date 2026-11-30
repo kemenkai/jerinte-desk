@@ -55,7 +55,7 @@ use hbb_common::{
     rand,
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
-    socket_client::{connect_tcp, connect_tcp_local, ipv4_to_ipv6, new_direct_udp_for_unverified},
+    socket_client::{connect_tcp, connect_tcp_local, connect_tcp_single, ipv4_to_ipv6, new_direct_udp_for_unverified},
     sodiumoxide::{base64, crypto::sign},
     timeout,
     tokio::{
@@ -1159,7 +1159,12 @@ impl Client {
         let rtt = start.elapsed();
         log::debug!("TCP connection establishment time used: {:?}", rtt);
         if socket.is_ok() {
-            crate::channel_monitor::note_rendezvous(&interface.get_lch(), &rendezvous_server, rtt);
+            crate::channel_monitor::note_rendezvous(
+                &interface.get_lch(),
+                &rendezvous_server,
+                rtt,
+                socket.as_ref().ok().and_then(|stream| stream.tcp_race_stat()),
+            );
         }
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
@@ -1168,7 +1173,12 @@ impl Client {
                 let attempt = Instant::now();
                 socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
                 if socket.is_ok() {
-                    crate::channel_monitor::note_rendezvous(&interface.get_lch(), &server, attempt.elapsed());
+                    crate::channel_monitor::note_rendezvous(
+                        &interface.get_lch(),
+                        &server,
+                        attempt.elapsed(),
+                        socket.as_ref().ok().and_then(|stream| stream.tcp_race_stat()),
+                    );
                     rendezvous_server = server;
                     break;
                 }
@@ -1512,7 +1522,8 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
-                        crate::channel_monitor::note_relay(&lch, &relay_server_rr);
+                        crate::channel_monitor::note_relay(&lch, &relay_server_rr, None);
+                        let (relay_lch, relay_server_note) = (lch.clone(), relay_server_rr.clone());
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1524,6 +1535,11 @@ impl Client {
                         connect_futures.push(
                             async move {
                                 let conn = fut.await?;
+                                crate::channel_monitor::note_relay(
+                                    &relay_lch,
+                                    &relay_server_note,
+                                    conn.tcp_race_stat(),
+                                );
                                 Ok((
                                     conn,
                                     None,
@@ -2017,7 +2033,11 @@ impl Client {
                 }
                 typ = "Relay";
                 direct = false;
-                crate::channel_monitor::note_relay(&lch, relay_server);
+                crate::channel_monitor::note_relay(
+                    &lch,
+                    relay_server,
+                    conn.as_ref().ok().and_then(|stream| stream.tcp_race_stat()),
+                );
             } else {
                 bail!("Failed to make direct connection to remote desktop");
             }
@@ -2064,10 +2084,15 @@ impl Client {
                             .await
                         {
                             Ok(pk) => {
+                                let tcp_race = relay_conn.tcp_race_stat();
                                 conn = relay_conn;
                                 typ = "Relay";
                                 direct = false;
-                                crate::channel_monitor::note_relay(&lch, relay_server);
+                                crate::channel_monitor::note_relay(
+                                    &lch,
+                                    relay_server,
+                                    tcp_race,
+                                );
                                 pk
                             }
                             Err(e) => {
@@ -5934,7 +5959,7 @@ async fn hc_connection_(
     let mut keep_alive = crate::DEFAULT_KEEP_ALIVE;
 
     let host = check_port(&rendezvous_server, RENDEZVOUS_PORT);
-    let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
+    let mut conn = connect_tcp_single(host.clone(), CONNECT_TIMEOUT).await?;
     let key = crate::get_key(true).await;
     crate::secure_tcp(&mut conn, &key).await?;
     let mut msg_out = RendezvousMessage::new();
@@ -5987,7 +6012,7 @@ pub mod peer_online {
         log,
         rendezvous_proto::*,
         sleep,
-        socket_client::connect_tcp,
+        socket_client::connect_tcp_single,
         websocket::is_ws_endpoint,
         ResultType, Stream,
     };
@@ -6053,7 +6078,7 @@ pub mod peer_online {
         let Some(online_server) = online_query_server(&rendezvous_server) else {
             bail!("Invalid server address: {}", rendezvous_server);
         };
-        connect_tcp(online_server, ONLINE_CONNECT_TIMEOUT).await
+        connect_tcp_single(online_server, ONLINE_CONNECT_TIMEOUT).await
     }
 
     async fn query_online_states_(

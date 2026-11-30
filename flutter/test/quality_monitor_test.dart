@@ -194,6 +194,32 @@ void main() {
           headerText(parseChannelSnapshot(fullJson())!, tr),
           'WebRTC · 建连 420 毫秒 · 每 10 秒更新');
     });
+
+    testWidgets('parses and displays raced TCP handshake details', (tester) async {
+      final snapshot = parseChannelSnapshot({
+        'channels': [
+          {
+            'id': 'rendezvous_tcp',
+            'state': 'in_use',
+            'tcp_race_count': 3,
+            'tcp_handshake_ms': 5,
+          }
+        ]
+      })!;
+      final row = snapshot.channels.single;
+      expect(row.tcpRaceCount, 3);
+      expect(row.tcpHandshakeMs, 5);
+      expect(tcpRaceText(row, tr), 'TCP 5 毫秒 · 3 次握手');
+      expect(tr('TCP {5} ms'), 'TCP 5 毫秒');
+      expect(tr('{3} handshakes'), '3 次握手');
+      await pump(
+        tester,
+        400,
+        snapshot: snapshot,
+        expanded: true,
+      );
+      expect(find.text('TCP 5 毫秒 · 3 次握手'), findsOneWidget);
+    });
   });
 
   group('the model', () {

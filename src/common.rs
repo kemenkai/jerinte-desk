@@ -864,7 +864,7 @@ async fn test_rendezvous_server_() {
     for host in servers {
         futs.push(tokio::spawn(async move {
             let tm = std::time::Instant::now();
-            if socket_client::connect_tcp(
+            if socket_client::connect_tcp_single(
                 crate::check_port(&host, RENDEZVOUS_PORT),
                 CONNECT_TIMEOUT,
             )

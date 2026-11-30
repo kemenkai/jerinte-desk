@@ -888,5 +888,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Expand", ""),
         ("Collapse", ""),
         ("Symmetric NAT, UDP not used", ""),
+        ("TCP {} ms", ""),
+        ("{} handshakes", ""),
     ].iter().cloned().collect();
 }

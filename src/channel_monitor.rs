@@ -25,7 +25,7 @@ use hbb_common::{
     protobuf::Message as _,
     rand::{self, Rng},
     rendezvous_proto::*,
-    socket_client::{check_port, connect_tcp_local},
+    socket_client::{check_port, connect_tcp_local_single},
     sodiumoxide::crypto::sign,
     tls::{get_cached_tls_accept_invalid_cert, get_cached_tls_type, TlsType},
     tokio::{
@@ -145,6 +145,10 @@ pub struct ChannelItem {
     pub rtt_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checked_ago_s: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_race_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_handshake_ms: Option<u64>,
     /// `session`, `probe` or `config`.
     pub source: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -165,6 +169,8 @@ impl ChannelItem {
             detail: None,
             rtt_ms: None,
             checked_ago_s: None,
+            tcp_race_count: None,
+            tcp_handshake_ms: None,
             source,
             stun: None,
             ice: None,
@@ -517,6 +523,7 @@ pub enum UdpNat {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RelayDialed {
     pub dial: String,
+    pub tcp_race: Option<(usize, u64)>,
 }
 
 /// What the session's connection recorded on its way, kept with its login handler. Each note
@@ -527,7 +534,7 @@ pub struct SessionChannelRecord {
     pub udp_nat: UdpNat,
     /// The ID server as it was dialed, WebSocket conversion included, and how long the
     /// connection that succeeded took.
-    pub rendezvous: Option<(String, u64)>,
+    pub rendezvous: Option<(String, u64, Option<(usize, u64)>)>,
     pub relay: Option<RelayDialed>,
     pub peer: Option<SocketAddr>,
     pub branches: [BranchRecord; 4],
@@ -605,15 +612,33 @@ pub fn note_udp_nat(lc: &RwLock<LoginConfigHandler>, port: u16) {
 }
 
 /// The connection to the ID server `dialed` succeeded, after `took`.
-pub fn note_rendezvous(lc: &RwLock<LoginConfigHandler>, dialed: &str, took: Duration) {
+pub fn note_rendezvous(
+    lc: &RwLock<LoginConfigHandler>,
+    dialed: &str,
+    took: Duration,
+    tcp_race: Option<(usize, u64)>,
+) {
     let dial = check_ws(dialed);
-    with_record(lc, |r| r.rendezvous = Some((dial, took.as_millis() as u64)));
+    with_record(lc, |r| {
+        r.rendezvous = Some((
+            dial,
+            took.as_millis() as u64,
+            tcp_race.filter(|(ways, _)| *ways > 1),
+        ))
+    });
 }
 
 /// The relay `relay_server`, as the ID server named it, is the one the connection dials.
-pub fn note_relay(lc: &RwLock<LoginConfigHandler>, relay_server: &str) {
+pub fn note_relay(
+    lc: &RwLock<LoginConfigHandler>,
+    relay_server: &str,
+    tcp_race: Option<(usize, u64)>,
+) {
     let dial = check_ws(&check_port(relay_server, RELAY_PORT));
-    with_record(lc, |r| r.relay = Some(RelayDialed { dial }));
+    with_record(lc, |r| {
+        let tcp_race = tcp_race.filter(|(ways, _)| *ways > 1);
+        r.relay = Some(RelayDialed { dial, tcp_race });
+    });
 }
 
 pub fn note_peer(lc: &RwLock<LoginConfigHandler>, peer: SocketAddr, tried: Tried) {
@@ -755,6 +780,7 @@ fn is_dial_of(dial: &str, target: &Target, default_port: i32) -> bool {
 struct Used {
     dial: Option<String>,
     ms: Option<u64>,
+    tcp_race: Option<(usize, u64)>,
 }
 
 /// A server channel: probed, or the one the session went through.
@@ -795,6 +821,10 @@ fn server_item(
         item.source = "session";
         item.rtt_ms = used.ms;
         item.checked_ago_s = None;
+        if let Some((ways, ms)) = used.tcp_race.filter(|(ways, _)| *ways > 1) {
+            item.tcp_race_count = Some(ways);
+            item.tcp_handshake_ms = Some(ms);
+        }
     }
     item
 }
@@ -870,10 +900,11 @@ pub fn build_snapshot(
     let proxy = Config::get_socks().and_then(|s| proxy_host_port(&s.proxy));
     let probe = |id: ChannelId| probes.channels.get(&id);
     let rendezvous_used = |ws: bool| {
-        let (dial, ms) = rec.rendezvous.as_ref()?;
+        let (dial, ms, tcp_race) = rec.rendezvous.as_ref()?;
         (is_ws_endpoint(dial) == ws).then(|| Used {
             dial: Some(dial.clone()),
             ms: Some(*ms),
+            tcp_race: *tcp_race,
         })
     };
     let relay_used = |ws: bool| {
@@ -884,11 +915,13 @@ pub fn build_snapshot(
             Some(r) => (is_ws_endpoint(&r.dial) == ws).then(|| Used {
                 dial: Some(r.dial.clone()),
                 ms: None,
+                tcp_race: r.tcp_race,
             }),
             // The relay was not told: by its name, over the target configured.
             None => ((transport == "WebSocket") == ws).then(|| Used {
                 dial: None,
                 ms: None,
+                tcp_race: None,
             }),
         }
     };
@@ -1235,7 +1268,7 @@ async fn hbbs_answer(target: &Target, key: Option<&str>, budget: Duration) -> Re
     let first = if is_ws_endpoint(&target.dial) {
         ws_handshake(&target.dial, key.is_some(), budget).await?
     } else {
-        let mut stream = connect_tcp_local(target.dial.as_str(), None, ms).await?;
+        let mut stream = connect_tcp_local_single(target.dial.as_str(), None, ms).await?;
         if key.is_none() {
             return Ok(());
         }
@@ -1271,7 +1304,7 @@ pub async fn probe_relay(target: &Target) -> ProbeResult {
             ws_handshake(&target.dial, false, budget).await.map(drop)
         } else {
             let addr = check_port(&target.dial, RELAY_PORT);
-            connect_tcp_local(addr.as_str(), None, ms).await.map(drop)
+            connect_tcp_local_single(addr.as_str(), None, ms).await.map(drop)
         }
     };
     found(timeout(budget, connect).await, started)
@@ -2104,9 +2137,10 @@ mod tests {
             );
         }
         let mut v = view("Relay", false);
-        v.record.rendezvous = Some(("10.0.0.2:21116".to_owned(), 7));
+        v.record.rendezvous = Some(("10.0.0.2:21116".to_owned(), 7, None));
         v.record.relay = Some(RelayDialed {
             dial: "10.0.0.9:21117".to_owned(),
+            tcp_race: None,
         });
         let s = snapshot(&targets, &probes, &v);
         let t = item(&s, ChannelId::RendezvousTcp);
@@ -2124,6 +2158,7 @@ mod tests {
         // Over WebSocket by its URL, whatever the connection's name for it.
         v.record.relay = Some(RelayDialed {
             dial: "wss://example.com:4443/pfx/relay".to_owned(),
+            tcp_race: None,
         });
         v.conn.as_mut().unwrap().transport = "WebSocket".to_owned();
         let s = snapshot(&targets, &probes, &v);
@@ -2131,6 +2166,46 @@ mod tests {
         assert_eq!((r.state, r.host.as_deref()), (ChannelState::InUse, Some("example.com")));
         assert_eq!(item(&s, ChannelId::RelayTcp).state, ChannelState::Unreachable);
         assert!(!serde_json::to_string(&s).unwrap().contains("pfx"));
+    }
+
+    #[test]
+    fn in_use_server_rows_keep_only_multi_handshake_stats() {
+        let targets = resolve_targets(&Inputs {
+            rendezvous: "10.0.0.2".to_owned(),
+            ..Default::default()
+        });
+        let probes = ProbeCache::default();
+        let mut v = view("Relay", false);
+        v.record.rendezvous = Some((
+            "10.0.0.2:21116".to_owned(),
+            7,
+            Some((3, 5)),
+        ));
+        v.record.relay = Some(RelayDialed {
+            dial: "10.0.0.2:21117".to_owned(),
+            tcp_race: Some((4, 8)),
+        });
+        let s = snapshot(&targets, &probes, &v);
+        for (id, expected) in [
+            (ChannelId::RendezvousTcp, (3, 5)),
+            (ChannelId::RelayTcp, (4, 8)),
+        ] {
+            let row = item(&s, id);
+            assert_eq!(row.tcp_race_count, Some(expected.0));
+            assert_eq!(row.tcp_handshake_ms, Some(expected.1));
+        }
+
+        v.record.rendezvous = Some(("10.0.0.2:21116".to_owned(), 7, None));
+        v.record.relay.as_mut().unwrap().tcp_race = Some((1, 8));
+        let s = snapshot(&targets, &probes, &v);
+        for id in [ChannelId::RendezvousTcp, ChannelId::RelayTcp] {
+            let row = item(&s, id);
+            assert_eq!(row.tcp_race_count, None);
+            assert_eq!(row.tcp_handshake_ms, None);
+            let json = serde_json::to_value(row).unwrap();
+            assert!(json.get("tcp_race_count").is_none());
+            assert!(json.get("tcp_handshake_ms").is_none());
+        }
     }
 
     #[test]
