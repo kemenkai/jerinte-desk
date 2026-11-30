@@ -315,20 +315,20 @@ fn target(
 }
 
 /// A proxy's address without its scheme, credentials or path.
-fn proxy_host_port(proxy: &str) -> Option<String> {
+pub(crate) fn proxy_host_port(proxy: &str) -> Option<String> {
     let rest = proxy.split_once("://").map_or(proxy, |(_, rest)| rest);
     let rest = rest.split('/').next().unwrap_or_default();
     let rest = rest.rsplit_once('@').map_or(rest, |(_, rest)| rest).trim();
     (!rest.is_empty()).then(|| rest.to_owned())
 }
 
-fn url_host_port(url: &str) -> Option<(String, u16)> {
+pub(crate) fn url_host_port(url: &str) -> Option<(String, u16)> {
     let url = url::Url::parse(url).ok()?;
     Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
 }
 
 /// An error's text with every URL in it cut to its scheme, host and port.
-fn without_paths(text: &str) -> String {
+pub(crate) fn without_paths(text: &str) -> String {
     URL.replace_all(text, |c: &hbb_common::regex::Captures| {
         let url = &c[0];
         match url_host_port(url) {

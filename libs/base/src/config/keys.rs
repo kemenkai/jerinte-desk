@@ -11,6 +11,8 @@ pub const OPTION_SHOW_REMOTE_CURSOR: &str = "show_remote_cursor";
 pub const OPTION_FOLLOW_REMOTE_CURSOR: &str = "follow_remote_cursor";
 pub const OPTION_FOLLOW_REMOTE_WINDOW: &str = "follow_remote_window";
 pub const OPTION_SHOW_QUALITY_MONITOR: &str = "show_quality_monitor";
+// Fork: whether the quality monitor shows its channel table (expanded) or only the summary.
+pub const OPTION_QUALITY_MONITOR_EXPANDED: &str = "quality-monitor-expanded";
 pub const OPTION_DISABLE_AUDIO: &str = "disable_audio";
 pub const OPTION_ENABLE_REMOTE_PRINTER: &str = "enable-remote-printer";
 pub const OPTION_DISABLE_CLIPBOARD: &str = "disable_clipboard";
@@ -285,6 +287,7 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_SHOW_VIRTUAL_JOYSTICK,
     OPTION_ENABLE_FLUTTER_HTTP_ON_RUST,
     OPTION_ALLOW_ASK_FOR_NOTE,
+    OPTION_QUALITY_MONITOR_EXPANDED,
 ];
 // DEFAULT_SETTINGS, OVERWRITE_SETTINGS
 pub const KEYS_SETTINGS: &[&str] = &[

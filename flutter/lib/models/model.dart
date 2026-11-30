@@ -27,6 +27,7 @@ import 'package:flutter_hbb/models/state_model.dart';
 import 'package:flutter_hbb/models/desktop_render_texture.dart';
 import 'package:flutter_hbb/models/terminal_model.dart';
 import 'package:flutter_hbb/models/virtual_display_model.dart';
+import 'package:flutter_hbb/common/quality_monitor_view.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/utils/multi_window_manager.dart';
 import 'package:flutter_hbb/utils/http_service.dart' as http;
@@ -401,6 +402,8 @@ class FfiModel with ChangeNotifier {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'update_quality_status') {
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
+      } else if (name == 'update_channel_status') {
+        parent.target?.qualityMonitorModel.updateChannelStatus(evt);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
       } else if (name == 'update_privacy_mode') {
@@ -3963,12 +3966,58 @@ class QualityMonitorData {
 class QualityMonitorModel with ChangeNotifier {
   WeakReference<FFI> parent;
 
-  QualityMonitorModel(this.parent);
+  // The local option's reading and writing, replaceable so that the model can be tested without
+  // the FFI.
+  final String Function(String key) _getOption;
+  final void Function(String key, String value) _setOption;
+
+  QualityMonitorModel(this.parent,
+      {String Function(String key)? getOption,
+      void Function(String key, String value)? setOption})
+      : _getOption = getOption ?? ((k) => bind.mainGetLocalOption(key: k)),
+        _setOption = setOption ??
+            ((k, v) => bind.mainSetLocalOption(key: k, value: v));
   var _show = false;
+  bool? _expanded;
+  ChannelSnapshot? _channels;
+  // True while the app in the background has told the session to stop probing.
+  bool _probeSuspended = false;
   final _data = QualityMonitorData();
 
   bool get show => _show;
   QualityMonitorData get data => _data;
+  ChannelSnapshot? get channels => _channels;
+
+  /// Collapsed unless the user has expanded it: 'Y' in the local option.
+  bool get expanded =>
+      _expanded ??= _getOption(kOptionQualityMonitorExpanded) == 'Y';
+
+  void toggleExpanded() {
+    final next = !expanded;
+    _expanded = next;
+    _setOption(kOptionQualityMonitorExpanded, next ? 'Y' : 'N');
+    notifyListeners();
+  }
+
+  void updateChannelStatus(Map<String, dynamic> evt) {
+    final snapshot = parseChannelSnapshot(evt['data']);
+    if (snapshot == null) return;
+    _channels = snapshot;
+    notifyListeners();
+  }
+
+  /// A phone's app in the background must not keep probing: tell the session, only while the
+  /// monitor is shown, and only to undo what was told.
+  void onAppVisibility(SessionID sessionId, bool visible) {
+    if (visible == !_probeSuspended) return;
+    if (!visible && !_show) return;
+    _probeSuspended = !visible;
+    // Not saved: the session takes this option for itself (src/ui_session_interface.rs).
+    bind.sessionPeerOption(
+        sessionId: sessionId,
+        name: 'quality-monitor-visible',
+        value: visible ? 'Y' : 'N');
+  }
 
   // Only a WebRTC session on the web names its transport here: web has no
   // session tab to show it on (the desktop tab's tooltip already does), and
