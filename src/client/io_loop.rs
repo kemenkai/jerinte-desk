@@ -110,6 +110,7 @@ pub struct Remote<T: InvokeUiSession> {
     closed_by_peer: bool,
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
+    channel_monitor: crate::channel_monitor::SessionMonitor,
 }
 
 #[derive(Default)]
@@ -167,7 +168,19 @@ impl<T: InvokeUiSession> Remote<T> {
             closed_by_peer: false,
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
+            channel_monitor: Default::default(),
         }
+    }
+
+    /// Fork: shows or hides the quality monitor's channel table, probing only while it is shown.
+    fn set_channel_monitor(&self, visible: bool) {
+        let handler = self.handler.clone();
+        crate::channel_monitor::set_visible(
+            &self.channel_monitor,
+            visible,
+            self.handler.lc.clone(),
+            move |json| handler.ui_handler.update_channel_status(&json),
+        );
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
@@ -266,6 +279,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     connect_ms,
                     rtt_logged: false,
                 });
+                self.set_channel_monitor(crate::channel_monitor::effective_visible(&self.handler.lc));
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -505,6 +519,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_disconnected(&self, round: u32) {
+        self.channel_monitor.stop();
         // set_disconnected_ok is used to check if new connection round is started.
         let _set_disconnected_ok = self
             .handler
@@ -816,6 +831,9 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(all(target_os = "windows", not(feature = "flutter")))]
             Data::ToggleClipboardFile => {
                 self.check_clipboard_file_context();
+            }
+            Data::QualityMonitorVisible(visible) => {
+                self.set_channel_monitor(visible);
             }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             Data::InitialClipboard(generation, msg) => {

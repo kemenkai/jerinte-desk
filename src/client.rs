@@ -451,6 +451,7 @@ impl Client {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
+        crate::channel_monitor::begin_session(&interface.get_lch());
         // to-do: remember the port for each peer, so that we can retry easier
         if hbb_common::is_ip_str(peer) {
             return Ok((
@@ -858,6 +859,7 @@ impl Client {
         }
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
+        crate::channel_monitor::note_rendezvous(&interface.get_lch(), &rendezvous_server, rtt);
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -939,6 +941,7 @@ impl Client {
             .map(|(socket, addr)| (Some(socket), Some(addr)))
             .unwrap_or((None, None));
         let udp_nat_port = udp.1.map(|x| *x.lock().unwrap()).unwrap_or(0);
+        crate::channel_monitor::note_udp_nat(&interface.get_lch(), udp_nat_port);
         let webrtc_sdp_offer = webrtc_offerer
             .as_ref()
             .and_then(|g| g.stream())
@@ -1495,6 +1498,12 @@ impl Client {
             crate::ws_lan_direct_allowed(),
             interface.is_policy_relay(),
         );
+        let tried = crate::channel_monitor::Tried {
+            tcp: allow_tcp_punch || lan_over_ws,
+            udp: udp_socket_nat.is_some(),
+            ipv6: udp_socket_v6.is_some(),
+            webrtc: webrtc_guard.is_some(),
+        };
         let mut direct_futures = Vec::new();
         if allow_tcp_punch || lan_over_ws {
             // The LAN leg over ws binds no address: there is no punch to reuse a port for, the
@@ -1568,6 +1577,8 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
+        let outcome = direct_result.as_ref().map(|r| r.2).map_err(|e| e.to_string());
+        crate::channel_monitor::note_direct_race(&interface.get_lch(), peer, tried, outcome, start.elapsed());
         let (mut conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
@@ -2960,6 +2971,8 @@ pub struct LoginConfigHandler {
     pub session_id: u64, // used for local <-> server communication
     /// 本次连接的路径遥测(阶段 1),连接建立时填,首个 RTT 到达时读。
     pub conn_path: Option<ConnPathInfo>,
+    /// Fork: what this connection recorded for the quality monitor's channel table.
+    pub channel_record: Arc<Mutex<crate::channel_monitor::SessionChannelRecord>>,
     /// The stream's quality as this side sees it: the `[CONN-QOS]` line and the notices.
     pub qos_report: qos_report::QosReport,
     pub supported_encoding: SupportedEncoding,
@@ -5218,6 +5231,8 @@ pub enum Data {
     AddPortForward((i32, String, i32)),
     #[cfg(all(target_os = "windows", not(feature = "flutter")))]
     ToggleClipboardFile,
+    /// Fork: whether the quality monitor is shown, and so probed for.
+    QualityMonitorVisible(bool),
     NewRDP,
     SetConfirmOverrideFile((i32, i32, bool, bool, bool)),
     AddJob((i32, JobType, String, String, i32, bool, bool)),

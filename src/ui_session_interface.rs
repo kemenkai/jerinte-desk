@@ -405,6 +405,11 @@ impl<T: InvokeUiSession> Session<T> {
         if let Some(msg) = msg {
             self.send(Data::Message(msg));
         }
+        if name == "show-quality-monitor" {
+            self.send(Data::QualityMonitorVisible(
+                crate::channel_monitor::effective_visible(&self.lc),
+            ));
+        }
     }
 
     pub fn toggle_privacy_mode(&self, impl_key: String, on: bool) {
@@ -859,6 +864,13 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn set_option(&self, k: String, mut v: String) {
+        if k == crate::channel_monitor::VISIBLE_OPTION {
+            crate::channel_monitor::set_app_visible(&self.lc, &v);
+            self.send(Data::QualityMonitorVisible(
+                crate::channel_monitor::effective_visible(&self.lc),
+            ));
+            return;
+        }
         let mut lc = self.lc.write().unwrap();
         if k.eq("remote_dir") {
             v = lc.get_all_remote_dir(v);
@@ -1932,6 +1944,8 @@ pub trait InvokeUiSession: Send + Sync + Clone + 'static + Sized + Default {
     fn set_permission(&self, name: &str, value: bool);
     fn close_success(&self);
     fn update_quality_status(&self, qs: QualityStatus);
+    /// Fork: the quality monitor's channel table, as JSON.
+    fn update_channel_status(&self, _json: &str) {}
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str);
     fn set_fingerprint(&self, fingerprint: String);
     fn job_error(&self, id: i32, err: String, file_num: i32);

@@ -148,7 +148,15 @@ class _ViewCameraPageState extends State<ViewCameraPage>
   }
 
   @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {}
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // A phone in the background must not keep probing for the monitor.
+    if (state == AppLifecycleState.resumed) {
+      gFFI.qualityMonitorModel.onAppVisibility(sessionId, true);
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive) {
+      gFFI.qualityMonitorModel.onAppVisibility(sessionId, false);
+    }
+  }
 
   @override
   void didChangeMetrics() {
@@ -244,7 +252,8 @@ class _ViewCameraPageState extends State<ViewCameraPage>
                       : Offstage(),
                 ],
               )),
-          body: Obx(
+          body: Stack(children: [
+            Positioned.fill(child: Obx(
             () => getRawPointerAndKeyBody(Overlay(
               initialEntries: [
                 OverlayEntry(builder: (context) {
@@ -277,6 +286,20 @@ class _ViewCameraPageState extends State<ViewCameraPage>
               ],
             )),
           )),
+          // Its own layer, over the remote touch and pointer regions: its button and scrolling
+          // are local and are not sent to the remote machine.
+          Positioned.fill(
+            child: SafeArea(
+              child: Align(
+                alignment: Alignment.topRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 10, right: 10),
+                  child: QualityMonitor(gFFI.qualityMonitorModel),
+                ),
+              ),
+            ),
+          ),
+          ])),
     );
   }
 
@@ -369,11 +392,6 @@ class _ViewCameraPageState extends State<ViewCameraPage>
         child: Stack(children: () {
           final paints = [
             ImagePaint(),
-            Positioned(
-              top: 10,
-              right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
-            ),
             SizedBox(
               width: 0,
               height: 0,

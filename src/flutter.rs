@@ -741,6 +741,10 @@ impl InvokeUiSession for FlutterHandler {
         );
     }
 
+    fn update_channel_status(&self, json: &str) {
+        self.push_event("update_channel_status", &[("data", json)], &[]);
+    }
+
     fn set_connection_type(&self, is_secured: bool, direct: bool, stream_type: &str) {
         self.push_event(
             "connection_ready",
