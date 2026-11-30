@@ -279,7 +279,6 @@ impl<T: InvokeUiSession> Remote<T> {
                     connect_ms,
                     rtt_logged: false,
                 });
-                self.set_channel_monitor(crate::channel_monitor::effective_visible(&self.handler.lc));
                 if !is_secured
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
@@ -294,6 +293,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     return;
                 }
                 self.handler.update_direct(Some(direct));
+                self.set_channel_monitor(crate::channel_monitor::effective_visible(&self.handler.lc));
                 if conn_type == ConnType::DEFAULT_CONN || conn_type == ConnType::VIEW_CAMERA {
                     self.handler
                         .set_fingerprint(crate::common::pk_to_fingerprint(pk.unwrap_or_default()));

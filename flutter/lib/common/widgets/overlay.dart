@@ -587,24 +587,25 @@ class QualityMonitor extends StatelessWidget {
       value: qualityMonitorModel,
       child: Consumer<QualityMonitorModel>(builder: (context, m, child) {
         if (!m.show) return const SizedBox.shrink();
-        final size = MediaQuery.of(context).size;
         final expanded = m.expanded;
-        final maxWidth = !expanded
-            ? 260.0
-            : (isDesktop || isWebDesktop)
-                ? 420.0
-                : (size.width - 24).clamp(0.0, 420.0);
-        final maxHeight = (isDesktop || isWebDesktop)
-            ? (size.height * 0.75).clamp(0.0, 520.0)
-            : size.height * 0.65;
+        return LayoutBuilder(builder: (context, constraints) {
+          final screen = MediaQuery.of(context).size;
+          final max = qualityMonitorMaxSize(
+              Size(
+                  constraints.hasBoundedWidth
+                      ? constraints.maxWidth
+                      : screen.width,
+                  constraints.hasBoundedHeight
+                      ? constraints.maxHeight
+                      : screen.height),
+              expanded: expanded);
         return QualityMonitorPanel(
-          background: MyTheme.canvasColor.withAlpha(150),
           snapshot: m.channels,
           expanded: expanded,
           onToggle: m.toggleExpanded,
           tr: translate,
-          maxWidth: maxWidth,
-          maxHeight: maxHeight,
+          maxWidth: max.width,
+          maxHeight: max.height,
           metrics: [
             _row("Speed", m.data.speed ?? '-'),
             _row("FPS", m.data.fps ?? '-'),
@@ -620,6 +621,7 @@ class QualityMonitor extends StatelessWidget {
               _row("Transport", m.webrtcTransport!),
           ],
         );
+        });
       }));
 }
 

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/quality_monitor_view.dart';
@@ -7,36 +8,18 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
 
-// The Chinese of src/lang/cn.rs, looked up as src/lang.rs does (see service_status_test.dart).
-const cn = {
-  'Signaling WSS': '信令 WSS',
-  'Signaling TCP': '信令 TCP',
-  'Signaling UDP': '信令 UDP',
-  'Relay TCP': '中继 TCP',
-  'Relay WSS': '中继 WSS',
-  'API': 'API',
-  'WebRTC': 'WebRTC',
-  'KCP': 'KCP',
-  'UDP hole punching': 'UDP 打洞',
-  'Direct TCP': '直连 TCP',
-  'Sig WSS': '信令W',
-  'In use': '使用中',
-  'Reachable': '可连通',
-  'Unreachable': '不可达',
-  'Not tried': '未尝试',
-  'Disabled': '已禁用',
-  'Checking': '检测中',
-  'UDP cannot be probed': 'UDP 无法探测',
-  'Relayed': '中继',
-  'Direct connection': '直连',
-  'lan': '内网',
-  'wan': '外网',
-  '{} s ago': '{} 秒前',
-  'updated every {} s': '每 {} 秒更新',
-  'connected in {} ms': '建连 {} 毫秒',
-  'Expand': '展开',
-  'Collapse': '收起',
-};
+// The real Chinese table, src/lang/cn.rs, looked up as src/lang.rs does (see service_status_test.dart).
+Map<String, String> loadCn() {
+  final text = File('../src/lang/cn.rs').readAsStringSync();
+  return {
+    for (final m in RegExp(r'^\s*\("((?:[^"\\]|\\.)*)", "((?:[^"\\]|\\.)*)"\),$',
+            multiLine: true)
+        .allMatches(text))
+      m.group(1)!: m.group(2)!
+  };
+}
+
+final cn = loadCn();
 
 String tr(String name) {
   final m = RegExp(r'\{(.*?)\}').firstMatch(name);
@@ -96,8 +79,6 @@ String fullJson() => jsonEncode({
                 ? {
                     'ice': {
                       'state': 'connected',
-                      'local_addr': '127.0.0.1:1000',
-                      'remote_addr': '127.0.0.1:2000',
                       'relayed': false,
                     },
                     'stun': {
@@ -131,6 +112,7 @@ Future<void> pump(WidgetTester tester, double width,
     {required ChannelSnapshot? snapshot,
     required bool expanded,
     VoidCallback? onToggle}) async {
+  final max = qualityMonitorMaxSize(Size(width, 800), expanded: expanded);
   tester.view.physicalSize = Size(width, 800);
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
@@ -144,8 +126,8 @@ Future<void> pump(WidgetTester tester, double width,
           expanded: expanded,
           onToggle: onToggle ?? () {},
           tr: tr,
-          maxWidth: width >= 800 ? 420 : width - 24,
-          maxHeight: 520,
+          maxWidth: max.width,
+          maxHeight: max.height,
         ),
       ),
     ),
@@ -162,7 +144,7 @@ void main() {
       expect(s.probeIntervalS, 10);
       expect(s.channels.map((c) => c.id), ids);
       final w = s.channels.firstWhere((c) => c.id == 'webrtc');
-      expect(w.ice!.remoteAddr, '127.0.0.1:2000');
+      expect(w.ice!.state, 'connected');
       expect(w.ice!.relayed, isFalse);
       expect(w.stun!.server, 'stun.example.com:3478');
       expect(w.stun!.rttMs, 40);
@@ -251,6 +233,133 @@ void main() {
     });
   });
 
+  group('details and sizes', () {
+    test('every detail code the Rust side emits is translated', () {
+      const emitted = [
+        'udp_probe_unsupported',
+        'udp_nat_timeout',
+        'not_used',
+        'lost_race',
+        'udp_punch_not_used',
+        'not_configured',
+        'public_api',
+        'disabled_by_option',
+        'force_relay',
+        'proxy',
+        'timeout',
+        'http_5xx',
+      ];
+      expect(kChannelDetailCodes.keys.toList(), emitted);
+      for (final code in emitted) {
+        final text = channelDetailText(code, tr);
+        expect(text, isNot(code));
+        expect(cn[kChannelDetailCodes[code]], isNotNull, reason: code);
+        expect(text, isNot(kChannelDetailCodes[code]), reason: code);
+      }
+      expect(channelDetailText('lost_race', tr), '未使用（其他通道先连上）');
+    });
+
+    test('every key the view uses has a Chinese text', () {
+      for (final id in ids) {
+        expect(channelName(id, tr), isNot(id));
+        expect(channelShortName(id, tr), isNot(id));
+      }
+      for (final st in [
+        kQmInUse,
+        kQmReachable,
+        kQmUnreachable,
+        kQmNotTried,
+        kQmDisabled,
+        kQmChecking
+      ]) {
+        expect(channelStateText(st, tr), isNot(st));
+      }
+    });
+
+    test('an IPv6 host is bracketed', () {
+      expect(ChannelInfo({'host': '::1', 'port': 443}).address, '[::1]:443');
+      expect(ChannelInfo({'host': '[::1]', 'port': 443}).address, '[::1]:443');
+      expect(ChannelInfo({'host': 'example.com'}).address, 'example.com');
+    });
+
+    test('the size formula', () {
+      var z = qualityMonitorMaxSize(const Size(1280, 800), expanded: true);
+      expect(z, const Size(420, 600));
+      z = qualityMonitorMaxSize(const Size(1280, 800), expanded: false);
+      expect(z.width, 260);
+      z = qualityMonitorMaxSize(const Size(400, 300), expanded: true);
+      expect(z, const Size(376, 225));
+      z = qualityMonitorMaxSize(const Size(10, 10), expanded: true);
+      expect(z.width, 0);
+    });
+
+    testWidgets('a long entry name does not overflow at 400 px',
+        (tester) async {
+      final snap = parseChannelSnapshot({
+        'channels': [
+          for (final id in ids)
+            channel(id, 'reachable', extra: {
+              'entry': 'a-very-long-entry-name-of-some-office-' * 3,
+              'host': 'a-very-long-host-name.example.com',
+            })
+        ]
+      });
+      await pump(tester, 400, snapshot: snap, expanded: true);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('the app in the background', () {
+    final sent = <String>[];
+    QualityMonitorModel make({bool show = false}) {
+      sent.clear();
+      return QualityMonitorModel(WeakReference(_FakeFFI()),
+          getOption: (k) => '',
+          setOption: (k, v) {},
+          getShow: (id) async => show,
+          setSessionOption: (id, n, v) => sent.add('$n=$v'));
+    }
+
+    test('pauses even while the monitor is not shown yet, and resumes',
+        () {
+      final m = make();
+      m.onAppVisibility(_sessionId, false);
+      m.onAppVisibility(_sessionId, false);
+      m.onAppVisibility(_sessionId, true);
+      m.onAppVisibility(_sessionId, true);
+      expect(sent, ['quality-monitor-visible=N', 'quality-monitor-visible=Y']);
+    });
+
+    test('a pause before the session knew is sent once the check is done',
+        () async {
+      final m = make(show: true);
+      m.onAppVisibility(_sessionId, false);
+      sent.clear();
+      await m.checkShowQualityMonitor(_sessionId);
+      expect(m.show, isTrue);
+      expect(sent, ['quality-monitor-visible=N']);
+      // In the foreground the check sends nothing.
+      m.onAppVisibility(_sessionId, true);
+      sent.clear();
+      await m.checkShowQualityMonitor(_sessionId);
+      expect(sent, isEmpty);
+    });
+
+    test('a reset forgets the last session, the pause included', () async {
+      final m = make(show: true);
+      await m.checkShowQualityMonitor(_sessionId);
+      m.updateChannelStatus({'data': fullJson()});
+      m.onAppVisibility(_sessionId, false);
+      m.reset();
+      expect(m.show, isFalse);
+      expect(m.channels, isNull);
+      sent.clear();
+      // The new session's first background is not short-circuited.
+      m.onAppVisibility(_sessionId, false);
+      expect(sent, ['quality-monitor-visible=N']);
+    });
+  });
+
   group('the panel', () {
     testWidgets('collapsed: the metrics and the dot line, no rows',
         (tester) async {
@@ -282,7 +391,7 @@ void main() {
       expect(find.text('不可达'), findsOneWidget);
       expect(find.text('UDP 无法探测'), findsOneWidget);
       expect(find.text('connection refused by 127.0.0.1'), findsOneWidget);
-      expect(find.textContaining('127.0.0.1:2000'), findsOneWidget);
+      expect(find.textContaining('ICE connected'), findsOneWidget);
       expect(find.textContaining('stun.example.com:3478'), findsOneWidget);
       expect(find.text('WebRTC · 建连 420 毫秒 · 每 10 秒更新'), findsOneWidget);
       expect(find.byIcon(Icons.expand_less), findsOneWidget);

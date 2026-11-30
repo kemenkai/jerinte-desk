@@ -226,12 +226,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // A phone in the background must not keep probing for the monitor.
-    if (state == AppLifecycleState.resumed) {
-      gFFI.qualityMonitorModel.onAppVisibility(sessionId, true);
-    } else if (state == AppLifecycleState.paused ||
-        state == AppLifecycleState.inactive) {
-      gFFI.qualityMonitorModel.onAppVisibility(sessionId, false);
-    }
+    gFFI.qualityMonitorModel.onAppVisibility(
+        sessionId, state == AppLifecycleState.resumed);
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
     }
