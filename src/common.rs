@@ -3440,6 +3440,31 @@ mod tests {
     }
 
     #[test]
+    fn relay_lan_addr_ignores_duplicates_and_wrong_wire_type() {
+        let addr: SocketAddr = "192.168.7.9:4567".parse().unwrap();
+        let encoded = hbb_common::AddrMangle::encode(addr);
+        let mut dup = RelayResponse::default();
+        dup.mut_unknown_fields()
+            .add_length_delimited(super::RELAY_RESPONSE_LAN_ADDR, encoded.clone());
+        dup.mut_unknown_fields()
+            .add_length_delimited(super::RELAY_RESPONSE_LAN_ADDR, encoded.clone());
+        assert_eq!(super::relay_response_lan_addr(&dup), None);
+        let mut varint = RelayResponse::default();
+        varint
+            .mut_unknown_fields()
+            .add_varint(super::RELAY_RESPONSE_LAN_ADDR, 1);
+        assert_eq!(super::relay_response_lan_addr(&varint), None);
+        let mut mixed = RelayResponse::default();
+        mixed
+            .mut_unknown_fields()
+            .add_length_delimited(super::RELAY_RESPONSE_LAN_ADDR, encoded);
+        mixed
+            .mut_unknown_fields()
+            .add_varint(super::RELAY_RESPONSE_LAN_ADDR, 1);
+        assert_eq!(super::relay_response_lan_addr(&mixed), None);
+    }
+
+    #[test]
     fn relay_lan_addr_decoder_rejects_malformed_and_non_private_addresses() {
         let encoded = |addr: &str| hbb_common::AddrMangle::encode(addr.parse().unwrap());
         assert!(super::decode_private_ipv4_addr(&[]).is_none());

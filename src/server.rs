@@ -213,24 +213,45 @@ async fn accept_on_listener(
     close_listener_after_accept: bool,
 ) -> ResultType<()> {
     log::info!("Server listening on: {}", &listener.local_addr()?);
-    if let Ok((stream, addr)) = timeout(wait_ms, listener.accept()).await? {
-        if close_listener_after_accept {
-            drop(listener);
-        }
-        // The peer is in: the place goes back before the session runs, as every punch's does.
-        drop(slot);
-        stream.set_nodelay(true).ok();
-        let stream_addr = stream.local_addr()?;
-        create_tcp_connection(
-            server,
-            Stream::from(stream, stream_addr),
-            addr,
-            secure,
-            meta,
-        )
-        .await?;
-    }
+    let Some((stream, addr)) =
+        accept_one(listener, slot, wait_ms, close_listener_after_accept).await?
+    else {
+        return Ok(());
+    };
+    stream.set_nodelay(true).ok();
+    let stream_addr = stream.local_addr()?;
+    create_tcp_connection(
+        server,
+        Stream::from(stream, stream_addr),
+        addr,
+        secure,
+        meta,
+    )
+    .await?;
     Ok(())
+}
+
+/// Wait up to `wait_ms` for the one connection. The punch's place is given back on every exit:
+/// the moment the peer is in, as every punch's is, or when the wait ends without one.
+async fn accept_one(
+    listener: tokio::net::TcpListener,
+    slot: crate::rendezvous_mediator::PunchSlot,
+    wait_ms: u64,
+    close_listener_after_accept: bool,
+) -> ResultType<Option<(tokio::net::TcpStream, SocketAddr)>> {
+    match timeout(wait_ms, listener.accept()).await? {
+        Ok(accepted) => {
+            if close_listener_after_accept {
+                drop(listener);
+            }
+            drop(slot);
+            Ok(Some(accepted))
+        }
+        Err(e) => {
+            log::warn!("accept on {:?} failed: {}", listener.local_addr().ok(), e);
+            Ok(None)
+        }
+    }
 }
 
 pub async fn create_tcp_connection(
@@ -1134,5 +1155,45 @@ mod windows_gui_startup_tests {
             Some(CHILD_SUCCESS_EXIT_CODE),
             "GUI subprocess did not complete the startup assertions"
         );
+    }
+}
+
+#[cfg(test)]
+mod accept_tests {
+    use super::accept_one;
+    use std::sync::atomic::Ordering;
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn listener() -> (TcpListener, std::net::SocketAddr) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        (l, a)
+    }
+
+    #[tokio::test]
+    async fn one_connection_is_taken_then_listener_closes_and_slot_is_released() {
+        let (l, addr) = listener().await;
+        let (slot, places) = crate::rendezvous_mediator::test_slot();
+        assert_eq!(places.load(Ordering::SeqCst), 1);
+        let first = TcpStream::connect(addr).await.unwrap();
+        let got = accept_one(l, slot, 2_000, true).await.unwrap();
+        assert!(got.is_some());
+        assert_eq!(places.load(Ordering::SeqCst), 0, "slot back after accept");
+        drop(first);
+        // The listener was dropped with the accept: nobody takes a second connection.
+        assert!(TcpStream::connect(addr).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn timeout_returns_after_the_limit_and_releases_the_slot() {
+        let (l, _addr) = listener().await;
+        let (slot, places) = crate::rendezvous_mediator::test_slot();
+        let started = std::time::Instant::now();
+        let res = accept_one(l, slot, 100, true).await;
+        assert!(res.is_err(), "no peer: the wait times out");
+        let took = started.elapsed();
+        assert!(took >= std::time::Duration::from_millis(90), "{:?}", took);
+        assert!(took < std::time::Duration::from_secs(2), "{:?}", took);
+        assert_eq!(places.load(Ordering::SeqCst), 0, "slot back on timeout");
     }
 }

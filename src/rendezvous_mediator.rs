@@ -183,6 +183,15 @@ fn answer_goes_over_tcp(has_offer: bool, udp_port: i32, has_answer: bool) -> boo
     has_offer && (udp_port <= 0 || has_answer)
 }
 
+/// A slot from a private one-place pool, with its counter, so a test can watch the give-back
+/// without sharing the global pools with other tests.
+#[cfg(test)]
+pub(crate) fn test_slot() -> (PunchSlot, &'static AtomicUsize) {
+    let pool: &'static PunchPool = Box::leak(Box::new(PunchPool::new(1)));
+    let slot = pool.take().expect("a fresh pool has a place");
+    (slot, &pool.places)
+}
+
 /// One of a pool's places, given back on drop.
 pub(crate) struct PunchSlot(&'static PunchPool);
 

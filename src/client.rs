@@ -1629,16 +1629,16 @@ impl Client {
                         if let Some(lan_addr) = lan_addr {
                             let lan_lch = lch.clone();
                             let lan_started = start;
+                            crate::channel_monitor::note_peer(
+                                &lch,
+                                lan_addr,
+                                crate::channel_monitor::Tried {
+                                    tcp: true,
+                                    ..Default::default()
+                                },
+                            );
                             connect_futures.push(
                                 async move {
-                                    crate::channel_monitor::note_peer(
-                                        &lan_lch,
-                                        lan_addr,
-                                        crate::channel_monitor::Tried {
-                                            tcp: true,
-                                            ..Default::default()
-                                        },
-                                    );
                                     let conn = crate::channel_monitor::track(
                                         &lan_lch,
                                         crate::channel_monitor::BranchId::Tcp,
@@ -1822,7 +1822,10 @@ impl Client {
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" || typ == "TCP" => {
+                            Err(e)
+                                if (typ == "WebRTC" || typ == "TCP")
+                                    && !relay_server_rr.is_empty() =>
+                            {
                                 // A direct WebRTC or LAN leg won the race but identity binding
                                 // failed. Fall back to a freshly-coordinated relay (request_relay
                                 // negotiates a new uuid, immune to the raced create_relay having
@@ -1836,7 +1839,7 @@ impl Client {
                                 drop(webrtc_guard.take());
                                 let mut relay_conn = Self::request_relay(
                                     &peer,
-                                    relay_server_rr,
+                                    relay_server_rr.clone(),
                                     &rendezvous_server,
                                     !signed_id_pk.is_empty(),
                                     &key,
@@ -1858,6 +1861,11 @@ impl Client {
                                     &mut relay_conn,
                                 )
                                 .await?;
+                                crate::channel_monitor::note_relay(
+                                    &lch,
+                                    &relay_server_rr,
+                                    relay_conn.tcp_race_stat(),
+                                );
                                 conn = relay_conn;
                                 typ = if use_ws() { "WebSocket" } else { "Relay" };
                                 // The transport is now a relay: the WebRTC win it replaced must
@@ -7330,5 +7338,102 @@ mod kx_tests {
         let (seen, decrypted) = handshake(KX_VERSION_LATEST, Some(0)).await;
         assert_eq!(seen.picked, 1);
         assert!(!seen.decrypted && !decrypted);
+    }
+
+    // The LAN leg under ws is strict: whatever the peer on the LAN does, the controller errors
+    // out (and the caller falls back to the relay) rather than carrying on in plaintext.
+    #[derive(Clone, Copy)]
+    enum FakePeer {
+        /// Sends a frame that is not a SignedId.
+        WrongMessage,
+        /// Sends a SignedId signed by a key the rendezvous root never vouched for.
+        ForgedIdentity,
+    }
+
+    async fn strict_lan_result(fake: Option<FakePeer>, vouched: bool, strict: bool) -> ResultType<()> {
+        let (rs_pk, rs_sk) = sign::gen_keypair();
+        let (peer_sign_pk, peer_sign_sk) = sign::gen_keypair();
+        let id_pk = |pk: &[u8]| {
+            IdPk {
+                id: PEER_ID.to_owned(),
+                pk: pk.to_vec().into(),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap()
+        };
+        let signed_id_pk = if vouched {
+            sign::sign(&id_pk(&peer_sign_pk.0), &rs_sk)
+        } else {
+            Vec::new()
+        };
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
+            .await
+            .unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        tokio::spawn(async move {
+            let (stream, addr) = listener.accept().await.unwrap();
+            let mut s = FramedStream::from(stream, addr);
+            let mut msg = Message::new();
+            match fake {
+                Some(FakePeer::ForgedIdentity) => {
+                    let (other_pk, other_sk) = sign::gen_keypair();
+                    let _ = other_pk;
+                    let (box_pk, _) = box_::gen_keypair();
+                    msg.set_signed_id(SignedId {
+                        id: sign::sign(&id_pk(&box_pk.0), &other_sk).into(),
+                        ..Default::default()
+                    });
+                }
+                Some(FakePeer::WrongMessage) | None => {
+                    let _ = &peer_sign_sk;
+                    msg.set_test_delay(TestDelay::default());
+                }
+            }
+            s.send(&msg).await.ok();
+            // Hold the socket open so the controller's verdict is the handshake, not an EOF.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), s.next()).await;
+        });
+        let mut conn = connect_tcp(host, 3000).await.unwrap();
+        Client::secure_connection_with(
+            PEER_ID,
+            signed_id_pk,
+            &crate::encode64(rs_pk.0),
+            &mut conn,
+            strict,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn strict_lan_handshake_refuses_a_peer_that_cannot_prove_identity() {
+        // No identity from the rendezvous server to check against.
+        let e = strict_lan_result(Some(FakePeer::WrongMessage), false, true)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("without a verified peer identity"), "{e}");
+        // Identity known, but the peer answers with something that is not a SignedId.
+        let e = strict_lan_result(Some(FakePeer::WrongMessage), true, true)
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("unexpected message type"), "{e}");
+        // Identity known, the peer's SignedId does not verify under the vouched key.
+        let e = strict_lan_result(Some(FakePeer::ForgedIdentity), true, true)
+            .await
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("could not be verified"),
+            "{e}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_strict_handshake_does_fall_through_to_plaintext() {
+        // The contrast that makes the strict flag mean something: the same wrong peer is
+        // tolerated when the leg is not strict.
+        assert!(strict_lan_result(Some(FakePeer::WrongMessage), true, false)
+            .await
+            .is_ok());
     }
 }
