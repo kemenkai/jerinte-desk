@@ -216,11 +216,7 @@ impl Drop for OffererGuard {
 }
 
 async fn note_webrtc_race_loss(lc: &RwLock<LoginConfigHandler>, stream: &WebRTCStream) {
-    let ice_state = match stream.ice_connection_state().as_str() {
-        "connected" | "completed" => crate::channel_monitor::ChannelState::Reachable,
-        "failed" | "closed" => crate::channel_monitor::ChannelState::Unreachable,
-        _ => crate::channel_monitor::ChannelState::Checking,
-    };
+    let ice_state = webrtc_ice_monitor_state(&stream.ice_connection_state());
     crate::channel_monitor::note_webrtc_progress(
         lc,
         crate::channel_monitor::WebrtcProgress {
@@ -235,17 +231,66 @@ async fn note_webrtc_race_loss(lc: &RwLock<LoginConfigHandler>, stream: &WebRTCS
     );
 }
 
-/// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
-/// relay, whose TCP connect beats ICE + DTLS + SCTP by an order of magnitude. An `is_p2p` result
-/// wins outright; a relayed one — from either side, since `webrtc_fut` is a whole punch attempt
-/// that can also end in a relay — is held for `window_ms` to give the other side a chance.
-///
-/// `others` must be non-empty (`select_ok` requires it).
+fn webrtc_ice_monitor_state(state: &str) -> crate::channel_monitor::ChannelState {
+    use crate::channel_monitor::ChannelState;
+    match state {
+        "new" | "checking" | "disconnected" => ChannelState::Checking,
+        "connected" | "completed" => ChannelState::Reachable,
+        "failed" | "closed" => ChannelState::Unreachable,
+        _ => ChannelState::Checking,
+    }
+}
+
+const WEBRTC_EARLY_RELEASE_MS: u64 = 1000;
+const WEBRTC_WINDOW_EXTENSION_MS: u64 = 800;
+type WebrtcProgressProbe<'a> = Box<dyn Fn() -> (bool, bool) + Send + Sync + 'a>;
+
+fn webrtc_progress_probe(stream: WebRTCStream) -> WebrtcProgressProbe<'static> {
+    Box::new(move || (stream.ice_ever_connected(), stream.is_connected()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayWindowDecision {
+    Keep,
+    Release,
+    Extend,
+}
+
+fn relay_window_decision(
+    progress: Option<(bool, bool)>,
+    early_checkpoint: bool,
+    extension_used: bool,
+    webrtc_pending: bool,
+) -> RelayWindowDecision {
+    match (progress, early_checkpoint, extension_used) {
+        (None, true, _) => RelayWindowDecision::Keep,
+        (Some((false, _)), true, _) => RelayWindowDecision::Release,
+        (Some((true, _)), true, _) => RelayWindowDecision::Keep,
+        (None, false, _) => RelayWindowDecision::Release,
+        (Some((true, pc_connected)), false, false) if !pc_connected || webrtc_pending => {
+            RelayWindowDecision::Extend
+        }
+        _ => RelayWindowDecision::Release,
+    }
+}
+
+/// Race WebRTC against the other transports, preferring P2P: an `is_p2p` result wins outright;
+/// a relay is held for `window_ms`. `others` must be non-empty (`select_ok` requires it).
 async fn race_transports_prefer_webrtc<'a, T: 'a>(
     webrtc_fut: BoxFuture<'a, ResultType<T>>,
     others: Vec<BoxFuture<'a, ResultType<T>>>,
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
+) -> ResultType<T> {
+    race_transports_prefer_webrtc_with_probe(webrtc_fut, others, window_ms, is_p2p, None).await
+}
+
+async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
+    webrtc_fut: BoxFuture<'a, ResultType<T>>,
+    others: Vec<BoxFuture<'a, ResultType<T>>>,
+    window_ms: u64,
+    is_p2p: impl Fn(&T) -> bool,
+    progress: Option<WebrtcProgressProbe<'a>>,
 ) -> ResultType<T> {
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
@@ -255,6 +300,14 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
     let window = tokio::time::sleep(Duration::from_millis(window_ms));
     tokio::pin!(window);
     let mut window_started = false;
+    let first_checkpoint_ms = if progress.is_some() {
+        window_ms.min(WEBRTC_EARLY_RELEASE_MS)
+    } else {
+        window_ms
+    };
+    let mut early_checkpoint = first_checkpoint_ms < window_ms;
+    let mut extension_used = false;
+    let mut base_deadline = Instant::now();
     loop {
         tokio::select! {
             res = async {
@@ -275,8 +328,9 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                     Ok(conn) => {
                         if held.is_none() {
                             held = Some(conn);
+                            base_deadline = Instant::now() + Duration::from_millis(window_ms);
                             window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
+                                Instant::now() + Duration::from_millis(first_checkpoint_ms),
                             );
                             window_started = true;
                         }
@@ -323,8 +377,9 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                         }
                         if held.is_none() {
                             held = Some(conn);
+                            base_deadline = Instant::now() + Duration::from_millis(window_ms);
                             window.as_mut().reset(
-                                Instant::now() + Duration::from_millis(window_ms),
+                                Instant::now() + Duration::from_millis(first_checkpoint_ms),
                             );
                             window_started = true;
                         }
@@ -351,10 +406,30 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
                 }
             }
             _ = &mut window, if window_started => {
-                if let Some(conn) = held.take() {
-                    return Ok(conn);
+                let current = progress.as_ref().map(|probe| probe());
+                match relay_window_decision(
+                    current,
+                    early_checkpoint,
+                    extension_used,
+                    webrtc_fut.is_some(),
+                ) {
+                    RelayWindowDecision::Extend => {
+                        extension_used = true;
+                        let deadline =
+                            base_deadline + Duration::from_millis(WEBRTC_WINDOW_EXTENSION_MS);
+                        window.as_mut().reset(deadline);
+                    }
+                    RelayWindowDecision::Release => {
+                        if let Some(conn) = held.take() {
+                            return Ok(conn);
+                        }
+                        window_started = false;
+                    }
+                    RelayWindowDecision::Keep => {
+                        early_checkpoint = false;
+                        window.as_mut().reset(base_deadline);
+                    }
                 }
-                window_started = false;
             }
         }
     }
@@ -475,6 +550,7 @@ async fn race_legs<'a, T: 'a>(
     udp: Option<BoxFuture<'a, ResultType<T>>>,
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
+    progress: Option<WebrtcProgressProbe<'a>>,
 ) -> ResultType<T> {
     let preferred_err = Arc::new(Mutex::new(None::<String>));
     let tcp_err = Arc::new(Mutex::new(None::<String>));
@@ -506,7 +582,22 @@ async fn race_legs<'a, T: 'a>(
             .boxed(),
         );
     }
-    let res = if webrtc {
+    let res = if webrtc && progress.is_some() {
+        let preferred = async move { preferred.await.map(|conn| (conn, true)) }.boxed();
+        let others = others
+            .into_iter()
+            .map(|fut| async move { fut.await.map(|conn| (conn, false)) }.boxed())
+            .collect();
+        race_transports_prefer_webrtc_with_probe(
+            preferred,
+            others,
+            window_ms,
+            |(conn, preferred_finished)| *preferred_finished || is_p2p(conn),
+            progress,
+        )
+        .await
+        .map(|(conn, _)| conn)
+    } else if webrtc {
         race_transports_prefer_webrtc(preferred, others, window_ms, is_p2p).await
     } else {
         others.push(preferred);
@@ -747,6 +838,7 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let webrtc_progress = webrtc_offerer.clone().map(webrtc_progress_probe);
         let plan = plan_legs(
             force_relay,
             udp_enabled,
@@ -919,6 +1011,7 @@ impl Client {
             udp_fut,
             Self::relay_fallback_delay_ms(),
             |result| result.0 .1,
+            webrtc_progress,
         )
         .await;
         res
@@ -1603,6 +1696,7 @@ impl Client {
                         let race_result = if let Some(webrtc) = webrtc_for_connect {
                             webrtc_guard = Some(OffererGuard::new(webrtc.clone()));
                             let mut raced = webrtc;
+                            let progress = webrtc_progress_probe(raced.clone());
                             let (lch, started) = (lch.clone(), start);
                             crate::channel_monitor::note_tried(&lch, crate::channel_monitor::Tried { webrtc: true, ..Default::default() });
                             let webrtc_fut = async move {
@@ -1633,11 +1727,12 @@ impl Client {
                                 // The peer answered WebRTC: prefer P2P. The relay result is held
                                 // for the preference window so WebRTC can win even though a relay
                                 // TCP connect completes much faster than ICE + DTLS setup.
-                                race_transports_prefer_webrtc(
+                                race_transports_prefer_webrtc_with_probe(
                                     webrtc_fut,
                                     connect_futures,
                                     Self::relay_fallback_delay_ms(),
                                     |result| result.3,
+                                    Some(progress),
                                 )
                                 .await
                             }
@@ -2023,7 +2118,10 @@ impl Client {
                 // so a viable P2P path is not abandoned before it can complete; TCP/UDP keep the
                 // tighter timeout, so a working direct connection still wins immediately, and the
                 // relay fallback only waits the extra time when direct attempts all failed.
-                let webrtc_timeout = connect_timeout.max(Self::relay_fallback_delay_ms());
+                let webrtc_timeout = connect_timeout.max(
+                    Self::relay_fallback_delay_ms()
+                        .saturating_add(WEBRTC_WINDOW_EXTENSION_MS),
+                );
                 let lch = lch.clone();
                 async move {
                     crate::channel_monitor::track(
@@ -2044,11 +2142,16 @@ impl Client {
         // kind is present.
         let direct_result = match (webrtc_fut, direct_futures.is_empty()) {
             (Some(webrtc_fut), false) => {
-                race_transports_prefer_webrtc(
+                race_transports_prefer_webrtc_with_probe(
                     webrtc_fut,
                     direct_futures,
                     Self::relay_fallback_delay_ms(),
                     |r| r.3,
+                    webrtc_guard
+                        .as_ref()
+                        .and_then(|guard| guard.stream())
+                        .cloned()
+                        .map(webrtc_progress_probe),
                 )
                 .await
             }
@@ -6542,6 +6645,7 @@ mod race_legs_tests {
             Some(err_after(100, "UDP NAT test unanswered")),
             60_000,
             |_| false,
+            None,
         )
         .await
         .unwrap_err();
@@ -6557,6 +6661,7 @@ mod race_legs_tests {
             Some(err_after(100, "no UDP socket")),
             60_000,
             |_| false,
+            None,
         )
         .await
         .unwrap_err();
@@ -6573,6 +6678,7 @@ mod race_legs_tests {
             Some(err_after(20, "UDP leg deadline")),
             60_000,
             |_| false,
+            None,
         )
         .await
         .unwrap_err();
@@ -6589,6 +6695,7 @@ mod race_legs_tests {
             Some(err_after(5, "udp")),
             60_000,
             |r| *r == "tcp",
+            None,
         )
         .await
         .unwrap();
@@ -6637,7 +6744,10 @@ mod udp_nat_memory_tests {
 
 #[cfg(test)]
 mod webrtc_race_tests {
-    use super::{race_transports_prefer_webrtc, request_allows_tcp_punch, ws_lan_direct_leg};
+    use super::{
+        race_legs, race_transports_prefer_webrtc, race_transports_prefer_webrtc_with_probe,
+        request_allows_tcp_punch, ws_lan_direct_leg, WebrtcProgressProbe,
+    };
     use hbb_common::{
         anyhow::anyhow,
         futures::future::{BoxFuture, FutureExt},
@@ -6664,6 +6774,74 @@ mod webrtc_race_tests {
 
     const NOT_P2P: fn(&&'static str) -> bool = |_| false;
 
+    #[tokio::test(start_paused = true)]
+    async fn relay_window_follows_ice_progress_from_relay_readiness() {
+        for (name, probe_times, window_ms, webrtc_ms, expected, elapsed_ms) in [
+            ("no probe", None, 2500, 60_000, "relay", 2600),
+            ("ICE still checking", Some((None, None)), 2500, 60_000, "relay", 1100),
+            ("opens within window", Some((Some(900), Some(1700))), 2500, 1800, "webrtc", 1800),
+            ("extends only once", Some((Some(900), None)), 2500, 60_000, "relay", 3400),
+            ("opens during extension", Some((Some(900), Some(2900))), 2500, 3100, "webrtc", 3100),
+            ("PC connected but DC pending", Some((Some(900), Some(1500))), 2500, 3100, "webrtc", 3100),
+            ("short configured window", Some((None, None)), 400, 60_000, "relay", 500),
+            ("short viable window", Some((Some(0), None)), 400, 60_000, "relay", 1300),
+            ("P2P wins before checkpoint", Some((None, None)), 2500, 500, "webrtc", 500),
+        ] {
+            let started = Instant::now();
+            let progress = probe_times.map(|(ice_ms, pc_ms)| {
+                Box::new(move || {
+                    let elapsed = started.elapsed();
+                    (
+                        ice_ms.map_or(false, |ms| elapsed >= Duration::from_millis(ms)),
+                        pc_ms.map_or(false, |ms| elapsed >= Duration::from_millis(ms)),
+                    )
+                }) as WebrtcProgressProbe<'static>
+            });
+            let got = race_transports_prefer_webrtc_with_probe(
+                ok_after(webrtc_ms, "webrtc"),
+                vec![ok_after(100, "relay")],
+                window_ms,
+                |tag| *tag == "webrtc",
+                progress,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, expected, "{name}");
+            assert_eq!(started.elapsed(), Duration::from_millis(elapsed_ms), "{name}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outer_race_uses_the_probe_without_restarting_an_inner_relay_hold() {
+        for (inner_relay_ms, tcp_ms, expected, elapsed_ms) in [
+            (100, 5000, "inner relay", 1100),
+            (1000, 100, "tcp relay", 1100),
+        ] {
+            let started = Instant::now();
+            let preferred = race_transports_prefer_webrtc_with_probe(
+                ok_after(60_000, "webrtc"),
+                vec![ok_after(inner_relay_ms, "inner relay")],
+                2500,
+                |tag| *tag == "webrtc",
+                Some(Box::new(|| (false, false))),
+            )
+            .boxed();
+            let got = race_legs(
+                preferred,
+                true,
+                Some(ok_after(tcp_ms, "tcp relay")),
+                None,
+                2500,
+                |tag| *tag == "webrtc",
+                Some(Box::new(|| (false, false))),
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, expected);
+            assert_eq!(started.elapsed(), Duration::from_millis(elapsed_ms));
+        }
+    }
+
     #[test]
     fn webrtc_request_never_reuses_its_signaling_socket_for_tcp_punch() {
         assert!(request_allows_tcp_punch(""));
@@ -6679,6 +6857,22 @@ mod webrtc_race_tests {
         assert!(!ws_lan_direct_leg(true, false, true, false), "not ws");
         assert!(!ws_lan_direct_leg(true, true, false, false), "option off");
         assert!(!ws_lan_direct_leg(true, true, true, true), "relay policy");
+    }
+
+    #[test]
+    fn webrtc_ice_monitor_mapping_matches_webrtc_display_values() {
+        use super::webrtc_ice_monitor_state;
+        use crate::channel_monitor::ChannelState;
+
+        for state in ["new", "checking", "disconnected", "unknown"] {
+            assert_eq!(webrtc_ice_monitor_state(state), ChannelState::Checking);
+        }
+        for state in ["connected", "completed"] {
+            assert_eq!(webrtc_ice_monitor_state(state), ChannelState::Reachable);
+        }
+        for state in ["failed", "closed"] {
+            assert_eq!(webrtc_ice_monitor_state(state), ChannelState::Unreachable);
+        }
     }
 
     // A direct result must win even when it lands first — the LAN ordering, where ICE beats the
