@@ -508,6 +508,14 @@ pub struct BranchRecord {
     /// Fork: why a branch that could have run was not started (a detail code), e.g. the UDP leg
     /// without a NAT test answer.
     pub skipped: Option<&'static str>,
+    pub webrtc_progress: Option<WebrtcProgress>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WebrtcProgress {
+    pub connected: bool,
+    pub ice_state: ChannelState,
+    pub relayed: Option<bool>,
 }
 
 /// The UDP NAT test the ID server is asked in, as it went.
@@ -576,7 +584,7 @@ impl SessionChannelRecord {
 
     fn skipped(&mut self, id: BranchId, reason: &'static str) {
         let b = &mut self.branches[id.index()];
-        if !b.tried {
+        if !b.tried || reason == "no_webrtc_answer" {
             b.skipped = Some(reason);
         }
     }
@@ -651,6 +659,12 @@ pub fn note_peer(lc: &RwLock<LoginConfigHandler>, peer: SocketAddr, tried: Tried
 /// Fork: the branch `id` was not started, for the reason `reason` (a detail code).
 pub fn note_skipped(lc: &RwLock<LoginConfigHandler>, id: BranchId, reason: &'static str) {
     with_record(lc, |r| r.skipped(id, reason));
+}
+
+pub fn note_webrtc_progress(lc: &RwLock<LoginConfigHandler>, progress: WebrtcProgress) {
+    with_record(lc, |r| {
+        r.branches[BranchId::Webrtc.index()].webrtc_progress = Some(progress)
+    });
 }
 
 pub fn note_tried(lc: &RwLock<LoginConfigHandler>, tried: Tried) {
@@ -857,6 +871,13 @@ fn peer_item(
         return item;
     }
     if tried {
+        if let Some(reason) = branches
+            .iter()
+            .map(|b| rec.branch(*b))
+            .find_map(|b| b.skipped.filter(|reason| *reason == "no_webrtc_answer"))
+        {
+            return item.detail(reason);
+        }
         let failed = branches
             .iter()
             .map(|b| rec.branch(*b))
@@ -868,7 +889,10 @@ fn peer_item(
                 item.rtt_ms = b.ms;
                 item
             }
-            None => item.detail("lost_race"),
+            None => {
+                item.state = ChannelState::Checking;
+                item.detail("lost_race")
+            }
         };
     }
     match gate {
@@ -1065,9 +1089,27 @@ fn webrtc_item(
     item.host = None;
     item.port = None;
     let in_use = item.state == ChannelState::InUse;
+    let progress = view.record.branch(BranchId::Webrtc).webrtc_progress;
+    if !in_use && item.detail.as_deref() == Some("lost_race") {
+        if let Some(progress) = progress {
+            item.state = if progress.connected {
+                ChannelState::Reachable
+            } else {
+                ChannelState::Checking
+            };
+        }
+    }
     item.ice = Some(IceInfo {
-        state: item.state,
-        relayed: in_use.then_some(!direct),
+        state: if in_use {
+            item.state
+        } else {
+            progress.map_or(item.state, |p| p.ice_state)
+        },
+        relayed: if in_use {
+            Some(!direct)
+        } else {
+            progress.and_then(|p| p.relayed)
+        },
     });
     let hint = targets.stun.first().cloned().unwrap_or_default();
     let blank = |state| StunInfo {
@@ -2044,10 +2086,50 @@ mod tests {
         let u = item(&s, ChannelId::UdpPunch);
         assert_eq!(
             (u.state, u.detail.as_deref()),
-            (ChannelState::NotTried, Some("lost_race"))
+            (ChannelState::Checking, Some("lost_race"))
         );
         assert_eq!(item(&s, ChannelId::Kcp).detail.as_deref(), Some("udp_punch_not_used"));
         assert_eq!(item(&s, ChannelId::Webrtc).detail.as_deref(), Some("not_used"));
+
+        let mut v = lost_view("Relay");
+        v.record.tried(Tried {
+            webrtc: true,
+            ..Default::default()
+        });
+        v.record.branches[BranchId::Webrtc.index()].webrtc_progress = Some(WebrtcProgress {
+            connected: true,
+            ice_state: ChannelState::Reachable,
+            relayed: Some(false),
+        });
+        let s = snapshot(&targets, &probes, &v);
+        let w = item(&s, ChannelId::Webrtc);
+        assert_eq!(
+            (w.state, w.detail.as_deref()),
+            (ChannelState::Reachable, Some("lost_race"))
+        );
+        assert_eq!(w.ice.as_ref().unwrap().state, ChannelState::Reachable);
+        assert_eq!(w.ice.as_ref().unwrap().relayed, Some(false));
+
+        v.record.branches[BranchId::Webrtc.index()].webrtc_progress = Some(WebrtcProgress {
+            connected: false,
+            ice_state: ChannelState::Checking,
+            relayed: None,
+        });
+        let s = snapshot(&targets, &probes, &v);
+        let w = item(&s, ChannelId::Webrtc);
+        assert_eq!(
+            (w.state, w.detail.as_deref()),
+            (ChannelState::Checking, Some("lost_race"))
+        );
+        assert_eq!(w.ice.as_ref().unwrap().state, ChannelState::Checking);
+
+        v.record.skipped(BranchId::Webrtc, "no_webrtc_answer");
+        let s = snapshot(&targets, &probes, &v);
+        let w = item(&s, ChannelId::Webrtc);
+        assert_eq!(
+            (w.state, w.detail.as_deref()),
+            (ChannelState::NotTried, Some("no_webrtc_answer"))
+        );
 
         // The UDP leg was not started: its reason is the row's detail; a start overrides it.
         let mut v = lost_view("Relay");

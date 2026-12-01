@@ -267,6 +267,7 @@ void main() {
         'symmetric_nat',
         'not_used',
         'lost_race',
+        'no_webrtc_answer',
         'udp_punch_not_used',
         'not_configured',
         'public_api',
@@ -284,6 +285,7 @@ void main() {
         expect(text, isNot(kChannelDetailCodes[code]), reason: code);
       }
       expect(channelDetailText('lost_race', tr), '未使用（其他通道先连上）');
+      expect(channelDetailText('no_webrtc_answer', tr), '未收到 WebRTC 应答');
     });
 
     test('every key the view uses has a Chinese text', () {
@@ -438,6 +440,24 @@ void main() {
       expect(find.textContaining('stun.example.com:3478'), findsOneWidget);
       expect(find.text('WebRTC · 建连 420 毫秒 · 每 10 秒更新'), findsOneWidget);
       expect(find.byIcon(Icons.expand_less), findsOneWidget);
+    });
+
+    testWidgets('a reachable WebRTC row keeps its lost-race detail',
+        (tester) async {
+      final snapshot = parseChannelSnapshot({
+        'active_transport': 'Relay',
+        'channels': [
+          {
+            'id': 'webrtc',
+            'state': 'reachable',
+            'detail': 'lost_race',
+            'ice': {'state': 'checking', 'relayed': false},
+          }
+        ],
+      })!;
+      await pump(tester, 400, snapshot: snapshot, expanded: true);
+      expect(find.textContaining('未使用（其他通道先连上）'), findsOneWidget);
+      expect(find.textContaining('ICE 检测中'), findsOneWidget);
     });
 
     testWidgets('the button calls back', (tester) async {

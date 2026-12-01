@@ -937,5 +937,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Symmetric NAT, UDP not used", "对称型 NAT，未使用 UDP"),
         ("TCP {} ms", "TCP {} 毫秒"),
         ("{} handshakes", "{} 次握手"),
+        ("No WebRTC answer", "未收到 WebRTC 应答"),
     ].iter().cloned().collect();
 }

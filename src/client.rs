@@ -215,6 +215,26 @@ impl Drop for OffererGuard {
     }
 }
 
+async fn note_webrtc_race_loss(lc: &RwLock<LoginConfigHandler>, stream: &WebRTCStream) {
+    let ice_state = match stream.ice_connection_state().as_str() {
+        "connected" | "completed" => crate::channel_monitor::ChannelState::Reachable,
+        "failed" | "closed" => crate::channel_monitor::ChannelState::Unreachable,
+        _ => crate::channel_monitor::ChannelState::Checking,
+    };
+    crate::channel_monitor::note_webrtc_progress(
+        lc,
+        crate::channel_monitor::WebrtcProgress {
+            connected: stream.is_connected(),
+            ice_state,
+            relayed: if stream.is_connected() {
+                stream.is_relayed().await
+            } else {
+                None
+            },
+        },
+    );
+}
+
 /// Race WebRTC against the other transports, preferring P2P: `select_ok` would always pick the
 /// relay, whose TCP connect beats ICE + DTLS + SCTP by an order of magnitude. An `is_p2p` result
 /// wins outright; a relayed one — from either side, since `webrtc_fut` is a whole punch attempt
@@ -709,10 +729,17 @@ impl Client {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
+            let started = Instant::now();
             match WebRTCStream::new("", interface.is_policy_relay(), CONNECT_TIMEOUT).await {
                 Ok(stream) => Some(stream),
                 Err(err) => {
                     log::warn!("webrtc offerer setup failed: {}", err);
+                    crate::channel_monitor::note_failed(
+                        &interface.get_lch(),
+                        crate::channel_monitor::BranchId::Webrtc,
+                        &err,
+                        started.elapsed(),
+                    );
                     None
                 }
             }
@@ -1226,6 +1253,12 @@ impl Client {
                         rendezvous_server,
                         err
                     );
+                    crate::channel_monitor::note_failed(
+                        &interface.get_lch(),
+                        crate::channel_monitor::BranchId::Webrtc,
+                        &err,
+                        start.elapsed(),
+                    );
                     webrtc_offerer = None;
                     socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
                     my_addr = socket.local_addr();
@@ -1472,6 +1505,13 @@ impl Client {
                         signed_id_pk = rr.pk().into();
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
+                        if rr.webrtc_sdp_answer.is_empty() && webrtc_offerer.is_some() {
+                            crate::channel_monitor::note_skipped(
+                                &lch,
+                                crate::channel_monitor::BranchId::Webrtc,
+                                "no_webrtc_answer",
+                            );
+                        }
                         if !rr.webrtc_sdp_answer.is_empty() {
                             if let Some(guard) = webrtc_offerer.take() {
                                 // Run the awaited setup on the guard's borrowed stream so a
@@ -1482,6 +1522,12 @@ impl Client {
                                         webrtc.set_remote_endpoint(&rr.webrtc_sdp_answer).await
                                     {
                                         log::warn!("failed to set WebRTC relay answer: {}", err);
+                                        crate::channel_monitor::note_failed(
+                                            &lch,
+                                            crate::channel_monitor::BranchId::Webrtc,
+                                            &err,
+                                            start.elapsed(),
+                                        );
                                         false
                                     } else {
                                         for candidate in pending_webrtc_ice.drain(..) {
@@ -1599,6 +1645,15 @@ impl Client {
                             // Run all connection attempts concurrently, take the first success.
                             select_ok(connect_futures).await.map(|r| r.0)
                         };
+                        let webrtc_won = race_result
+                            .as_ref()
+                            .map(|(_, _, winner, _)| *winner == "WebRTC")
+                            .unwrap_or(false);
+                        if !webrtc_won {
+                            if let Some(stream) = webrtc_guard.as_ref().and_then(|g| g.stream()) {
+                                note_webrtc_race_loss(&lch, stream).await;
+                            }
+                        }
                         if let Some(stop) = webrtc_bridge_stop {
                             let _ = stop.send(());
                         }
@@ -1719,6 +1774,12 @@ impl Client {
                 let setup_ok = if let Some(webrtc) = guard.stream() {
                     if let Err(err) = webrtc.set_remote_endpoint(&webrtc_sdp_answer).await {
                         log::warn!("failed to set WebRTC answer: {}", err);
+                        crate::channel_monitor::note_failed(
+                            &interface.get_lch(),
+                            crate::channel_monitor::BranchId::Webrtc,
+                            &err,
+                            start.elapsed(),
+                        );
                         false
                     } else {
                         for candidate in pending_webrtc_ice.drain(..) {
@@ -1750,6 +1811,13 @@ impl Client {
                 drop(socket);
             }
         } else {
+            if webrtc_offerer.is_some() {
+                crate::channel_monitor::note_skipped(
+                    &interface.get_lch(),
+                    crate::channel_monitor::BranchId::Webrtc,
+                    "no_webrtc_answer",
+                );
+            }
             drop(socket);
         }
         // An offerer never adopted into a connection attempt (e.g. the peer returned no WebRTC
@@ -1988,6 +2056,15 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
+        let webrtc_won = direct_result
+            .as_ref()
+            .map(|(_, _, winner, _)| *winner == "WebRTC")
+            .unwrap_or(false);
+        if !webrtc_won {
+            if let Some(stream) = webrtc_guard.as_ref().and_then(|g| g.stream()) {
+                note_webrtc_race_loss(&lch, stream).await;
+            }
+        }
         if let Ok(won) = &direct_result {
             crate::channel_monitor::note_won(&lch, won.2);
         }

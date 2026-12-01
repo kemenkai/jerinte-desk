@@ -162,6 +162,7 @@ const kChannelDetailCodes = {
   'symmetric_nat': 'Symmetric NAT, UDP not used',
   'not_used': 'Not used in this session',
   'lost_race': 'Not used (another channel connected first)',
+  'no_webrtc_answer': 'No WebRTC answer',
   'udp_punch_not_used': 'UDP hole punching not used',
   'not_configured': 'Not configured',
   'public_api': 'Public API address, not probed',
@@ -276,7 +277,8 @@ class ChannelRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final showDetail = c.state != kQmInUse && c.state != kQmReachable;
+    final showDetail = c.state != kQmInUse &&
+        (c.state != kQmReachable || c.detail == 'lost_race');
     final detail = showDetail ? channelDetailText(c.detail, tr) : '';
     final tcpRace = tcpRaceText(c, tr);
     final ice = c.ice;
