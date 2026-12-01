@@ -9,6 +9,7 @@
     "lang": "zh-cn"
   },
   "override-settings": {
+    "allow-ws-lan-direct": "Y",
     "custom-rendezvous-server": "@secret",
     "relay-server": "@secret",
     "server-entries": "@secret",

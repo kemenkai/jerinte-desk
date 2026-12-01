@@ -9,6 +9,7 @@
   "password-command-kid": "c1",
   "password-command-pk": "@secret",
   "override-settings": {
+    "allow-ws-lan-direct": "N",
     "hide-general-settings": "Y",
     "hide-stop-service": "Y",
     "disable-change-permanent-password": "Y",
