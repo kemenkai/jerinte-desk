@@ -786,6 +786,7 @@ impl RendezvousMediator {
             server,
             rr.secure,
             false,
+            None,
             Default::default(),
             String::new(),
             meta,
@@ -801,6 +802,7 @@ impl RendezvousMediator {
         server: ServerPtr,
         secure: bool,
         initiate: bool,
+        lan_listener: Option<(tokio::net::TcpListener, PunchSlot)>,
         socket_addr_v6: bytes::Bytes,
         webrtc_sdp_answer: String,
         meta: ConnectionMeta,
@@ -843,6 +845,18 @@ impl RendezvousMediator {
             webrtc_sdp_answer,
             ..Default::default()
         };
+        let lan_listener = lan_listener.and_then(|(listener, slot)| match listener.local_addr() {
+            Ok(local_addr) => {
+                crate::set_relay_response_lan_addr(&mut rr, local_addr);
+                Some((listener, slot))
+            }
+            Err(err) => {
+                log::info!("Failed to inspect WSS LAN race listener: {err}");
+                drop(listener);
+                drop(slot);
+                None
+            }
+        });
         if initiate {
             rr.uuid = uuid.clone();
             rr.relay_server = relay_server.clone();
@@ -850,6 +864,22 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        if let Some((listener, slot)) = lan_listener {
+            let server_for_lan = server.clone();
+            let meta_for_lan = meta.clone();
+            tokio::spawn(async move {
+                crate::server::accept_connection_on_timeout(
+                    server_for_lan,
+                    listener,
+                    peer_addr,
+                    true,
+                    meta_for_lan,
+                    slot,
+                    5_000,
+                )
+                .await;
+            });
+        }
         crate::create_relay_connection(
             server,
             relay_server,
@@ -919,6 +949,7 @@ impl RendezvousMediator {
             server,
             true,
             true,
+            None,
             socket_addr_v6,
             String::new(),
             meta,
@@ -1247,6 +1278,41 @@ impl RendezvousMediator {
         let punch_v6 = peer_addr_v6.port() > 0 && !relay;
         let (slot_udp, slot_v6) = UDP_PUNCHES.take_pair(punch_udp, punch_v6);
         let slot_tcp = punch_tcp.then(|| TCP_PUNCHES.take()).flatten();
+        let lan_listener = if crate::ws_lan_race_listener_allowed(
+            crate::punch_hole_lan_race_allowed(&ph),
+            !ph.webrtc_sdp_offer.is_empty(),
+            use_ws(),
+            crate::ws_lan_direct_allowed(),
+            Config::is_proxy(),
+            config::is_disable_tcp_listen(),
+            ph.force_relay,
+        ) {
+            let via = match &self.addr {
+                TargetAddr::Ip(addr) => Some(*addr),
+                _ => None,
+            };
+            match via.and_then(|_| TCP_PUNCHES.take()).zip(via) {
+                Some((slot, via)) => match ws_lan_listener(peer_addr, via).await {
+                    Ok(listener) => Some((listener, slot)),
+                    Err(err) => {
+                        log::info!("Failed to open WSS LAN race listener: {err}");
+                        drop(slot);
+                        None
+                    }
+                },
+                None => {
+                    hbb_common::throttled_log!(
+                        PUNCH_LOG_INTERVAL,
+                        warn,
+                        "declined a WSS LAN race listener: {} TCP punches already in flight",
+                        TCP_PUNCHES.max
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if punch_v6 {
             socket_addr_v6 = start_ipv6(
                 peer_addr_v6,
@@ -1286,6 +1352,7 @@ impl RendezvousMediator {
                     server,
                     true,
                     true,
+                    lan_listener,
                     socket_addr_v6.clone(),
                     webrtc_sdp_answer.clone(),
                     meta,

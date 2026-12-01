@@ -55,7 +55,10 @@ use hbb_common::{
     rand,
     rendezvous_proto::*,
     sha2::{Digest, Sha256},
-    socket_client::{connect_tcp, connect_tcp_local, connect_tcp_single, ipv4_to_ipv6, new_direct_udp_for_unverified},
+    socket_client::{
+        connect_tcp, connect_tcp_local, connect_tcp_local_single, connect_tcp_single, ipv4_to_ipv6,
+        new_direct_udp_for_unverified,
+    },
     sodiumoxide::{base64, crypto::sign},
     timeout,
     tokio::{
@@ -641,6 +644,22 @@ const UDP_LEG_DEADLINE_MS: u64 = 1500;
 /// win is kept rather than overridden by the relay ws otherwise forces.
 fn ws_lan_direct_leg(is_local: bool, ws: bool, allowed: bool, policy_relay: bool) -> bool {
     is_local && ws && allowed && !policy_relay
+}
+
+fn ws_lan_response_leg(
+    has_addr: bool,
+    has_offer: bool,
+    ws: bool,
+    allowed: bool,
+    proxy: bool,
+    policy_relay: bool,
+    lan_route: bool,
+) -> bool {
+    has_addr
+        && has_offer
+        && ws_lan_direct_leg(true, ws, allowed, policy_relay)
+        && !proxy
+        && lan_route
 }
 
 /// How long the LAN leg under ws waits for the peer's signed id. A peer reached over the LAN signs
@@ -1596,6 +1615,41 @@ impl Client {
                             }
                         }
                         signed_id_pk = rr.pk().into();
+                        let lan_addr = crate::relay_response_lan_addr(&rr).filter(|addr| {
+                            ws_lan_response_leg(
+                                true,
+                                carries_offer,
+                                use_ws(),
+                                crate::ws_lan_direct_allowed(),
+                                Config::is_proxy(),
+                                interface.is_policy_relay(),
+                                crate::ws_lan_direct_usable(*addr),
+                            )
+                        });
+                        if let Some(lan_addr) = lan_addr {
+                            let lan_lch = lch.clone();
+                            let lan_started = start;
+                            connect_futures.push(
+                                async move {
+                                    crate::channel_monitor::note_peer(
+                                        &lan_lch,
+                                        lan_addr,
+                                        crate::channel_monitor::Tried {
+                                            tcp: true,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let conn = crate::channel_monitor::track(
+                                        &lan_lch,
+                                        crate::channel_monitor::BranchId::Tcp,
+                                        connect_tcp_local_single(lan_addr, None, 1_000).await,
+                                        || lan_started.elapsed(),
+                                    )?;
+                                    Ok((conn, None, "TCP", true))
+                                }
+                                .boxed(),
+                            );
+                        }
                         let mut webrtc_bridge_stop = None;
                         let mut webrtc_for_connect = None;
                         if rr.webrtc_sdp_answer.is_empty() && webrtc_offerer.is_some() {
@@ -1758,24 +1812,25 @@ impl Client {
                         crate::channel_monitor::note_won(&lch, typ);
                         feedback = rr.feedback;
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
-                        let pk = match Self::secure_connection(
+                        let pk = match Self::secure_connection_with(
                             &peer,
                             signed_id_pk.clone(),
                             &key,
                             &mut conn,
+                            typ == "TCP",
                         )
                         .await
                         {
                             Ok(pk) => pk,
-                            Err(e) if typ == "WebRTC" => {
-                                // WebRTC won the race but identity/DTLS binding failed. Fall back
-                                // to a freshly-coordinated relay (request_relay negotiates a new
-                                // uuid, immune to the raced create_relay having consumed the
-                                // original pairing) so a bad WebRTC handshake does not kill the
-                                // whole session when relay is available.
+                            Err(e) if typ == "WebRTC" || typ == "TCP" => {
+                                // A direct WebRTC or LAN leg won the race but identity binding
+                                // failed. Fall back to a freshly-coordinated relay (request_relay
+                                // negotiates a new uuid, immune to the raced create_relay having
+                                // consumed the original pairing) so a bad direct handshake does
+                                // not kill the whole session when relay is available.
                                 log::warn!(
-                                    "WebRTC secure handshake failed ({}), falling back to relay",
-                                    e
+                                    "{} secure handshake failed ({}), falling back to relay",
+                                    typ, e
                                 );
                                 crate::channel_monitor::note_failed_after_win(&lch, typ, &e, start.elapsed());
                                 drop(webrtc_guard.take());
@@ -1792,9 +1847,8 @@ impl Client {
                                 .await
                                 .map_err(|relay_e| {
                                     anyhow!(
-                                        "WebRTC secure failed ({}); relay fallback also failed: {}",
-                                        e,
-                                        relay_e
+                                        "{} secure failed ({}); relay fallback also failed: {}",
+                                        typ, e, relay_e
                                     )
                                 })?;
                                 let pk = Self::secure_connection(
@@ -6746,7 +6800,7 @@ mod udp_nat_memory_tests {
 mod webrtc_race_tests {
     use super::{
         race_legs, race_transports_prefer_webrtc, race_transports_prefer_webrtc_with_probe,
-        request_allows_tcp_punch, ws_lan_direct_leg, WebrtcProgressProbe,
+        request_allows_tcp_punch, ws_lan_direct_leg, ws_lan_response_leg, WebrtcProgressProbe,
     };
     use hbb_common::{
         anyhow::anyhow,
@@ -6872,6 +6926,26 @@ mod webrtc_race_tests {
         }
         for state in ["failed", "closed"] {
             assert_eq!(webrtc_ice_monitor_state(state), ChannelState::Unreachable);
+        }
+    }
+
+    #[test]
+    fn ws_lan_response_leg_requires_a_valid_offer_address_and_route() {
+        assert!(ws_lan_response_leg(
+            true, true, true, true, false, false, true
+        ));
+        for (has_addr, has_offer, ws, allowed, proxy, policy, route) in [
+            (false, true, true, true, false, false, true),
+            (true, false, true, true, false, false, true),
+            (true, true, false, true, false, false, true),
+            (true, true, true, false, false, false, true),
+            (true, true, true, true, true, false, true),
+            (true, true, true, true, false, true, true),
+            (true, true, true, true, false, false, false),
+        ] {
+            assert!(!ws_lan_response_leg(
+                has_addr, has_offer, ws, allowed, proxy, policy, route
+            ));
         }
     }
 

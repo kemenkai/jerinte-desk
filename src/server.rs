@@ -199,7 +199,7 @@ async fn accept_connection_(
     // there is TIME_WAIT before socket really released, so sometimes we
     // see "Only one usage of each socket address is normally permitted" on windows sometimes,
     let listener = new_listener(local_addr, true).await?;
-    accept_on_listener(server, listener, secure, meta, slot).await
+    accept_on_listener(server, listener, secure, meta, slot, CONNECT_TIMEOUT, false).await
 }
 
 /// Take the one connection the peer was told to make to `listener`.
@@ -209,9 +209,14 @@ async fn accept_on_listener(
     secure: bool,
     meta: ConnectionMeta,
     slot: crate::rendezvous_mediator::PunchSlot,
+    wait_ms: u64,
+    close_listener_after_accept: bool,
 ) -> ResultType<()> {
     log::info!("Server listening on: {}", &listener.local_addr()?);
-    if let Ok((stream, addr)) = timeout(CONNECT_TIMEOUT, listener.accept()).await? {
+    if let Ok((stream, addr)) = timeout(wait_ms, listener.accept()).await? {
+        if close_listener_after_accept {
+            drop(listener);
+        }
         // The peer is in: the place goes back before the session runs, as every punch's does.
         drop(slot);
         stream.set_nodelay(true).ok();
@@ -394,7 +399,25 @@ pub(crate) async fn accept_connection_on(
     meta: ConnectionMeta,
     slot: crate::rendezvous_mediator::PunchSlot,
 ) {
-    if let Err(err) = accept_on_listener(server, listener, secure, meta, slot).await {
+    if let Err(err) =
+        accept_on_listener(server, listener, secure, meta, slot, CONNECT_TIMEOUT, false).await
+    {
+        log::warn!("Failed to accept connection from {}: {}", peer_addr, err);
+    }
+}
+
+pub(crate) async fn accept_connection_on_timeout(
+    server: ServerPtr,
+    listener: tokio::net::TcpListener,
+    peer_addr: SocketAddr,
+    secure: bool,
+    meta: ConnectionMeta,
+    slot: crate::rendezvous_mediator::PunchSlot,
+    wait_ms: u64,
+) {
+    if let Err(err) =
+        accept_on_listener(server, listener, secure, meta, slot, wait_ms, true).await
+    {
         log::warn!("Failed to accept connection from {}: {}", peer_addr, err);
     }
 }

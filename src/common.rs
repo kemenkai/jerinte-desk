@@ -1480,10 +1480,85 @@ pub const REGISTER_PK_WS_LAN_DIRECT: u32 = 1001;
 /// upstream's field numbers, so a server that does not know it skips it.
 pub const PUNCH_HOLE_REQUEST_DIRECT_ONLY: u32 = 1002;
 
+/// Fork: private `PunchHole` field (varint, 1 = "LAN race allowed"), set only by hbbs.
+pub const PUNCH_HOLE_LAN_RACE: u32 = 1003;
+
+/// Fork: private `RelayResponse` field carrying the one-shot LAN listener address.
+pub const RELAY_RESPONSE_LAN_ADDR: u32 = 1004;
+
 pub fn mark_punch_direct_only(req: &mut PunchHoleRequest) {
     use hbb_common::protobuf::Message as _;
     req.mut_unknown_fields()
         .add_varint(PUNCH_HOLE_REQUEST_DIRECT_ONLY, 1);
+}
+
+pub fn punch_hole_lan_race_allowed(ph: &PunchHole) -> bool {
+    use hbb_common::protobuf::UnknownValueRef;
+    let mut values = ph
+        .unknown_fields()
+        .iter()
+        .filter(|(number, _)| *number == PUNCH_HOLE_LAN_RACE)
+        .map(|(_, value)| value);
+    matches!(values.next(), Some(UnknownValueRef::Varint(1))) && values.next().is_none()
+}
+
+pub fn set_relay_response_lan_addr(response: &mut RelayResponse, addr: SocketAddr) {
+    use hbb_common::protobuf::Message as _;
+    response
+        .mut_unknown_fields()
+        .add_length_delimited(RELAY_RESPONSE_LAN_ADDR, hbb_common::AddrMangle::encode(addr));
+}
+
+pub fn relay_response_lan_addr(response: &RelayResponse) -> Option<SocketAddr> {
+    use hbb_common::protobuf::UnknownValueRef;
+    let mut values = response
+        .unknown_fields()
+        .iter()
+        .filter(|(number, _)| *number == RELAY_RESPONSE_LAN_ADDR)
+        .map(|(_, value)| value);
+    let bytes = match values.next()? {
+        UnknownValueRef::LengthDelimited(bytes) => bytes,
+        _ => return None,
+    };
+    if values.next().is_some() {
+        return None;
+    }
+    decode_private_ipv4_addr(bytes)
+}
+
+fn decode_private_ipv4_addr(bytes: &[u8]) -> Option<SocketAddr> {
+    if !(1..=18).contains(&bytes.len()) || bytes.len() > 16 {
+        return None;
+    }
+    let mut padded = [0u8; 16];
+    padded[..bytes.len()].copy_from_slice(bytes);
+    let number = u128::from_le_bytes(padded);
+    let timestamp = (number >> 17) & u32::MAX as u128;
+    let encoded_ip = number >> 49;
+    let ip = u32::try_from(encoded_ip.checked_sub(timestamp)?).ok()?;
+    let port = u16::try_from((number & 0x1ffff).checked_sub(timestamp & 0xffff)?).ok()?;
+    if port == 0 {
+        return None;
+    }
+    let ip = Ipv4Addr::from(ip.to_le_bytes());
+    (ip.is_private()
+        && ip != Ipv4Addr::BROADCAST
+        && !ip.is_loopback()
+        && !(ip.octets()[0] == 169 && ip.octets()[1] == 254)
+        && !ip.is_unspecified())
+        .then_some(SocketAddr::new(IpAddr::V4(ip), port))
+}
+
+pub fn ws_lan_race_listener_allowed(
+    marker: bool,
+    has_offer: bool,
+    ws: bool,
+    allow_direct: bool,
+    proxy: bool,
+    disable_tcp_listen: bool,
+    force_relay: bool,
+) -> bool {
+    marker && has_offer && ws && allow_direct && !proxy && !disable_tcp_listen && !force_relay
 }
 
 /// This host's address the OS would send from towards `target`. A UDP socket's connect only
@@ -3330,6 +3405,79 @@ pub fn is_valid_untrusted_peer_id(id: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn lan_race_marker_requires_one_non_duplicate_varint() {
+        use hbb_common::protobuf::UnknownValue;
+        let mut ph = PunchHole::default();
+        assert!(!super::punch_hole_lan_race_allowed(&ph));
+        ph.mut_unknown_fields()
+            .add_length_delimited(super::PUNCH_HOLE_LAN_RACE, vec![1]);
+        assert!(!super::punch_hole_lan_race_allowed(&ph));
+        ph.mut_unknown_fields().clear();
+        ph.mut_unknown_fields()
+            .add_varint(super::PUNCH_HOLE_LAN_RACE, 1);
+        assert!(super::punch_hole_lan_race_allowed(&ph));
+        ph.mut_unknown_fields()
+            .add_value(super::PUNCH_HOLE_LAN_RACE, UnknownValue::Varint(1));
+        assert!(!super::punch_hole_lan_race_allowed(&ph));
+    }
+
+    #[test]
+    fn relay_lan_addr_round_trips_and_reaches_wire() {
+        use hbb_common::protobuf::Message as _;
+        let addr = "192.168.7.9:4567".parse().unwrap();
+        let mut response = RelayResponse::default();
+        super::set_relay_response_lan_addr(&mut response, addr);
+        assert_eq!(super::relay_response_lan_addr(&response), Some(addr));
+        let mut message = RendezvousMessage::new();
+        message.set_relay_response(response);
+        let parsed =
+            RendezvousMessage::parse_from_bytes(&message.write_to_bytes().unwrap()).unwrap();
+        assert_eq!(
+            super::relay_response_lan_addr(parsed.relay_response()),
+            Some(addr)
+        );
+    }
+
+    #[test]
+    fn relay_lan_addr_decoder_rejects_malformed_and_non_private_addresses() {
+        let encoded = |addr: &str| hbb_common::AddrMangle::encode(addr.parse().unwrap());
+        assert!(super::decode_private_ipv4_addr(&[]).is_none());
+        assert!(super::decode_private_ipv4_addr(&[1; 17]).is_none());
+        assert!(super::decode_private_ipv4_addr(&encoded("192.168.1.2:1234")[..2]).is_none());
+        for addr in [
+            "127.0.0.1:1234",
+            "169.254.1.2:1234",
+            "0.0.0.0:1234",
+            "224.0.0.1:1234",
+            "255.255.255.255:1234",
+            "8.8.8.8:1234",
+            "192.168.1.2:0",
+            "[::1]:1234",
+        ] {
+            assert!(
+                super::decode_private_ipv4_addr(&encoded(addr)).is_none(),
+                "{addr}"
+            );
+        }
+        assert!(super::decode_private_ipv4_addr(&encoded("10.2.3.4:1234")).is_some());
+    }
+
+    #[test]
+    fn ws_lan_race_listener_requires_all_local_conditions() {
+        let allowed = [true, true, true, true, false, false, false];
+        assert!(super::ws_lan_race_listener_allowed(
+            allowed[0], allowed[1], allowed[2], allowed[3], allowed[4], allowed[5], allowed[6]
+        ));
+        for index in 0..7 {
+            let mut flags = allowed;
+            flags[index] = if index >= 4 { true } else { false };
+            assert!(!super::ws_lan_race_listener_allowed(
+                flags[0], flags[1], flags[2], flags[3], flags[4], flags[5], flags[6]
+            ));
+        }
+    }
+
     #[test]
     fn ipv6_probe_prefers_configured_stun() {
         use super::ipv6_probe_stun_servers as f;
