@@ -72,9 +72,11 @@ fn window_second(qos: &mut VideoQoS, wait_ms: u64, delivered_kbps: Option<f32>) 
     sync(qos);
     qos.record_window_wait(DISPLAY, Duration::from_millis(wait_ms));
     if wait_ms >= 100 {
-        qos.record_window_frame(DISPLAY, true);
-        qos.advance_ms(700);
-        qos.record_window_frame(DISPLAY, true);
+        // Ten held-up frames over 700 ms (a still screen's two or three would prove nothing).
+        for _ in 0..10 {
+            qos.record_window_frame(DISPLAY, true);
+            qos.advance_ms(70);
+        }
     }
     qos.update_display_rates_with_ack(
         DISPLAY,
@@ -1835,4 +1837,42 @@ fn restart_only_encoder_without_a_window_signal_is_as_before() {
     assert_eq!(qos.fresh_window_signal(), None);
     qos.update_display_data(DISPLAY, 22);
     assert!(!qos.take_restart_request(DISPLAY));
+}
+
+/// Seconds of a quiet encoder: `fps` frames a second, `held(second, i)` of them held up by the
+/// window for 50 ms each, with 3 Mbps acknowledged against the 7.2 Mbps nominal.
+fn quiet_seconds(qos: &mut VideoQoS, seconds: u64, fps: u64, held: impl Fn(u64, u64) -> bool) -> bool {
+    for second in 0..seconds {
+        alternating_second(qos, fps, 50, |i| held(second, i), 3_000.0);
+        qos.update_display_data(DISPLAY, fps as usize);
+        if qos.take_restart_request(DISPLAY) {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn a_still_screen_with_every_frame_held_by_a_keyframe_does_not_cut() {
+    for fps in [2, 5] {
+        let mut qos = session(7200.0 / BASE_KBPS);
+        let before = qos.ratio();
+        quiet_seconds(&mut qos, 10, fps, |_, _| true);
+        assert_eq!(qos.ratio(), before, "VBR at {fps} fps");
+        let mut qos = restart_only_at_7_2_mbps();
+        qos.advance_ms(30_000);
+        assert!(!quiet_seconds(&mut qos, 10, fps, |_, _| true), "restart-only at {fps} fps");
+    }
+}
+
+#[test]
+fn one_large_keyframe_holding_three_frames_does_not_cut() {
+    let first_three = |second: u64, i: u64| second == 0 && i < 3;
+    let mut qos = session(7200.0 / BASE_KBPS);
+    let before = qos.ratio();
+    quiet_seconds(&mut qos, 10, 30, first_three);
+    assert_eq!(qos.ratio(), before);
+    let mut qos = restart_only_at_7_2_mbps();
+    qos.advance_ms(30_000);
+    assert!(!quiet_seconds(&mut qos, 10, 30, first_three));
 }

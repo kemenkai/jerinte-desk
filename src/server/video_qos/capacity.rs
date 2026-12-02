@@ -981,6 +981,13 @@ fn window_limited(display: &mut DisplayData, now: Instant) -> bool {
     let frames = display.window_frames.len();
     let blocked = display.window_frames.iter().filter(|(_, b)| *b).count();
     let waited: u64 = display.window_waits.iter().map(|(_, ms)| *ms).sum();
+    // Too few frames in the second say how little the encoder put out (a still screen, one
+    // keyframe held up a few frames), not that the path is narrow: nothing is judged on them.
+    if frames < WINDOW_LIMITED_FRAMES {
+        display.window_limited_checks = 0;
+        display.window_blocked_for = Duration::ZERO;
+        return false;
+    }
     let limited = (blocked >= WINDOW_LIMITED_FRAMES
         && blocked as f32 >= frames as f32 * WINDOW_LIMITED_SHARE)
         || waited >= WINDOW_LIMITED_WAIT_MS;

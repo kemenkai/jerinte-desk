@@ -15,6 +15,9 @@ const MIN_RTT: u32 = 20;
 const MAX_WAIT: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
 const ACK_RATE_MAX_AGE: Duration = Duration::from_secs(1);
+/// A connection with bytes in flight whose ACKs have not progressed for this long is hung, not
+/// congested (a congested path still delivers, and the ACKs keep coming): it does not hold frames.
+const ACK_STALE_MS: u64 = 3_000;
 
 type Subscription = (VideoSource, usize);
 
@@ -81,6 +84,9 @@ impl ConnectionState {
 struct Registry {
     connections: HashMap<i32, Arc<ConnectionState>>,
     subscriptions: HashMap<Subscription, HashMap<i32, Arc<ConnectionState>>>,
+    /// The window each streaming display last worked out, in bytes. A connection carries all
+    /// its displays' frames, so it is held at the sum of the windows of those it subscribes to.
+    windows: HashMap<Subscription, u64>,
 }
 
 lazy_static::lazy_static! {
@@ -134,6 +140,7 @@ pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
         }
         if subscribers.is_empty() {
             registry.subscriptions.remove(&key);
+            registry.windows.remove(&key);
         }
     }
 }
@@ -197,6 +204,12 @@ pub(in crate::server) fn remove_connection(id: i32) {
     registry
         .subscriptions
         .retain(|_, subscribers| !subscribers.is_empty());
+    let Registry {
+        subscriptions,
+        windows,
+        ..
+    } = &mut *registry;
+    windows.retain(|key, _| subscriptions.contains_key(key));
     state.close();
 }
 
@@ -223,31 +236,66 @@ fn blocked(bytes: u64, supported: bool, window: u64) -> bool {
     supported && bytes > window
 }
 
+/// Whether the connection's ACKs stopped progressing while it has bytes in flight.
+fn ack_stale(state: &ConnectionState, now_ms: u64) -> bool {
+    let last = state.last_ack_ms.load(Ordering::Acquire);
+    last != 0 && state.bytes() > 0 && now_ms.saturating_sub(last) > ACK_STALE_MS
+}
+
 pub(super) fn wait(
     source: VideoSource,
     display: usize,
     rate_kbps: Option<f32>,
     rtt_ms: Option<u32>,
 ) -> (Duration, bool) {
+    wait_at_most(source, display, rate_kbps, rtt_ms, MAX_WAIT)
+}
+
+fn wait_at_most(
+    source: VideoSource,
+    display: usize,
+    rate_kbps: Option<f32>,
+    rtt_ms: Option<u32>,
+    max_wait: Duration,
+) -> (Duration, bool) {
     let Some(window) = window_bytes(rate_kbps, rtt_ms) else {
         return (Duration::ZERO, false);
     };
     let key = (source, display);
+    // Each subscriber with the sum of the windows of all the displays it takes.
     let states = {
-        let registry = REGISTRY.lock().unwrap();
+        let mut registry = REGISTRY.lock().unwrap();
+        registry.windows.insert(key, window);
+        let windows = &registry.windows;
         registry
             .subscriptions
             .get(&key)
-            .map(|subscribers| subscribers.values().cloned().collect::<Vec<_>>())
+            .map(|subscribers| {
+                subscribers
+                    .values()
+                    .map(|state| {
+                        let total: u64 = state
+                            .subscriptions
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter_map(|other| windows.get(other))
+                            .sum();
+                        (state.clone(), total.max(window))
+                    })
+                    .collect::<Vec<_>>()
+            })
             .unwrap_or_default()
     };
     let is_blocked = || {
-        states.iter().any(|state| {
+        let now_ms = hbb_common::get_time() as u64;
+        states.iter().any(|(state, window)| {
             state.is_active(key)
+                && !ack_stale(state, now_ms)
                 && blocked(
                     state.bytes.load(Ordering::Acquire),
                     state.supported.load(Ordering::Acquire),
-                    window,
+                    *window,
                 )
         })
     };
@@ -255,11 +303,11 @@ pub(super) fn wait(
         return (Duration::ZERO, false);
     }
     let started = Instant::now();
-    while started.elapsed() < MAX_WAIT && is_blocked() {
-        let remaining = MAX_WAIT.saturating_sub(started.elapsed());
+    while started.elapsed() < max_wait && is_blocked() {
+        let remaining = max_wait.saturating_sub(started.elapsed());
         thread::sleep(POLL_INTERVAL.min(remaining));
     }
-    (started.elapsed().min(MAX_WAIT), true)
+    (started.elapsed().min(max_wait), true)
 }
 
 #[cfg(test)]
@@ -350,10 +398,63 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
             publish(connection, 0, true, None, None, None);
         });
-        let (elapsed, blocked) = wait(VideoSource::Camera, 103, Some(1.0), Some(20));
+        // A generous limit: the wait ends because of the ACK, whenever the thread runs.
+        let limit = Duration::from_secs(30);
+        let (elapsed, blocked) =
+            wait_at_most(VideoSource::Camera, 103, Some(1.0), Some(20), limit);
         drain.join().unwrap();
         assert!(blocked);
-        assert!(elapsed < MAX_WAIT);
+        assert!(elapsed < limit);
+        remove_connection(connection);
+    }
+
+    fn now_ms() -> u64 {
+        hbb_common::get_time() as u64
+    }
+
+    #[test]
+    fn a_connection_is_held_at_the_sum_of_its_displays_windows() {
+        // 8 Mbit/s at 20 ms: 220 000 bytes each.
+        let window = window_bytes(Some(8_000.0), Some(20)).unwrap();
+        let both = id();
+        subscribe_service("monitor110", both);
+        subscribe_service("monitor111", both);
+        let none = Duration::ZERO;
+        let probe = |display: usize| wait_at_most(VideoSource::Monitor, display, Some(8_000.0), Some(20), none);
+        // Each display publishes its window.
+        probe(110);
+        probe(111);
+        publish(both, window * 3 / 2, true, None, None, None);
+        assert!(!probe(110).1 && !probe(111).1, "1.5 W of 2 W is not blocked");
+        publish(both, window * 21 / 10, true, None, None, None);
+        assert!(probe(110).1 && probe(111).1, "2.1 W of 2 W is blocked");
+        // One display alone: its own window.
+        let single = id();
+        subscribe_service("monitor112", single);
+        publish(single, window * 3 / 2, true, None, None, None);
+        assert!(probe(112).1);
+        publish(single, window, true, None, None, None);
+        assert!(!probe(112).1);
+        // A display that stops no longer counts, and its window is dropped.
+        unsubscribe_service("monitor111", both);
+        assert!(!REGISTRY.lock().unwrap().windows.contains_key(&(VideoSource::Monitor, 111)));
+        publish(both, window * 3 / 2, true, None, None, None);
+        assert!(probe(110).1);
+        remove_connection(both);
+        remove_connection(single);
+    }
+
+    #[test]
+    fn a_connection_whose_acks_stopped_is_ignored_until_the_next_ack() {
+        let connection = id();
+        subscribe_service("monitor113", connection);
+        let probe = || wait_at_most(VideoSource::Monitor, 113, Some(8_000.0), Some(20), Duration::ZERO);
+        publish(connection, 1_000_000, true, None, None, Some(now_ms()));
+        assert!(probe().1);
+        publish(connection, 1_000_000, true, None, None, Some(now_ms() - ACK_STALE_MS - 500));
+        assert!(!probe().1, "hung viewer holds nothing");
+        publish(connection, 1_000_000, true, None, None, Some(now_ms()));
+        assert!(probe().1, "counts again on its next ACK");
         remove_connection(connection);
     }
 }

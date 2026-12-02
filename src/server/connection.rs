@@ -528,11 +528,22 @@ struct VideoBytesAckState {
     rate_anchor: Option<(Instant, u64)>,
     delivered_kbps: Option<f32>,
     supported: bool,
+    over_sent_logged: bool,
 }
 
 impl VideoBytesAckState {
-    fn record(&mut self, ack: &VideoBytesAck, now: Instant) {
+    /// `sent` is what this side has written of video: the viewer cannot have received more.
+    fn record(&mut self, ack: &VideoBytesAck, now: Instant, sent: u64) {
         if ack.video_bytes_received == 0 || ack.video_bytes_received <= self.bytes_received {
+            return;
+        }
+        if ack.video_bytes_received > sent {
+            if !std::mem::replace(&mut self.over_sent_logged, true) {
+                log::debug!(
+                    "ignoring a video bytes ACK of {} when {sent} were sent",
+                    ack.video_bytes_received
+                );
+            }
             return;
         }
         // Rate over at least VIDEO_RATE_WINDOW of local ACK arrivals (ACKs come every ~50 ms,
@@ -573,13 +584,13 @@ mod video_bytes_ack_tests {
         let mut ack = VideoBytesAck::new();
         ack.video_bytes_received = 80;
         ack.received_at_ms = 123;
-        state.record(&ack, now);
+        state.record(&ack, now, u64::MAX / 2);
         assert!(state.supported);
         assert_eq!(state.in_flight_bytes(100), 20);
 
         ack.video_bytes_received = 40;
         ack.received_at_ms = 456;
-        state.record(&ack, now);
+        state.record(&ack, now, u64::MAX / 2);
         assert_eq!(state.bytes_received, 80);
         assert_eq!(state.received_at_ms, 123); // a stale ack is ignored entirely
         assert_eq!(state.in_flight_bytes(50), 0);
@@ -591,19 +602,38 @@ mod video_bytes_ack_tests {
         let mut state = VideoBytesAckState::default();
         let mut ack = VideoBytesAck::new();
         ack.video_bytes_received = 10_000;
-        state.record(&ack, first);
+        state.record(&ack, first, 1 << 40);
         ack.video_bytes_received = 20_000;
-        state.record(&ack, first + Duration::from_secs(1));
+        state.record(&ack, first + Duration::from_secs(1), 1 << 40);
         assert_eq!(state.delivered_kbps, Some(80.0));
         ack.video_bytes_received = 25_000;
-        state.record(&ack, first + Duration::from_secs(2));
+        state.record(&ack, first + Duration::from_secs(2), 1 << 40);
         assert_eq!(state.delivered_kbps, Some(60.0));
+    }
+
+    #[test]
+    fn an_ack_above_what_was_sent_is_ignored() {
+        let now = Instant::now();
+        let mut state = VideoBytesAckState::default();
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = u64::MAX;
+        state.record(&ack, now, 1000);
+        assert!(!state.supported);
+        assert_eq!(state.in_flight_bytes(1000), 1000);
+        // Real ACKs after it still count.
+        ack.video_bytes_received = 400;
+        state.record(&ack, now, 1000);
+        assert!(state.supported);
+        assert_eq!(state.in_flight_bytes(1000), 600);
+        ack.video_bytes_received = 1001;
+        state.record(&ack, now, 1000);
+        assert_eq!(state.bytes_received, 400);
     }
 
     #[test]
     fn zero_ack_does_not_negotiate_support() {
         let mut state = VideoBytesAckState::default();
-        state.record(&VideoBytesAck::new(), Instant::now());
+        state.record(&VideoBytesAck::new(), Instant::now(), 1000);
         assert!(!state.supported);
         assert_eq!(state.in_flight_bytes(100), 100);
     }
@@ -4356,7 +4386,8 @@ impl Connection {
                         );
                     }
                     Some(misc::Union::VideoBytesAck(ack)) => {
-                        self.video_bytes_ack.record(&ack, Instant::now());
+                        self.video_bytes_ack
+                            .record(&ack, Instant::now(), self.video_bytes_sent);
                         self.publish_video_in_flight();
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
