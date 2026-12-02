@@ -697,6 +697,8 @@ impl Drop for CheckTestNatType {
 static TEST_NAT_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn test_nat_type() {
+    // Fork: the symmetric punch's NAT class is measured again whenever the NAT may have changed.
+    crate::sym_punch::plan::network_changed();
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {

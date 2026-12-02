@@ -149,15 +149,18 @@ fn timed_out(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
+/// The real STUN hook: the first of a few servers, asked back to back, to answer (see
+/// `stun::first_answer`). One server after the other let a silent one use up the round.
 pub fn default_stun_query() -> StunQuery {
     Arc::new(|socket, servers| {
         Box::pin(async move {
-            stun::sample(&socket, &servers, 1, stun::TRY_TIMEOUT, stun::RETRIES)
-                .await
-                .into_iter()
-                .next()
-                .map(|answer| answer.mapped)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "STUN query timed out"))
+            stun::first_answer(
+                &socket,
+                &servers,
+                stun::FIRST_ANSWER_SERVERS,
+                stun::FIRST_ANSWER_WINDOW,
+            )
+            .await
         })
     })
 }

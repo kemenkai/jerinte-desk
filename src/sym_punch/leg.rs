@@ -84,9 +84,13 @@ pub struct LegParams {
     pub request: SymRequest,
     /// Our class (`EasyInc` / `EasyDec`).
     pub class: NatClass,
-    /// `cfg.deadline` is the whole leg's budget from the start of `run`: the answer's wait comes
-    /// off it, and the rounds get what is left.
+    /// `cfg.deadline` is the punch phase's budget, counted from the moment the target's answer is
+    /// in: a slow answer (the target's STUN, the server's hops) does not eat into it.
     pub cfg: SymPunchConfig,
+    /// The whole leg from the start of `run`, the wait for the answer included: the punch phase
+    /// is cut to what is left of it, and an answer that comes with less than `MIN_ROUNDS_BUDGET`
+    /// left is not worth a round.
+    pub overall: Duration,
     /// STUN servers; empty for the configured ones.
     pub servers: Vec<String>,
     /// STUN hook; `None` for the real one.
@@ -214,38 +218,59 @@ async fn write(conn: &mut Stream, msg: &RendezvousMessage) -> ResultType<()> {
 pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> ResultType<LegHit> {
     conn.send(&request).await?;
     let started = Instant::now();
+    log::info!(
+        "sym punch: request sent (class {:?}, window {}), waiting for the answer for up to {:?}",
+        p.class,
+        p.request.window,
+        p.overall
+    );
     let response = loop {
-        let left = p.cfg.deadline.saturating_sub(started.elapsed());
+        let left = p.overall.saturating_sub(started.elapsed());
         if left.is_zero() {
+            log::info!("sym punch: no answer within {:?}", p.overall);
             return Err(fail(FailKind::Other, detail::DEADLINE));
         }
         let ms = (left.as_millis() as u64).max(1);
         let Some(msg) = crate::get_next_nonkeyexchange_msg(&mut conn, Some(ms)).await else {
+            log::info!("sym punch: no answer within {:?}", p.overall);
             return Err(fail(FailKind::Other, detail::DEADLINE));
         };
         match msg.union {
             Some(rendezvous_message::Union::PunchHoleResponse(ph)) => break ph,
             // The target wants a relay: that is for the other legs.
             Some(rendezvous_message::Union::RelayResponse(_)) => {
-                return Err(fail(FailKind::PeerOld, detail::PEER_OLD))
+                log::info!(
+                    "sym punch: the target answered with a relay, not with a symmetric punch"
+                );
+                return Err(fail(FailKind::PeerOld, detail::PEER_OLD));
             }
             _ => {}
         }
     };
+    let answer_after = started.elapsed();
     let target = target_mapping(&response)?;
+    log::info!("sym punch: answer received after {answer_after:?}");
     log::debug!("sym punch: target mapped at {target}");
 
     let mut cfg = p.cfg;
-    cfg.deadline = cfg
-        .deadline
-        .saturating_sub(started.elapsed())
-        .max(MIN_ROUNDS_BUDGET);
+    let left = p.overall.saturating_sub(answer_after);
+    if left < MIN_ROUNDS_BUDGET {
+        log::info!("sym punch: the answer came too late ({answer_after:?}) for a round");
+        return Err(fail(FailKind::Other, detail::DEADLINE));
+    }
+    cfg.deadline = cfg.deadline.min(left);
     let writer = HintWriter::spawn(conn, p.peer_id);
     let top_round = Arc::new(AtomicU8::new(0));
     let publish: HintSender = {
         let (tx, top, tid) = (writer.tx.clone(), Arc::clone(&top_round), p.request.tid);
         Arc::new(move |h: RoundHint| {
             top.fetch_max(h.round, Ordering::Relaxed);
+            log::info!(
+                "sym punch: round {} hint P={} W={}",
+                h.round,
+                h.port,
+                h.window
+            );
             let sent = tx
                 .send(
                     wire::Hint {
@@ -274,7 +299,11 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
     drop(writer);
     match hit {
         Ok(r) => {
-            log::info!("sym punch: hit in round {}", r.round);
+            log::info!(
+                "sym punch: hit in round {} ({:?} after the answer)",
+                r.round,
+                started.elapsed().saturating_sub(answer_after)
+            );
             Ok(LegHit {
                 socket: r.socket,
                 peer: r.peer,
@@ -283,11 +312,11 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
             })
         }
         Err(e) => {
-            log::debug!("sym punch: {e}");
             let code = match top_round.load(Ordering::Relaxed) {
                 0 => detail::STUN_FAIL,
                 round => detail::miss(round).unwrap_or(detail::DEADLINE),
             };
+            log::info!("sym punch: miss ({code}): {e}");
             Err(fail(FailKind::Other, code))
         }
     }
@@ -307,7 +336,7 @@ pub struct ConeParams {
     /// The spray socket whose mapping the request declared (`bind_spray`).
     pub socket: Arc<UdpSocket>,
     /// The whole leg's budget from the start of `run_cone`: the answer's wait comes off it, and
-    /// the engine gets what is left.
+    /// the engine gets what is left, the punch phase's own budget at most.
     pub deadline: Duration,
     /// Spray only at a public IPv4 address the server vouched for (always, but in a test on
     /// loopback).
@@ -366,6 +395,10 @@ pub async fn run_cone(
 ) -> ResultType<LegHit> {
     conn.send(&request).await?;
     let started = Instant::now();
+    log::info!(
+        "sym punch: request sent as a cone end, waiting for the answer for up to {:?}",
+        p.deadline
+    );
     let tid = p.request.tid;
     let mut backlog: Vec<wire::Hint> = Vec::new();
     let response = loop {
@@ -401,7 +434,10 @@ pub async fn run_cone(
     if p.public_only && !sprayable(answer.ip) {
         return Err(fail(FailKind::PeerOld, detail::PEER_ADDR));
     }
-    log::debug!("sym punch: target is {peer_class:?} at {}", answer.ip);
+    log::info!(
+        "sym punch: answer received after {:?}, the target is {peer_class:?}",
+        started.elapsed()
+    );
 
     let (tx, rx) = mpsc::channel(HINT_BACKLOG);
     for h in &backlog {
@@ -411,6 +447,9 @@ pub async fn run_cone(
     params.deadline = p
         .deadline
         .saturating_sub(started.elapsed())
+        .min(Duration::from_millis(
+            crate::sym_punch::plan::SYM_LEG_DEADLINE_MS,
+        ))
         .max(MIN_ROUNDS_BUDGET);
     let mut conn_open = true;
     let mut top_round = backlog.iter().map(|h| h.round).max().unwrap_or(0);
@@ -446,8 +485,9 @@ pub async fn run_cone(
                 .unwrap_or(u8::MAX)
                 .max(1);
             log::info!(
-                "sym punch: hit by {peer} after {} hint(s)",
-                outcome.hints_accepted
+                "sym punch: hit after {} hint(s) ({:?} in all)",
+                outcome.hints_accepted,
+                started.elapsed()
             );
             Ok(LegHit {
                 socket: p.socket,
@@ -457,7 +497,11 @@ pub async fn run_cone(
             })
         }
         None => {
-            log::debug!("sym punch: no hit, {} hint(s)", outcome.hints_accepted);
+            log::info!(
+                "sym punch: miss, {} hint(s) taken, {} spray packets",
+                outcome.hints_accepted,
+                outcome.spray_sent
+            );
             let code = match top_round {
                 0 => detail::DEADLINE,
                 round => detail::miss(round).unwrap_or(detail::DEADLINE),

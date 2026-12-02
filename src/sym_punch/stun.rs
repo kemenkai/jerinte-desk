@@ -6,9 +6,11 @@
 use base::config::keys;
 use hbb_common::{config::Config, rand::RngCore, tokio, tokio::net::UdpSocket};
 use std::{
+    collections::HashMap,
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    time::Duration,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 const COOKIE: u32 = 0x2112_A442;
@@ -180,12 +182,179 @@ pub async fn binding_request(
     Err(io::ErrorKind::TimedOut.into())
 }
 
+/// Servers asked at most in one burst: one answer each, and one flow each on the NAT.
+pub const MAX_BURST: usize = 8;
+/// How long a classification burst waits for answers, from its first request.
+pub const BURST_WINDOW: Duration = Duration::from_millis(700);
+/// When the burst asks the servers that have not answered once more (on the same flow, so the
+/// NAT allocates nothing new).
+pub const BURST_RESEND: Duration = Duration::from_millis(250);
+/// Servers a "first answer" query asks at once.
+pub const FIRST_ANSWER_SERVERS: usize = 3;
+/// How long a first-answer query waits.
+pub const FIRST_ANSWER_WINDOW: Duration = Duration::from_millis(1000);
+/// All of a burst's names are resolved within this, in parallel; the ones not resolved by then
+/// are left out of the burst (and answer from the cache the next time they are).
+const RESOLVE_WINDOW: Duration = Duration::from_millis(800);
+/// A resolved address is used again for this long.
+const RESOLVE_TTL: Duration = Duration::from_secs(120);
+
+type ResolveCache = HashMap<(String, bool), (SocketAddr, Instant)>;
+static RESOLVED: Mutex<Option<ResolveCache>> = Mutex::new(None);
+
+fn cached_resolution(server: &str, want_v4: bool) -> Option<SocketAddr> {
+    let cache = RESOLVED.lock().unwrap();
+    let (addr, at) = cache.as_ref()?.get(&(server.to_owned(), want_v4))?;
+    (at.elapsed() < RESOLVE_TTL).then_some(*addr)
+}
+
 async fn resolve(server: &str, want_v4: bool) -> Option<SocketAddr> {
+    if let Some(addr) = cached_resolution(server, want_v4) {
+        return Some(addr);
+    }
     let mut it = tokio::time::timeout(RESOLVE_TIMEOUT, tokio::net::lookup_host(server))
         .await
         .ok()?
         .ok()?;
-    it.find(|a| a.is_ipv4() == want_v4)
+    let addr = it.find(|a| a.is_ipv4() == want_v4)?;
+    let mut cache = RESOLVED.lock().unwrap();
+    let cache = cache.get_or_insert_with(Default::default);
+    cache.retain(|_, (_, at)| at.elapsed() < RESOLVE_TTL);
+    cache.insert((server.to_owned(), want_v4), (addr, Instant::now()));
+    Some(addr)
+}
+
+/// Resolve `servers` all at once, within `RESOLVE_WINDOW` as a whole; the ones that did not
+/// resolve are dropped, the order of the rest is the input's.
+pub async fn resolve_all(servers: &[String], want_v4: bool) -> Vec<(String, SocketAddr)> {
+    let each = servers.iter().map(|s| async move {
+        tokio::time::timeout(RESOLVE_WINDOW, resolve(s, want_v4))
+            .await
+            .ok()
+            .flatten()
+            .map(|addr| (s.clone(), addr))
+    });
+    hbb_common::futures::future::join_all(each)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Which servers answered last time: the ones that did are asked first, the ones that did not
+/// last, so a dead one costs the burst a flow and not its place in the order.
+static HEALTH: Mutex<Option<HashMap<String, bool>>> = Mutex::new(None);
+
+fn note_health(server: &str, answered: bool) {
+    let mut h = HEALTH.lock().unwrap();
+    let h = h.get_or_insert_with(Default::default);
+    if h.len() < 64 || h.contains_key(server) {
+        h.insert(server.to_owned(), answered);
+    }
+}
+
+/// `servers`, those that answered last time first, those that did not last; the order inside
+/// each group is kept.
+pub fn by_health(servers: &[String]) -> Vec<String> {
+    let h = HEALTH.lock().unwrap();
+    let rank = |s: &String| match h.as_ref().and_then(|h| h.get(s)) {
+        Some(true) => 0,
+        None => 1,
+        Some(false) => 2,
+    };
+    let mut v = servers.to_vec();
+    v.sort_by_key(rank);
+    v
+}
+
+/// Send one Binding request to every one of `servers` back to back from `sock` (so the NAT
+/// allocates the mappings in this order, microseconds apart), then collect the answers until
+/// `window` is up or everyone has answered; at `resend_at` the ones still silent are asked once
+/// more on the same flow. The answers come in SEND order, not in the order they arrived: that is
+/// the order the mapped ports are in. With `first_only` it returns at the first answer.
+pub async fn burst(
+    sock: &UdpSocket,
+    servers: &[(String, SocketAddr)],
+    window: Duration,
+    resend_at: Duration,
+    first_only: bool,
+) -> Vec<StunAnswer> {
+    let mut tids = Vec::with_capacity(servers.len());
+    for (_, addr) in servers {
+        let mut tid = [0u8; 12];
+        hbb_common::rand::thread_rng().fill_bytes(&mut tid);
+        let _ = sock.send_to(&build_request(&tid), addr).await;
+        tids.push(tid);
+    }
+    let mut got: Vec<Option<SocketAddr>> = vec![None; servers.len()];
+    let start = tokio::time::Instant::now();
+    let (end, resend) = (start + window, start + resend_at);
+    let mut resent = false;
+    let mut buf = [0u8; 1500];
+    while got.iter().any(Option::is_none) && !(first_only && got.iter().any(Option::is_some)) {
+        let next = if resent { end } else { resend.min(end) };
+        match tokio::time::timeout_at(next, sock.recv_from(&mut buf)).await {
+            Ok(Ok((n, from))) => {
+                for (i, (_, addr)) in servers.iter().enumerate() {
+                    if *addr == from && got[i].is_none() {
+                        got[i] = parse_response(&buf[..n], &tids[i]);
+                    }
+                }
+            }
+            // ICMP errors of earlier sends surface here on some systems: loss, not an end
+            Ok(Err(e)) if matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionRefused) => {}
+            Ok(Err(_)) => break,
+            Err(_) if !resent && tokio::time::Instant::now() < end => {
+                resent = true;
+                for (i, (_, addr)) in servers.iter().enumerate().filter(|(i, _)| got[*i].is_none()) {
+                    let _ = sock.send_to(&build_request(&tids[i]), addr).await;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let mut out = Vec::new();
+    for ((name, _), mapped) in servers.iter().zip(got) {
+        if !first_only {
+            note_health(name, mapped.is_some());
+        }
+        if let Some(mapped) = mapped {
+            out.push(StunAnswer { server: name.clone(), mapped });
+        }
+    }
+    out
+}
+
+/// The mapped address of `sock` as the first of `n` servers to answer tells it: the names are
+/// resolved at once (the healthiest first), all `n` are asked back to back, the first answer
+/// wins. For a cone NAT (one answer says it) and for the symmetric end's per-round `P`, where the
+/// answer must come soon and which server gives it does not matter.
+pub async fn first_answer(
+    sock: &UdpSocket,
+    servers: &[String],
+    n: usize,
+    window: Duration,
+) -> io::Result<SocketAddr> {
+    let want_v4 = sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
+    let ordered = by_health(servers);
+    // a few more names than asked, so a dead name does not leave the burst short
+    let resolved = resolve_all(&ordered[..ordered.len().min(n * 2)], want_v4).await;
+    let asked = &resolved[..resolved.len().min(n)];
+    burst(sock, asked, window, BURST_RESEND, true)
+        .await
+        .into_iter()
+        .next()
+        .map(|a| a.mapped)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no STUN server answered"))
+}
+
+/// The classification's samples: every server (up to `MAX_BURST`, the healthiest first) asked in
+/// one burst from `sock`; the answers in the order they were asked.
+pub async fn sample_burst(sock: &UdpSocket, servers: &[String]) -> Vec<StunAnswer> {
+    let want_v4 = sock.local_addr().map(|a| a.is_ipv4()).unwrap_or(true);
+    let ordered = by_health(servers);
+    let resolved = resolve_all(&ordered[..ordered.len().min(MAX_BURST)], want_v4).await;
+    burst(sock, &resolved, BURST_WINDOW, BURST_RESEND, false).await
 }
 
 /// Ask `servers` in order, one after the other (so the NAT's port counter advances by one per
@@ -215,14 +384,14 @@ pub async fn sample(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
     };
 
-    fn response(req: &[u8], mapped: SocketAddr, xor: bool, tid_override: Option<[u8; 12]>) -> Vec<u8> {
+    pub(crate) fn response(req: &[u8], mapped: SocketAddr, xor: bool, tid_override: Option<[u8; 12]>) -> Vec<u8> {
         let tid: [u8; 12] = tid_override.unwrap_or_else(|| req[8..20].try_into().unwrap());
         let SocketAddr::V4(v4) = mapped else { panic!("v4 only") };
         let (ty, mut port, mut ip) = (
@@ -248,7 +417,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum Mode {
+    pub(crate) enum Mode {
         Xor,
         Plain,
         /// answer a wrong transaction id first, then the right one
@@ -259,7 +428,7 @@ mod tests {
     }
 
     /// A fake STUN server on loopback; it reports `report` as the mapped address.
-    async fn fake(mode: Mode, report: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
+    pub(crate) async fn fake(mode: Mode, report: SocketAddr) -> (SocketAddr, Arc<AtomicUsize>) {
         let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = sock.local_addr().unwrap();
         let seen = Arc::new(AtomicUsize::new(0));
@@ -294,7 +463,7 @@ mod tests {
         (addr, seen)
     }
 
-    fn mapped(port: u16) -> SocketAddr {
+    pub(crate) fn mapped(port: u16) -> SocketAddr {
         SocketAddr::new("203.0.113.7".parse().unwrap(), port)
     }
 
@@ -405,5 +574,126 @@ mod tests {
             ["x.example:1", "y.example:3478", "z.example:3478"]
         );
         assert_eq!(parse_hostports("[2001:db8::1]:3478,[2001:db8::2]"), ["[2001:db8::1]:3478", "[2001:db8::2]:3478"]);
+    }
+
+    /// A fake server whose mapped port is the next of a counter shared by the servers, taken when
+    /// a flow's first request arrives (a sequential NAT allocating in the order of the packets),
+    /// and which answers after `delay`.
+    pub(crate) async fn fake_seq(
+        counter: Arc<std::sync::atomic::AtomicU16>,
+        delay: Duration,
+    ) -> SocketAddr {
+        let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr = sock.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut ports: HashMap<[u8; 12], u16> = HashMap::new();
+            let mut buf = [0u8; 1500];
+            loop {
+                let Ok((len, from)) = sock.recv_from(&mut buf).await else { return };
+                if len < 20 {
+                    continue;
+                }
+                let req = buf[..len].to_vec();
+                let tid: [u8; 12] = req[8..20].try_into().unwrap();
+                let port = *ports
+                    .entry(tid)
+                    .or_insert_with(|| counter.fetch_add(1, Ordering::SeqCst));
+                let sock = Arc::clone(&sock);
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
+                    let _ = sock.send_to(&response(&req, mapped(port), true, None), from).await;
+                });
+            }
+        });
+        addr
+    }
+
+    fn named(addrs: &[SocketAddr]) -> Vec<(String, SocketAddr)> {
+        addrs.iter().map(|a| (a.to_string(), *a)).collect()
+    }
+
+    #[tokio::test]
+    async fn burst_orders_answers_by_send_order_not_arrival() {
+        let counter = Arc::new(std::sync::atomic::AtomicU16::new(40000));
+        // the first server answers last: arrival order is 2, 1, 0
+        let servers = [
+            fake_seq(counter.clone(), Duration::from_millis(120)).await,
+            fake_seq(counter.clone(), Duration::from_millis(60)).await,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+        ];
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let got = burst(&c, &named(&servers), BURST_WINDOW, BURST_RESEND, false).await;
+        let ports: Vec<u16> = got.iter().map(|a| a.mapped.port()).collect();
+        assert_eq!(got.len(), 3);
+        assert_eq!(ports, vec![40000, 40001, 40002], "steps of one, in the order asked");
+        assert_eq!(got[0].server, servers[0].to_string());
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_does_not_hold_the_burst_beyond_its_window() {
+        let counter = Arc::new(std::sync::atomic::AtomicU16::new(41000));
+        let (silent, seen) = fake(Mode::Silent, mapped(1)).await;
+        let servers = [
+            fake_seq(counter.clone(), Duration::ZERO).await,
+            silent,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+        ];
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let window = Duration::from_millis(500);
+        let t = Instant::now();
+        let got = burst(&c, &named(&servers), window, Duration::from_millis(200), false).await;
+        let took = t.elapsed();
+        assert!(took >= window && took < window + Duration::from_millis(250), "{took:?}");
+        assert_eq!(got.len(), 3, "the answering servers are not lost to the silent one");
+        // asked twice on the same flow: a request and one resend
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        // and without a silent one the burst is over as soon as everyone has answered
+        let t = Instant::now();
+        let got = burst(&c, &named(&[servers[0], servers[2]]), window, Duration::from_millis(200), false).await;
+        assert!(t.elapsed() < Duration::from_millis(200));
+        assert_eq!(got.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_first_answer_of_several_servers_wins() {
+        let counter = Arc::new(std::sync::atomic::AtomicU16::new(42000));
+        let (silent, _) = fake(Mode::Silent, mapped(1)).await;
+        let servers: Vec<String> = [
+            silent,
+            fake_seq(counter.clone(), Duration::from_millis(400)).await,
+            fake_seq(counter.clone(), Duration::from_millis(10)).await,
+        ]
+        .iter()
+        .map(|a| a.to_string())
+        .collect();
+        let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t = Instant::now();
+        let got = first_answer(&c, &servers, 3, FIRST_ANSWER_WINDOW).await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(250), "{:?}", t.elapsed());
+        // the third server was asked after the second: its port is the next
+        assert_eq!(got.port(), 42001);
+        let none = first_answer(&c, &[silent.to_string()], 3, Duration::from_millis(200)).await;
+        assert_eq!(none.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[tokio::test]
+    async fn names_resolve_in_input_order_and_are_remembered() {
+        let a = "127.0.0.1:41999".to_owned();
+        let b = "127.0.0.1:41998".to_owned();
+        let t = Instant::now();
+        let all = resolve_all(&[a.clone(), b.clone()], true).await;
+        assert!(t.elapsed() < RESOLVE_WINDOW + Duration::from_millis(300));
+        assert_eq!(all.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), [a.as_str(), b.as_str()]);
+        assert!(cached_resolution(&a, true).is_some() && cached_resolution(&a, false).is_none());
+    }
+
+    #[test]
+    fn servers_that_answered_come_first_and_the_silent_last() {
+        let s = |x: &str| x.to_owned();
+        note_health("health-a:1", false);
+        note_health("health-b:1", true);
+        let got = by_health(&[s("health-a:1"), s("health-new:1"), s("health-b:1")]);
+        assert_eq!(got, [s("health-b:1"), s("health-new:1"), s("health-a:1")]);
     }
 }

@@ -35,10 +35,11 @@ use std::{
 };
 
 /// The whole target-side session, from the request's arrival to the hit: STUN, the answer and
-/// the engine. It is the engine's own `t_side::SESSION_DEADLINE`, which is as long as the
-/// controller sprays and probes (`s_side::MAX_SESSION`): past it nobody is left to hit. The
-/// session holds one of the few `SYM_PUNCHES` slots, so nothing in it may wait past this.
-pub const OVERALL_DEADLINE: Duration = t_side::SESSION_DEADLINE;
+/// the engine. The controller's leg may take `plan::SYM_LEG_OVERALL_MS` (5 s) from its start;
+/// its request reaches us a hop later, and the last of its hints a hop after that, so the session
+/// is 5.5 s: past it nobody is left to hit, and the session holds one of the few `SYM_PUNCHES`
+/// slots, so nothing in it may wait longer.
+pub const OVERALL_DEADLINE: Duration = Duration::from_millis(5500);
 /// What the STUN step may take of it: a few servers are tried one after the other, a slow or
 /// dead one must fail the session at once and not use its time.
 pub const STUN_BUDGET: Duration = s_side::STUN_BUDGET;
@@ -159,7 +160,12 @@ where
         .filter(|c| matches!(c, NatClass::EasyInc | NatClass::EasyDec))
         .ok_or_else(|| anyhow!("the controller is not an easy symmetric NAT"))?;
     let session = env.session;
-    let end = tokio::time::Instant::now() + session;
+    let begun = tokio::time::Instant::now();
+    let end = begun + session;
+    log::info!(
+        "sym punch: request received (controller class {peer_class:?}, window {})",
+        hole.window
+    );
     tokio::time::timeout_at(end, async move {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
         let servers = if env.servers.is_empty() {
@@ -168,12 +174,18 @@ where
             env.servers
         };
         let stun_query = env.stun.unwrap_or_else(default_stun_query);
-        let mapped = tokio::time::timeout(
-            env.stun_budget,
-            stun_query(Arc::clone(&socket), servers),
-        )
-        .await
-        .map_err(|_| anyhow!("sym punch: STUN took more than {:?}", env.stun_budget))??;
+        let mapped =
+            tokio::time::timeout(env.stun_budget, stun_query(Arc::clone(&socket), servers))
+                .await
+                .map_err(|_| {
+                    log::info!("sym punch: STUN took more than {:?}", env.stun_budget);
+                    anyhow!("sym punch: STUN took more than {:?}", env.stun_budget)
+                })?
+                .map_err(|e| {
+                    log::info!("sym punch: STUN failed after {:?}: {e}", begun.elapsed());
+                    e
+                })?;
+        log::info!("sym punch: STUN done in {:?}", begun.elapsed());
         let SocketAddr::V4(mapped) = mapped else {
             bail!("the spray socket's mapping is not an IPv4 one");
         };
@@ -184,18 +196,18 @@ where
         // out.
         let (hints, _route) = HINT_ROUTES.register(tid);
         answer(answer_field).await?;
+        log::info!("sym punch: answer sent after {:?}", begun.elapsed());
         let mut params = Params::new(controller, tid, peer_class);
-        // the engine gets what is left, never more than its own limit
-        params.deadline = end
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(params.deadline);
+        // the engine gets what is left of the session, not the engine's own default
+        params.deadline = end.saturating_duration_since(tokio::time::Instant::now());
         let outcome = t_side::run(&socket, &params, hints).await?;
         match outcome.hit {
             Some(peer) => {
                 log::info!(
-                    "sym punch: hit by {peer} after {} hint(s), {} spray packets",
+                    "sym punch: hit after {} hint(s), {} spray packets ({:?} in all)",
                     outcome.hints_accepted,
-                    outcome.spray_sent
+                    outcome.spray_sent,
+                    begun.elapsed()
                 );
                 Ok(Served {
                     socket,
@@ -203,11 +215,18 @@ where
                     outcome,
                 })
             }
-            None => bail!(
-                "sym punch: no hit, {} hint(s), {} spray packets",
-                outcome.hints_accepted,
-                outcome.spray_sent
-            ),
+            None => {
+                log::info!(
+                    "sym punch: miss, {} hint(s) received, {} spray packets",
+                    outcome.hints_accepted,
+                    outcome.spray_sent
+                );
+                bail!(
+                    "sym punch: no hit, {} hint(s), {} spray packets",
+                    outcome.hints_accepted,
+                    outcome.spray_sent
+                )
+            }
         }
     })
     .await
@@ -358,7 +377,7 @@ where
     let hit = hit
         .map_err(|_| anyhow!("sym punch: session exceeded {:?}", env.session))?
         .map_err(|e| anyhow!("sym punch: no hit: {e}"))?;
-    log::info!("sym punch: hit by {} in round {}", hit.peer, hit.round);
+    log::info!("sym punch: hit in round {}", hit.round);
     Ok(SServed {
         socket: hit.socket,
         peer: hit.peer,

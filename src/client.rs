@@ -815,6 +815,9 @@ impl Client {
         }
 
         let udp_enabled = crate::get_udp_punch_enabled();
+        // Fork: the symmetric punch's NAT class is there before the legs are decided: a
+        // measurement in progress is waited for (a moment at most) beside the setup below.
+        let sym_ready = tokio::spawn(crate::sym_punch::plan::prepare_for_start());
         let force_relay = interface.is_force_relay();
         // Fork: a symmetric NAT's mapping is useless to the peer, so no UDP leg from it.
         let symmetric = Config::get_nat_type() == NatType::SYMMETRIC as i32;
@@ -876,7 +879,9 @@ impl Client {
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
         let webrtc_progress = webrtc_offerer.clone().map(webrtc_progress_probe);
+        let _ = sym_ready.await;
         let sym = crate::sym_punch::plan::decide_for(peer, interface.is_policy_relay());
+        crate::sym_punch::plan::log_decision(&sym);
         let plan = plan_legs(
             force_relay,
             udp_enabled,
@@ -953,7 +958,7 @@ impl Client {
                 use crate::sym_punch::{leg, plan};
                 let lch = interface.get_lch();
                 let started = Instant::now();
-                let budget = plan::SYM_LEG_DEADLINE_MS + Self::SYM_POST_HIT_MS;
+                let budget = plan::SYM_LEG_OVERALL_MS + Self::SYM_POST_HIT_MS;
                 let res = match hbb_common::timeout(
                     budget,
                     Self::sym_leg(&peer, &key, &token, conn_type, interface, rs, servers),
@@ -2099,7 +2104,8 @@ impl Client {
     }
 
     /// What the symmetric punch leg may take after its punch has won: the KCP session and the
-    /// secure handshake on the socket that won. The punch has `SYM_LEG_DEADLINE_MS` of its own.
+    /// secure handshake on the socket that won. The leg before it has `SYM_LEG_OVERALL_MS`, of
+    /// which the punch phase has `SYM_LEG_DEADLINE_MS` from the target's answer.
     const SYM_POST_HIT_MS: u64 = 1500;
 
     /// Fork: the symmetric punch leg: this end an easy symmetric NAT and the target a cone one
@@ -2195,8 +2201,14 @@ impl Client {
         leg::mark_request(&mut punch, &request);
         let mut msg = RendezvousMessage::new();
         msg.set_punch_hole_request(punch);
-        let deadline =
-            Duration::from_millis(plan::SYM_LEG_DEADLINE_MS).saturating_sub(started.elapsed());
+        // what is left of the leg's whole budget once the server is connected to
+        let overall =
+            Duration::from_millis(plan::SYM_LEG_OVERALL_MS).saturating_sub(started.elapsed());
+        log::info!(
+            "sym punch: leg started as {}, {:?} to the server's answer and rounds",
+            if cone { "a cone end" } else { "an easy symmetric end" },
+            overall
+        );
         let hit = match spray {
             Some((socket_udp, _)) => {
                 leg::run_cone(
@@ -2206,7 +2218,7 @@ impl Client {
                         peer_id: peer.to_owned(),
                         request,
                         socket: socket_udp,
-                        deadline,
+                        deadline: overall,
                         public_only: true,
                     },
                 )
@@ -2221,9 +2233,10 @@ impl Client {
                         class: class.class,
                         request,
                         cfg: SymPunchConfig {
-                            deadline,
+                            deadline: Duration::from_millis(plan::SYM_LEG_DEADLINE_MS),
                             ..Default::default()
                         },
+                        overall,
                         servers: Vec::new(),
                         stun: None,
                     },

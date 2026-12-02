@@ -20,8 +20,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Hard deadline of the leg from its start, request round trip and the rounds that can win.
+/// The punch phase's budget: the rounds get this much from the moment the target's answer is in
+/// (the answer's own wait is not part of it: it is the target's STUN and two hops of the server,
+/// seen to take 1.8 s with a far target).
 pub const SYM_LEG_DEADLINE_MS: u64 = 2400;
+/// The whole leg, from its start (the connection to the server included) to the last round: the
+/// answer's wait and the punch phase together. Past it the other legs have long been decided,
+/// and the leg keeps a socket and a connection to the server for nothing.
+pub const SYM_LEG_OVERALL_MS: u64 = 5000;
 /// Prediction window and sockets per round a request asks for (T0b: 16 covers the common case).
 pub const DEFAULT_WINDOW: u8 = 16;
 pub const DEFAULT_SOCKETS: u8 = 3;
@@ -90,25 +96,51 @@ pub fn cached_capability() -> u8 {
     )
 }
 
+/// The STUN servers the measurement asks; a test's own list when one is set.
+fn measurement_servers() -> Vec<String> {
+    #[cfg(test)]
+    if let Some(list) = TEST_SERVERS.lock().unwrap().clone() {
+        return list;
+    }
+    stun::stun_servers()
+}
+
+#[cfg(test)]
+pub(crate) static TEST_SERVERS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// The steps between neighbouring samples' ports, for the log: an easy symmetric exit shows ones.
+fn port_steps(samples: &[std::net::SocketAddr]) -> Vec<i32> {
+    samples
+        .windows(2)
+        .map(|w| i32::from(w[1].port()) - i32::from(w[0].port()))
+        .collect()
+}
+
 /// Test the NAT with STUN over a fresh socket and cache the result, an unclassifiable one
-/// included (so a network without UDP is not asked again for the cache's lifetime).
+/// included (so a network without UDP is not asked again for the cache's lifetime). The servers
+/// are asked in one burst, so the mappings are allocated back to back, in the order of the
+/// samples (see `stun::sample_burst`).
 pub async fn measure_and_cache() -> Classification {
+    let started = Instant::now();
+    let servers = measurement_servers();
     let samples = async {
         let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
-        let answers = stun::sample(
-            &sock,
-            &stun::stun_servers(),
-            stun::MAX_ANSWERS,
-            stun::TRY_TIMEOUT,
-            stun::RETRIES,
-        )
-        .await;
+        let answers = stun::sample_burst(&sock, &servers).await;
         Some(answers.into_iter().map(|a| a.mapped).collect::<Vec<_>>())
     }
     .await
     .unwrap_or_default();
     let c = super::classify::classify(&samples, &[]);
     NAT_CACHE.put(c.clone(), Instant::now());
+    hbb_common::log::info!(
+        "sym punch: NAT class {:?} from {} of {} STUN answers in {:?}, port steps {:?}, ip varies: {}",
+        c.class,
+        samples.len(),
+        servers.len(),
+        started.elapsed(),
+        port_steps(&samples),
+        c.ip_varies
+    );
     c
 }
 
@@ -132,27 +164,126 @@ async fn registration_capability_inner() -> u8 {
     if !enabled() || Config::is_proxy() {
         return 0;
     }
-    let cached = NAT_CACHE.get(Instant::now(), None);
-    let class = match cached {
-        Some(c) => Some(c),
-        None => tokio::time::timeout(MEASURE_TIMEOUT, measure_and_cache())
-            .await
-            .ok(),
-    };
+    ensure_loop();
+    let class = ensure_measured(MEASURE_TIMEOUT).await;
     capability(true, false, class.as_ref())
 }
 
-static REFRESHING: AtomicBool = AtomicBool::new(false);
+static MEASURING: AtomicBool = AtomicBool::new(false);
+static MEASURED: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
-/// Test the NAT in the background, one at a time, so a later connection finds the cache full.
+/// Start a measurement unless one is running (one at a time, so a burst never meets another's
+/// flows). Whoever wants its result `wait_measurement`s.
 pub fn refresh_in_background() {
-    if REFRESHING.swap(true, Ordering::AcqRel) {
+    if MEASURING.swap(true, Ordering::AcqRel) {
         return;
     }
     tokio::spawn(async {
+        // given back whichever way this ends, a runtime shutting down included
+        let _running = MeasuringGuard;
         let _ = tokio::time::timeout(MEASURE_TIMEOUT, measure_and_cache()).await;
-        REFRESHING.store(false, Ordering::Release);
     });
+}
+
+struct MeasuringGuard;
+
+impl Drop for MeasuringGuard {
+    fn drop(&mut self) {
+        MEASURING.store(false, Ordering::Release);
+        MEASURED.notify_waiters();
+    }
+}
+
+/// Wait for the measurement that is running, at most `max`; at once when none is.
+pub async fn wait_measurement(max: Duration) {
+    let done = MEASURED.notified();
+    tokio::pin!(done);
+    // registered before the flag is read, so a measurement ending in between wakes it
+    done.as_mut().enable();
+    if MEASURING.load(Ordering::Acquire) {
+        let _ = tokio::time::timeout(max, done).await;
+    }
+}
+
+/// The classification: the cached one, or the result of the measurement that is running (one is
+/// started if none is), waited for at most `max`. `None` if there is still none by then; the
+/// measurement goes on and fills the cache for the next connection.
+pub async fn ensure_measured(max: Duration) -> Option<Classification> {
+    if let Some(c) = NAT_CACHE.get(Instant::now(), None) {
+        return Some(c);
+    }
+    refresh_in_background();
+    wait_measurement(max).await;
+    NAT_CACHE.get(Instant::now(), None)
+}
+
+/// How long a connection's start waits for a measurement that is running.
+pub const START_WAIT: Duration = Duration::from_millis(600);
+
+/// What a connection does first when the option is on: make sure the loop that keeps the cache
+/// full runs, and wait for the measurement in progress (at most `START_WAIT`) if there is no
+/// class yet, so the first connection of a process does not skip the leg.
+pub async fn prepare_for_start() {
+    if enabled() && !Config::is_proxy() {
+        ensure_loop();
+        ensure_measured(START_WAIT).await;
+    }
+}
+/// The cache's life is `CACHE_TTL`; it is refreshed a little before it runs out.
+const REFRESH_EVERY: Duration = Duration::from_secs(540);
+/// How often a loop with nothing to measure (option off, a proxy) looks again.
+const IDLE_EVERY: Duration = Duration::from_secs(60);
+
+static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
+static REMEASURE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// The NAT may have changed (startup, a new route or entry: whatever calls `test_nat_type`): the
+/// cached class is dropped and measured again at once. Starts the measuring loop if the option
+/// is on.
+pub fn network_changed() {
+    if !enabled() {
+        return;
+    }
+    NAT_CACHE.invalidate();
+    ensure_loop();
+    REMEASURE.notify_one();
+}
+
+/// The loop that keeps the cache full: a measurement now, another before the cache runs out or
+/// when `network_changed` says so. On a thread of its own with its own runtime, as the callers
+/// of `test_nat_type` have none.
+fn ensure_loop() {
+    if LOOP_STARTED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("sym-nat".to_owned()).spawn(|| {
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            LOOP_STARTED.store(false, Ordering::Release);
+            return;
+        };
+        rt.block_on(measure_loop());
+    });
+    if spawned.is_err() {
+        LOOP_STARTED.store(false, Ordering::Release);
+    }
+}
+
+async fn measure_loop() {
+    loop {
+        let wait = if enabled() && !Config::is_proxy() {
+            if NAT_CACHE.get(Instant::now() + IDLE_EVERY, None).is_none() {
+                refresh_in_background();
+                wait_measurement(MEASURE_TIMEOUT).await;
+            }
+            REFRESH_EVERY
+        } else {
+            IDLE_EVERY
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = REMEASURE.notified() => {}
+        }
+    }
 }
 
 /// Whether a controller starts the symmetric leg: only for an easy symmetric NAT (the S end, which
@@ -245,6 +376,25 @@ pub fn decide_for(peer: &str, policy_relay: bool) -> LegDecision {
         class.as_ref(),
         fail_skip_reason(peer),
     )
+}
+
+/// The connection's line about the leg: this end's class, and whether the leg starts or why not.
+pub fn log_decision(d: &LegDecision) {
+    if !enabled() {
+        return;
+    }
+    let class = NAT_CACHE
+        .get(Instant::now(), None)
+        .map(|c| format!("{:?}{}", c.class, if c.ip_varies { " (exit IP varies)" } else { "" }));
+    hbb_common::log::info!(
+        "sym punch: own class {}, leg {}",
+        class.as_deref().unwrap_or("not measured yet"),
+        match (d.wanted, d.skip) {
+            (true, _) => "started".to_owned(),
+            (false, Some(why)) => format!("skipped ({why})"),
+            (false, None) => "not wanted".to_owned(),
+        }
+    );
 }
 
 /// The controller's 1006 for the leg: its class, the exit IP its STUN answers gave, a fresh tid.
@@ -598,5 +748,89 @@ mod tests {
         assert_eq!(detail::hit(3), Some("sym_hit_r3"));
         assert_eq!(detail::miss(0), None);
         assert_eq!(detail::hit(4), None);
+    }
+
+    // The measurement touches process-wide state (the cache, the server list, the running flag):
+    // the tests that use it take turns.
+    static GLOBALS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn use_servers(list: &[SocketAddr]) {
+        *TEST_SERVERS.lock().unwrap() = Some(list.iter().map(|a| a.to_string()).collect());
+        NAT_CACHE.invalidate();
+    }
+
+    use std::net::SocketAddr;
+
+    #[tokio::test]
+    async fn the_first_connection_uses_the_startup_measurement() {
+        use super::super::stun::tests::fake_seq;
+        use std::sync::{atomic::AtomicU16, Arc};
+        let _turn = GLOBALS.lock().await;
+        let counter = Arc::new(AtomicU16::new(43000));
+        // two of them slow, so the measurement is still running when the connection starts
+        let servers = [
+            fake_seq(counter.clone(), Duration::from_millis(250)).await,
+            fake_seq(counter.clone(), Duration::from_millis(150)).await,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+        ];
+        use_servers(&servers);
+        // startup: the measurement begins (what `network_changed`'s loop does)
+        refresh_in_background();
+        assert!(MEASURING.load(Ordering::Acquire));
+        let t = Instant::now();
+        let class = ensure_measured(START_WAIT).await.expect("the connection gets the class");
+        assert!(t.elapsed() < START_WAIT, "{:?}", t.elapsed());
+        assert_eq!(class.class, NatClass::EasyInc);
+        // it was the startup measurement, not a second one: three flows, one each
+        assert_eq!(counter.load(Ordering::SeqCst), 43003);
+        let again = ensure_measured(START_WAIT).await.expect("cached");
+        assert_eq!(again.class, NatClass::EasyInc);
+        assert_eq!(counter.load(Ordering::SeqCst), 43003);
+        NAT_CACHE.invalidate();
+        *TEST_SERVERS.lock().unwrap() = None;
+    }
+
+    #[tokio::test]
+    async fn a_connection_waits_for_a_running_measurement_for_a_moment_only() {
+        use super::super::stun::tests::fake_seq;
+        use std::sync::{atomic::AtomicU16, Arc};
+        let _turn = GLOBALS.lock().await;
+        let counter = Arc::new(AtomicU16::new(44000));
+        // nobody answers within the burst's window
+        let servers = [fake_seq(counter.clone(), Duration::from_millis(3000)).await];
+        use_servers(&servers);
+        let t = Instant::now();
+        assert!(ensure_measured(Duration::from_millis(300)).await.is_none());
+        let took = t.elapsed();
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_millis(600), "{took:?}");
+        // the measurement goes on and fills the cache for the next one, an unusable class included
+        wait_measurement(Duration::from_secs(3)).await;
+        assert!(NAT_CACHE.get(Instant::now(), None).is_some());
+        assert!(!MEASURING.load(Ordering::Acquire));
+        NAT_CACHE.invalidate();
+        *TEST_SERVERS.lock().unwrap() = None;
+    }
+
+    #[tokio::test]
+    async fn a_measurement_runs_one_at_a_time() {
+        use super::super::stun::tests::fake_seq;
+        use std::sync::{atomic::AtomicU16, Arc};
+        let _turn = GLOBALS.lock().await;
+        let counter = Arc::new(AtomicU16::new(45000));
+        let servers = [
+            fake_seq(counter.clone(), Duration::from_millis(100)).await,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+            fake_seq(counter.clone(), Duration::ZERO).await,
+        ];
+        use_servers(&servers);
+        let (a, b, c) = tokio::join!(
+            ensure_measured(START_WAIT),
+            ensure_measured(START_WAIT),
+            ensure_measured(START_WAIT)
+        );
+        assert!(a.is_some() && b.is_some() && c.is_some());
+        assert_eq!(counter.load(Ordering::SeqCst), 45003, "one burst for the three of them");
+        NAT_CACHE.invalidate();
+        *TEST_SERVERS.lock().unwrap() = None;
     }
 }

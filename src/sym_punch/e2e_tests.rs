@@ -294,6 +294,25 @@ struct Run {
 
 /// One controller leg and one target session against the stand-in.
 async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
+    run_timed(
+        answer,
+        s_wrong_stun,
+        Duration::ZERO,
+        Duration::from_millis(5000),
+        Duration::from_millis(2400),
+    )
+    .await
+}
+
+/// `run` with the target's STUN taking `target_stun`, the leg's whole budget `overall` and the
+/// target's session `session`.
+async fn run_timed(
+    answer: Answer,
+    s_wrong_stun: &'static [usize],
+    target_stun: Duration,
+    overall: Duration,
+    session: Duration,
+) -> Run {
     let mut hbbs = fake_hbbs(answer).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -305,8 +324,14 @@ async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
         let hole = SymHole::from_punch_hole(&ph).expect("the rebuilt field");
         let controller = AddrMangle::decode(&ph.socket_addr).ip();
         let env = TargetEnv {
-            stun: Some(Arc::new(move |_, _| Box::pin(async move { Ok(declared) }))),
-            session: Duration::from_millis(2400),
+            stun: Some(Arc::new(move |_, _| {
+                Box::pin(async move {
+                    tokio::time::sleep(target_stun).await;
+                    Ok(declared)
+                })
+            })),
+            session,
+            stun_budget: Duration::from_secs(3),
             ..Default::default()
         };
         let served = target::serve(&hole, controller, env, |answer| async move {
@@ -353,6 +378,7 @@ async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
             request,
             class: NatClass::EasyInc,
             cfg: cfg(),
+            overall,
             servers: Vec::new(),
             stun: Some(sequential_stun(s_wrong_stun)),
         },
@@ -689,4 +715,51 @@ async fn a_slow_stun_round_makes_the_cone_controller_spray_32_ports() {
     assert_eq!(plan.len(), 2 * 32);
     assert_eq!(ports.iter().next_back().copied(), Some(first.port - 1));
     kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
+}
+
+#[tokio::test]
+async fn the_punch_budget_is_counted_from_the_answer_not_from_the_start() {
+    // The target's STUN takes 1.8 s (seen in the field with a far target): the answer comes
+    // after that, and the rounds still have their full 2.4 s, which a budget counted from the
+    // start (0.6 s left) could not give; round 1 wins, round 2 needs the second STUN.
+    let r = run_timed(
+        Answer::Vouch,
+        &[1],
+        Duration::from_millis(1800),
+        Duration::from_millis(5000),
+        Duration::from_millis(5500),
+    )
+    .await;
+    let hit = r.leg.expect("the leg hits though the answer took 1.8 s");
+    assert_eq!(hit.round, 2, "the first hint was wrong, the second round needed its time");
+    r.served.expect("the target is hit");
+}
+
+#[tokio::test]
+async fn an_answer_past_the_overall_limit_ends_the_leg() {
+    let r = run_timed(
+        Answer::Vouch,
+        &[],
+        Duration::from_millis(1500),
+        Duration::from_millis(1000),
+        Duration::from_millis(2000),
+    )
+    .await;
+    let err = r.leg.err().expect("no answer in time");
+    assert_eq!(err.to_string(), detail::DEADLINE);
+}
+
+#[tokio::test]
+async fn an_answer_that_leaves_less_than_a_round_ends_the_leg_at_once() {
+    // answers at ~1.0 s of a 1.1 s leg: 0.1 s is not a round
+    let r = run_timed(
+        Answer::Vouch,
+        &[],
+        Duration::from_millis(1000),
+        Duration::from_millis(1100),
+        Duration::from_millis(2000),
+    )
+    .await;
+    let err = r.leg.err().expect("too late for a round");
+    assert_eq!(err.to_string(), detail::DEADLINE);
 }
