@@ -1271,10 +1271,12 @@ impl RendezvousMediator {
         // let ordinary relay traffic use the pool up. The v6 punch is not relayed with them - a
         // symmetric NAT on v4 says nothing about v6 - and its place is taken after the v4 one,
         // or it could be the last and leave the punch the peer counts on with none.
-        let relay_v4 = ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-            || Config::get_nat_type() == NatType::SYMMETRIC as i32
-            || relay
-            || (config::is_disable_tcp_listen() && ph.udp_port <= 0);
+        let relay_v4 = v4_goes_relay(
+            ph.nat_type.enum_value() == Ok(NatType::SYMMETRIC),
+            Config::get_nat_type() == NatType::SYMMETRIC as i32,
+            relay,
+            config::is_disable_tcp_listen() && ph.udp_port <= 0,
+        );
         // Fork: decided before any UDP place is taken, so a request whose answer goes over TCP
         // (and therefore never punches UDP) neither holds a v4 place nor costs its v6 punch one.
         let answer_over_tcp = answer_goes_over_tcp(
@@ -1540,6 +1542,10 @@ impl RendezvousMediator {
             rk.mut_unknown_fields()
                 .add_varint(crate::REGISTER_PK_WS_LAN_DIRECT, 1);
         }
+        crate::sym_punch::wire::declare_cap(
+            &mut rk,
+            crate::sym_punch::plan::registration_capability().await,
+        );
         msg_out.set_register_pk(rk);
         socket.send(&msg_out).await?;
         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
@@ -2035,6 +2041,64 @@ impl Drop for CheckIfResendPk {
     }
 }
 
+/// Whether the v4 legs of a punch request are answered with a relay rather than punched: a
+/// symmetric NAT on either side, `relay` (a proxy or ws on this side, or the request's own
+/// force_relay), or TCP listening off with no UDP port to punch.
+fn v4_goes_relay(peer_symmetric: bool, we_symmetric: bool, relay: bool, no_tcp_listen_no_udp: bool) -> bool {
+    peer_symmetric || we_symmetric || relay || no_tcp_listen_no_udp
+}
+
+/// Symmetric-punch answers in flight: few, as each opens sockets for whoever asks.
+static SYM_PUNCHES: PunchPool = PunchPool::new(2);
+static SYM_SOURCES: std::sync::Mutex<Option<crate::sym_punch::plan::SourceCooldown>> =
+    std::sync::Mutex::new(None);
+
+/// A place for a symmetric-punch answer to a request from `source`: one per source IP per
+/// `SOURCE_COOLDOWN`, and `SYM_PUNCHES` at a time.
+#[allow(dead_code)]
+fn take_sym_slot(source: std::net::IpAddr, now: Instant) -> Option<PunchSlot> {
+    let slot = SYM_PUNCHES.take()?;
+    let admitted = SYM_SOURCES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .admit(source, now);
+    admitted.then_some(slot)
+}
+
+/// The `PunchHoleSent` that answers `ph` with `answer`: the echoed `socket_addr` is the proof
+/// hbbs routes it back by.
+#[allow(dead_code)]
+fn sym_answer_sent(
+    ph: &PunchHole,
+    relay_server: String,
+    nat_type: NatType,
+    answer: &crate::sym_punch::wire::SymAnswer,
+) -> PunchHoleSent {
+    let mut sent = PunchHoleSent {
+        socket_addr: ph.socket_addr.clone(),
+        id: Config::get_id(),
+        relay_server,
+        nat_type: nat_type.into(),
+        version: crate::VERSION.to_owned(),
+        ..Default::default()
+    };
+    answer.mark(&mut sent);
+    sent
+}
+
+/// Send a symmetric-punch answer over its own encrypted TCP connection to the server, never the
+/// plain UDP mediator channel: it names this end's mapping, and a WSS-registered target has no
+/// UDP channel anyway. Sent only if the channel is secured.
+#[allow(dead_code)]
+async fn send_sym_answer(host: &str, sent: PunchHoleSent) -> ResultType<()> {
+    let mut msg_out = Message::new();
+    msg_out.set_punch_hole_sent(sent);
+    let mut socket = connect_tcp(host, CONNECT_TIMEOUT).await?;
+    crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+    socket.send(&msg_out).await
+}
+
 /// Why a punch request is answered with a relay, for the log: the terms of `relay_v4` that hold.
 fn relay_reasons(
     peer_symmetric: bool,
@@ -2099,6 +2163,61 @@ mod tests {
             result.is_ok(),
             "restart must interrupt the pending retry delay"
         );
+    }
+
+    // The v4 legs relay when any one of the four holds, and punch only when none does.
+    #[test]
+    fn v4_relay_truth_table() {
+        for bits in 0..16u8 {
+            let b = |i: u8| bits & (1 << i) != 0;
+            assert_eq!(
+                super::v4_goes_relay(b(0), b(1), b(2), b(3)),
+                bits != 0,
+                "peer_sym={} we_sym={} relay={} no_tcp_no_udp={}",
+                b(0),
+                b(1),
+                b(2),
+                b(3)
+            );
+        }
+    }
+
+    // At most two symmetric answers at once, and one per source IP per cooldown.
+    #[test]
+    fn sym_slots_cap_and_cooldown() {
+        use std::net::{IpAddr, Ipv4Addr};
+        let ip = |n| IpAddr::V4(Ipv4Addr::new(198, 51, 100, n));
+        let now = Instant::now();
+        assert_eq!(super::SYM_PUNCHES.max, 2);
+        let a = super::take_sym_slot(ip(1), now).expect("first");
+        assert!(
+            super::take_sym_slot(ip(1), now).is_none(),
+            "the same source inside the cooldown"
+        );
+        let b = super::take_sym_slot(ip(2), now).expect("second source, second place");
+        assert!(super::take_sym_slot(ip(3), now).is_none(), "both places taken");
+        drop(a);
+        assert!(
+            super::take_sym_slot(ip(3), now).is_some(),
+            "a place comes back on drop"
+        );
+        let later = now + crate::sym_punch::plan::SOURCE_COOLDOWN;
+        drop(b);
+        assert!(super::take_sym_slot(ip(1), later).is_some(), "and the source after its cooldown");
+    }
+
+    #[test]
+    fn sym_answer_carries_the_proof_and_the_field() {
+        use crate::sym_punch::{classify::NatClass, wire::SymAnswer};
+        let ph = hbb_common::rendezvous_proto::PunchHole {
+            socket_addr: bytes::Bytes::from_static(b"proof"),
+            ..Default::default()
+        };
+        let ans = SymAnswer::new(NatClass::Cone, std::net::Ipv4Addr::new(198, 51, 100, 9), 4000).unwrap();
+        let sent = super::sym_answer_sent(&ph, "relay".to_owned(), hbb_common::rendezvous_proto::NatType::UNKNOWN_NAT, &ans);
+        assert_eq!(&sent.socket_addr[..], b"proof");
+        assert_eq!(SymAnswer::from_sent(&sent), Some(ans));
+        assert!(sent.webrtc_sdp_answer.is_empty());
     }
 
     // The places are the bound and they come back on drop: a punch past the limit is declined

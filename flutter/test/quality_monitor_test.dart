@@ -276,6 +276,22 @@ void main() {
         'proxy',
         'timeout',
         'http_5xx',
+        'sym_class_unknown',
+        'sym_cgnat',
+        'sym_ip_varies',
+        'sym_ip_mismatch',
+        'sym_peer_old',
+        'sym_peer_not_cone',
+        'sym_stun_fail',
+        'sym_miss_r1',
+        'sym_miss_r2',
+        'sym_miss_r3',
+        'sym_hit_r1',
+        'sym_hit_r2',
+        'sym_hit_r3',
+        'sym_deadline',
+        'sym_kcp_fail',
+        'sym_cooldown',
       ];
       expect(kChannelDetailCodes.keys.toList(), emitted);
       for (final code in emitted) {

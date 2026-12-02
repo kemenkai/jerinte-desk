@@ -475,7 +475,7 @@ fn tcp_punch_allowed() -> bool {
 /// - udp: `udp_port` without an offer, direct only, started only once the UDP NAT test has
 ///   answered, and never from a symmetric NAT (its mapping is useless to the peer).
 /// Without an offer the preferred leg carries the `udp_port` itself, as it always did.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct LegPlan {
     /// Start the UDP NAT test.
     run_udp_test: bool,
@@ -485,6 +485,15 @@ struct LegPlan {
     udp_leg: bool,
     /// The preferred leg carries the NAT test and its port (no offer to keep it apart from).
     udp_on_preferred: bool,
+    /// Fork: the symmetric-NAT punch leg. Never set by `plan_legs`: it is allowed under a WSS
+    /// force_relay, which `plan_legs` answers with an empty plan, so `with_sym_leg` merges it.
+    sym_leg: bool,
+}
+
+impl LegPlan {
+    fn with_sym_leg(self, sym_leg: bool) -> Self {
+        Self { sym_leg, ..self }
+    }
 }
 
 fn plan_legs(
@@ -500,6 +509,7 @@ fn plan_legs(
             tcp_leg: false,
             udp_leg: false,
             udp_on_preferred: false,
+            sym_leg: false,
         };
     }
     let udp_leg = udp_enabled && offered && !symmetric_nat;
@@ -509,6 +519,7 @@ fn plan_legs(
         tcp_leg: tcp_allowed && (udp_enabled || offered),
         udp_leg,
         udp_on_preferred,
+        sym_leg: false,
     }
 }
 
@@ -858,13 +869,15 @@ impl Client {
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
         let webrtc_progress = webrtc_offerer.clone().map(webrtc_progress_probe);
+        let sym = crate::sym_punch::plan::decide_for(peer, interface.is_policy_relay());
         let plan = plan_legs(
             force_relay,
             udp_enabled,
             has_webrtc_offerer,
             tcp_punch_allowed(),
             symmetric,
-        );
+        )
+        .with_sym_leg(sym.wanted);
         // A server that left the UDP NAT test unanswered recently gets no UDP leg; the test still
         // runs briefly so one that starts answering is noticed (`test_udp_uat` clears the mark).
         let udp_nat_key = rendezvous_server.clone();
@@ -880,6 +893,9 @@ impl Client {
             if udp_skipped {
                 crate::channel_monitor::note_udp_nat(&lch, 0);
             }
+        }
+        if let Some(reason) = sym.skip {
+            crate::channel_monitor::note_skipped(&lch, crate::channel_monitor::BranchId::Udp, reason);
         }
         let mut stop_udp_tx = Some(stop_udp_tx);
         let (pref_setup, udp_leg_state) = if plan.udp_on_preferred {
@@ -920,7 +936,14 @@ impl Client {
                 .await
             }
         };
-        let leg_started = plan.tcp_leg || udp_leg_state.is_some();
+        // Fork: the symmetric punch leg takes the UDP slot when the classic leg left it empty.
+        // Its body is not written yet: it only fails, and is only ever planned behind `sym-punch`.
+        let sym_leg = (plan.sym_leg && udp_leg_state.is_none()).then(|| {
+            Self::tag_leg("sym", async {
+                bail!("sym punch not implemented");
+            })
+        });
+        let leg_started = plan.tcp_leg || udp_leg_state.is_some() || sym_leg.is_some();
         if !leg_started {
             return fut.await;
         }
@@ -1023,6 +1046,7 @@ impl Client {
                 },
             )
         });
+        let udp_fut = udp_fut.or(sym_leg);
         let res = race_legs(
             preferred_fut,
             has_webrtc_offerer,
@@ -6626,7 +6650,7 @@ mod leg_plan_tests {
     use super::{plan_legs, LegPlan};
 
     fn p(run: bool, tcp: bool, udp: bool, on_pref: bool) -> LegPlan {
-        LegPlan { run_udp_test: run, tcp_leg: tcp, udp_leg: udp, udp_on_preferred: on_pref }
+        LegPlan { run_udp_test: run, tcp_leg: tcp, udp_leg: udp, udp_on_preferred: on_pref, sym_leg: false }
     }
 
     #[test]
@@ -6648,6 +6672,21 @@ mod leg_plan_tests {
         assert_eq!(plan_legs(false, true, false, false, false), p(true, false, false, true));
         assert_eq!(plan_legs(false, true, false, true, true), p(true, true, false, true));
         assert_eq!(plan_legs(false, false, false, true, false), p(false, false, false, false));
+    }
+
+    // The symmetric leg is merged beside the classic plan: under a forced relay (WSS) the plan is
+    // empty and the leg is still allowed; it changes nothing else.
+    #[test]
+    fn sym_leg_is_merged_beside_the_classic_plan() {
+        let forced = plan_legs(true, true, true, true, true);
+        assert_eq!(forced, p(false, false, false, false));
+        assert_eq!(
+            forced.with_sym_leg(true),
+            LegPlan { sym_leg: true, ..p(false, false, false, false) }
+        );
+        let open = || plan_legs(false, true, true, true, false);
+        assert_eq!(open().with_sym_leg(true), LegPlan { sym_leg: true, ..p(true, true, true, false) });
+        assert_eq!(open().with_sym_leg(false), p(true, true, true, false));
     }
 
     #[test]
