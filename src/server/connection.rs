@@ -391,6 +391,7 @@ pub struct Connection {
     // What the path delivers, from the probes: the video written to the stream so far, and the
     // probes that are out, each with how much of it was written when it went out.
     video_bytes_sent: u64,
+    video_bytes_ack: VideoBytesAckState,
     probes: Probes,
     network_delay: u32,
     lock_after_session_end: bool,
@@ -515,6 +516,81 @@ impl Subscriber for ConnInner {
 }
 
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct VideoBytesAckState {
+    bytes_received: u64,
+    received_at_ms: u64,
+    local_received_at: Option<Instant>,
+    supported: bool,
+}
+
+impl VideoBytesAckState {
+    fn record(&mut self, ack: &VideoBytesAck, now: Instant) {
+        if ack.video_bytes_received == 0 || ack.video_bytes_received < self.bytes_received {
+            return;
+        }
+        self.bytes_received = ack.video_bytes_received;
+        self.received_at_ms = ack.received_at_ms;
+        self.local_received_at = Some(now);
+        self.supported = true;
+    }
+
+    fn in_flight_bytes(&self, sent: u64) -> u64 {
+        sent.saturating_sub(self.bytes_received)
+    }
+}
+
+#[cfg(test)]
+mod video_bytes_ack_tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_ack_is_monotonic_and_reports_in_flight_bytes() {
+        let now = Instant::now();
+        let mut state = VideoBytesAckState::default();
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = 80;
+        ack.received_at_ms = 123;
+        state.record(&ack, now);
+        assert!(state.supported);
+        assert_eq!(state.in_flight_bytes(100), 20);
+
+        ack.video_bytes_received = 40;
+        ack.received_at_ms = 456;
+        state.record(&ack, now);
+        assert_eq!(state.bytes_received, 80);
+        assert_eq!(state.received_at_ms, 123); // a stale ack is ignored entirely
+        assert_eq!(state.in_flight_bytes(50), 0);
+    }
+
+    #[test]
+    fn zero_ack_does_not_negotiate_support() {
+        let mut state = VideoBytesAckState::default();
+        state.record(&VideoBytesAck::new(), Instant::now());
+        assert!(!state.supported);
+        assert_eq!(state.in_flight_bytes(100), 100);
+    }
+
+    #[test]
+    fn video_bytes_ack_round_trips_as_misc() {
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = 4096;
+        ack.received_at_ms = 1234;
+        let mut misc = Misc::new();
+        misc.set_video_bytes_ack(ack);
+        let mut message = Message::new();
+        message.set_misc(misc);
+
+        let bytes = message.write_to_bytes().unwrap();
+        let decoded = Message::parse_from_bytes(&bytes).unwrap();
+        let Some(misc::Union::VideoBytesAck(decoded)) = decoded.misc().union.as_ref() else {
+            panic!("missing VideoBytesAck");
+        };
+        assert_eq!(decoded.video_bytes_received, 4096);
+        assert_eq!(decoded.received_at_ms, 1234);
+    }
+}
 
 /// A probe that came back: when it went out, how much video the connection had written to the
 /// stream by then, and when the viewer says it arrived, by the viewer's own clock (0 from one
@@ -704,6 +780,11 @@ fn drm_can_serve_login_screen() -> bool {
 }
 
 impl Connection {
+    /// Bytes encoded in VideoFrame messages sent successfully but not cumulatively ACKed.
+    pub fn video_in_flight_bytes(&self) -> u64 {
+        self.video_bytes_ack.in_flight_bytes(self.video_bytes_sent)
+    }
+
     pub async fn start(
         addr: SocketAddr,
         stream: super::Stream,
@@ -785,6 +866,7 @@ impl Connection {
             relayed,
             last_test_delay: None,
             video_bytes_sent: 0,
+            video_bytes_ack: VideoBytesAckState::default(),
             probes: Probes::default(),
             network_delay: 0,
             lock_after_session_end: false,
@@ -1286,8 +1368,14 @@ impl Connection {
                         conn.on_close(&err.to_string(), false).await;
                         break;
                     }
-                    // Written: the probes mark how much of it was, each when it goes out.
-                    conn.video_bytes_sent += value.compute_size();
+                    // Both ends use the serialized protobuf Message size, so ACK progress is
+                    // comparable even though the transport may frame or encrypt the bytes.
+                    if matches!(
+                        value.union.as_ref(),
+                        Some(message::Union::VideoFrame(_))
+                    ) {
+                        conn.video_bytes_sent += value.compute_size();
+                    }
                 },
                 Some((instant, value)) = rx.recv() => {
                     let latency = instant.elapsed().as_millis() as i64;
@@ -4217,6 +4305,9 @@ impl Connection {
                             Some(Instant::now().into()),
                         );
                     }
+                    Some(misc::Union::VideoBytesAck(ack)) => {
+                        self.video_bytes_ack.record(&ack, Instant::now());
+                    }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
                         if self.restart {
@@ -6478,6 +6569,7 @@ impl Connection {
             | Some(misc::Union::RefreshVideo(_))
             | Some(misc::Union::RefreshVideoDisplay(_))
             | Some(misc::Union::VideoReceived(_))
+            | Some(misc::Union::VideoBytesAck(_))
             | Some(misc::Union::ChatMessage(_))
             | Some(misc::Union::AudioFormat(_))
             | Some(misc::Union::ClientRecordStatus(_))

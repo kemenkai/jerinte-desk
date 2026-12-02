@@ -926,7 +926,13 @@ message Misc {
     uint64 request_cursor_data = 39;
     // Fork extension, see `ToggleVirtualDisplay.spec`.
     VirtualDisplayResult virtual_display_result = 100;
+    VideoBytesAck video_bytes_ack = 101;
   }
+}
+
+message VideoBytesAck {
+  uint64 video_bytes_received = 1;
+  uint64 received_at_ms = 2;
 }
 
 message VoiceCallRequest {

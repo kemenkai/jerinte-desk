@@ -29,6 +29,7 @@ const WEBRTC_SUSPECT_GRACE: Duration = Duration::from_secs(3);
 // KCP gets no such hint, only how long since a packet arrived; its endpoint pings an idle peer
 // about every 2s, so this is several missed pings, and matches the 8s WebRTC arrives at.
 const KCP_PEER_SILENCE_LIMIT: Duration = Duration::from_secs(8);
+const VIDEO_BYTES_ACK_INTERVAL: Duration = Duration::from_millis(50);
 #[cfg(feature = "unix-file-copy-paste")]
 use crate::{clipboard::try_empty_clipboard_files, clipboard_file::unix_file_clip};
 use base::{
@@ -98,6 +99,10 @@ pub struct Remote<T: InvokeUiSession> {
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     client_conn_id: i32, // used for file clipboard
     data_count: Arc<AtomicUsize>,
+    video_bytes_received: u64,
+    video_bytes_ack_sent: u64,
+    last_video_bytes_ack: Option<Instant>,
+    video_bytes_ack_deadline: Option<Instant>,
     video_format: CodecFormat,
     elevation_requested: bool,
     peer_info: ParsedPeerInfo,
@@ -155,6 +160,10 @@ impl<T: InvokeUiSession> Remote<T> {
             #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
             client_conn_id: 0,
             data_count: Arc::new(AtomicUsize::new(0)),
+            video_bytes_received: 0,
+            video_bytes_ack_sent: 0,
+            last_video_bytes_ack: None,
+            video_bytes_ack_deadline: None,
             video_format: CodecFormat::Unknown,
             stop_voice_call_sender: None,
             voice_call_request_timestamp: None,
@@ -354,6 +363,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if !self.handle_msg_from_peer(bytes, &mut peer).await {
                                             break
                                         }
+                                        self.maybe_send_video_bytes_ack(&mut peer).await;
                                     }
                                 }
                             } else {
@@ -366,6 +376,13 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                                 break;
                             }
+                        }
+                        // Trailing flush: an ACK held back by the 50 ms coalescing is sent once
+                        // the interval elapses even if no more video arrives. Disabled (no timer)
+                        // when nothing is pending.
+                        _ = time::sleep_until(self.video_bytes_ack_deadline.unwrap_or_else(Instant::now)), if self.video_bytes_ack_deadline.is_some() => {
+                            self.video_bytes_ack_deadline = None;
+                            self.maybe_send_video_bytes_ack(&mut peer).await;
                         }
                         d = self.receiver.recv() => {
                             if let Some(d) = d {
@@ -1802,10 +1819,44 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
+    /// Sends a cumulative video-bytes ACK if due, or arms the trailing-flush deadline.
+    /// A failed send does not break the loop; it is retried after the interval.
+    async fn maybe_send_video_bytes_ack(&mut self, peer: &mut Stream) {
+        let now = Instant::now();
+        match video_bytes_ack_action(
+            self.last_video_bytes_ack,
+            now,
+            self.video_bytes_received,
+            self.video_bytes_ack_sent,
+        ) {
+            VideoBytesAckAction::Nothing => self.video_bytes_ack_deadline = None,
+            VideoBytesAckAction::ArmAt(at) => self.video_bytes_ack_deadline = Some(at),
+            VideoBytesAckAction::SendNow => {
+                let mut ack = VideoBytesAck::new();
+                ack.video_bytes_received = self.video_bytes_received;
+                ack.received_at_ms = hbb_common::get_time() as u64;
+                let mut misc = Misc::new();
+                misc.set_video_bytes_ack(ack);
+                let mut msg = Message::new();
+                msg.set_misc(misc);
+                if let Err(err) = peer.send(&msg).await {
+                    log::debug!("Failed to send video bytes ACK: {err}");
+                    self.video_bytes_ack_deadline = Some(now + VIDEO_BYTES_ACK_INTERVAL);
+                } else {
+                    self.video_bytes_ack_sent = self.video_bytes_received;
+                    self.last_video_bytes_ack = Some(now);
+                    self.video_bytes_ack_deadline = None;
+                }
+            }
+        }
+    }
+
     async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
+                    // Encoded Message size, matching the controlled side's `compute_size()`.
+                    self.video_bytes_received += data.len() as u64;
                     if !self.first_frame {
                         self.first_frame = true;
                         self.handler.close_success();
@@ -3120,6 +3171,35 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum VideoBytesAckAction {
+    Nothing,
+    SendNow,
+    ArmAt(Instant),
+}
+
+fn video_bytes_ack_action(
+    last_sent: Option<Instant>,
+    now: Instant,
+    received: u64,
+    sent: u64,
+) -> VideoBytesAckAction {
+    if received <= sent {
+        return VideoBytesAckAction::Nothing;
+    }
+    match last_sent {
+        None => VideoBytesAckAction::SendNow,
+        Some(last) => {
+            let due = last + VIDEO_BYTES_ACK_INTERVAL;
+            if now >= due {
+                VideoBytesAckAction::SendNow
+            } else {
+                VideoBytesAckAction::ArmAt(due)
+            }
+        }
+    }
+}
+
 // The type of a message box from the peer, short of `sticky`: a dialog staying until answered is
 // for what this side has to say only.
 fn peer_msgtype(msgtype: &str) -> String {
@@ -3138,6 +3218,27 @@ mod peer_msgtype_tests {
         assert_eq!(super::peer_msgtype("sticky-custom"), "custom");
         assert_eq!(super::peer_msgtype("custom-nocancel"), "custom-nocancel");
         assert_eq!(super::peer_msgtype("error"), "error");
+    }
+}
+
+#[cfg(test)]
+mod video_bytes_ack_tests {
+    use super::*;
+
+    #[test]
+    fn coalesces_and_flushes_trailing_ack() {
+        use VideoBytesAckAction::*;
+        let t = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(video_bytes_ack_action(None, t, 10, 0), SendNow);
+        // nothing new: nothing to do, even long after
+        assert_eq!(video_bytes_ack_action(Some(t), t + ms(500), 20, 20), Nothing);
+        // held back: arm at last + 50ms
+        assert_eq!(video_bytes_ack_action(Some(t), t + ms(10), 20, 10), ArmAt(t + ms(50)));
+        assert_eq!(video_bytes_ack_action(Some(t), t + ms(49), 20, 10), ArmAt(t + ms(50)));
+        // deadline reached (trailing flush) or later
+        assert_eq!(video_bytes_ack_action(Some(t), t + ms(50), 20, 10), SendNow);
+        assert_eq!(video_bytes_ack_action(Some(t), t + ms(80), 20, 10), SendNow);
     }
 }
 
