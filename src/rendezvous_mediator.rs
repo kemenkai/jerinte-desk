@@ -1474,8 +1474,10 @@ impl RendezvousMediator {
     /// session is started (it runs on its own task and holds its place until it ends), `None`
     /// to let the request go on as any other. A request that carries no valid 1006, or that this
     /// end does not answer (option off, a proxy, the relay forced, no capability, a controller
-    /// that is not an easy symmetric NAT or not at a public IPv4 address, no place or the
-    /// source's turn not yet come) is none of this path's business.
+    /// that is not at a public IPv4 address, no place or the source's turn not yet come) is none
+    /// of this path's business. A symmetric controller is answered as the cone end (T); a cone
+    /// one, which names the port it is probed at, as the symmetric end (S), if the NAT test says
+    /// this end is an easy symmetric one.
     fn sym_punch_hole(
         &self,
         ph: &PunchHole,
@@ -1484,17 +1486,13 @@ impl RendezvousMediator {
     ) -> Option<ResultType<()>> {
         use crate::sym_punch::{plan, wire::{self, SymHole}};
         let hole = SymHole::from_punch_hole(ph)?;
-        // Only the cone end's part is here: a cone controller asks a symmetric target (S at this
-        // end) for another one.
-        if hole.class == wire::CLASS_CONE
-            || !plan::target_answers(
-                plan::enabled(),
-                ph.force_relay,
-                Config::is_proxy(),
-                plan::declared_capability() & wire::CAP_CONE,
-                &hole,
-            )
-        {
+        if !plan::target_answers(
+            plan::enabled(),
+            ph.force_relay,
+            Config::is_proxy(),
+            plan::declared_capability(),
+            &hole,
+        ) {
             return None;
         }
         let std::net::IpAddr::V4(controller) = hbb_common::try_into_v4(peer_addr).ip() else {
@@ -1503,6 +1501,11 @@ impl RendezvousMediator {
         if !crate::sym_punch::target::sprayable(controller) {
             return None;
         }
+        let s_role = if hole.class == wire::CLASS_CONE {
+            Some(self.sym_s_role(&hole, controller)?)
+        } else {
+            None
+        };
         let Some(slot) = take_sym_slot(std::net::IpAddr::V4(controller), Instant::now()) else {
             hbb_common::throttled_log!(
                 PUNCH_LOG_INTERVAL,
@@ -1515,9 +1518,47 @@ impl RendezvousMediator {
         let rz = self.clone();
         let (ph, server) = (ph.clone(), server.clone());
         tokio::spawn(async move {
-            allow_err!(rz.serve_sym_punch(ph, hole, controller, slot, server).await);
+            match s_role {
+                Some((controller, class, exit_ip)) => allow_err!(
+                    rz.serve_sym_punch_s(ph, hole, controller, class, exit_ip, slot, server)
+                        .await
+                ),
+                None => {
+                    allow_err!(rz.serve_sym_punch(ph, hole, controller, slot, server).await)
+                }
+            }
         });
         Some(Ok(()))
+    }
+
+    /// What this end needs to be the symmetric end of a cone controller at `controller`: the
+    /// address to probe (the IP the server vouched for, the port the request declared), this
+    /// end's own class and its exit IP, as the NAT test last found them. `None` for anything
+    /// else: no port, a NAT that is not one an easy symmetric end can be, or an exit that is not
+    /// IPv4 or not one address.
+    fn sym_s_role(
+        &self,
+        hole: &crate::sym_punch::wire::SymHole,
+        controller: std::net::Ipv4Addr,
+    ) -> Option<(
+        SocketAddr,
+        crate::sym_punch::classify::NatClass,
+        std::net::Ipv4Addr,
+    )> {
+        use crate::sym_punch::classify::{NatClass, NAT_CACHE};
+        let port = hole.port?;
+        let class = NAT_CACHE.get(std::time::Instant::now(), None)?;
+        let std::net::IpAddr::V4(exit_ip) = class.exit_ip? else {
+            return None;
+        };
+        if class.ip_varies || !matches!(class.class, NatClass::EasyInc | NatClass::EasyDec) {
+            return None;
+        }
+        Some((
+            SocketAddr::new(std::net::IpAddr::V4(controller), port),
+            class.class,
+            exit_ip,
+        ))
     }
 
     /// The cone end of a symmetric punch to the end: answer, spray, and on a hit take the KCP
@@ -1563,6 +1604,71 @@ impl RendezvousMediator {
         })?;
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply, so the place goes back for the next punch.
+        drop(slot);
+        crate::server::create_tcp_connection(server, stream, peer, true, meta).await?;
+        Ok(())
+    }
+
+    /// The symmetric end of a symmetric punch to a cone controller: probe its declared port,
+    /// answer and hint over one connection to the server, and on a hit take the KCP connection
+    /// like the classic UDP target does.
+    async fn serve_sym_punch_s(
+        &self,
+        ph: PunchHole,
+        hole: crate::sym_punch::wire::SymHole,
+        controller: SocketAddr,
+        class: crate::sym_punch::classify::NatClass,
+        exit_ip: std::net::Ipv4Addr,
+        slot: PunchSlot,
+        server: ServerPtr,
+    ) -> ResultType<()> {
+        use crate::sym_punch::{target, wire};
+        let meta = connection_meta(
+            ph.control_permissions.clone().into_option(),
+            ph.controlled_context.clone().into_option(),
+        );
+        let relay_server = self.get_relay_server(ph.relay_server.clone());
+        use hbb_common::protobuf::Enum;
+        let nat_type = NatType::from_i32(Config::get_nat_type()).unwrap_or(NatType::UNKNOWN_NAT);
+        let host = self.host.clone();
+        let tm = Instant::now();
+        let quote = ph.socket_addr.clone();
+        let served = target::serve_s(
+            &hole,
+            controller,
+            class,
+            Default::default(),
+            quote,
+            move |port| {
+                let answer = wire::SymAnswer {
+                    class: wire::class_to_wire(class).unwrap_or(wire::CLASS_EASY_INC),
+                    ip: exit_ip,
+                    port,
+                };
+                sym_answer_sent(&ph, relay_server.clone(), nat_type, &answer)
+            },
+            // an encrypted stream, never the plain UDP channel: the answer names this end's
+            // address, and the hints name its ports
+            async move {
+                let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+                Ok(socket)
+            },
+        )
+        .await?;
+        let peer = served.peer;
+        let accepted = target::accept_kcp(
+            served.socket,
+            peer,
+            Duration::from_millis(CONNECT_TIMEOUT as _),
+        )
+        .await;
+        let (_kcp, stream) = accepted.map_err(|e| {
+            anyhow::anyhow!(
+                "symmetric punch from {peer}: KCP accept failed after {:?}: {e}",
+                tm.elapsed()
+            )
+        })?;
         drop(slot);
         crate::server::create_tcp_connection(server, stream, peer, true, meta).await?;
         Ok(())

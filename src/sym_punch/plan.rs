@@ -36,6 +36,10 @@ pub mod detail {
     pub const IP_MISMATCH: &str = "sym_ip_mismatch";
     pub const PEER_OLD: &str = "sym_peer_old";
     pub const PEER_NOT_CONE: &str = "sym_peer_not_cone";
+    /// A cone controller's target is not an easy symmetric NAT: the other legs cover it.
+    pub const PEER_NOT_SYM: &str = "sym_peer_not_sym";
+    /// The answer names an address that is not a public IPv4 one to spray at.
+    pub const PEER_ADDR: &str = "sym_peer_addr";
     pub const STUN_FAIL: &str = "sym_stun_fail";
     pub const DEADLINE: &str = "sym_deadline";
     pub const KCP_FAIL: &str = "sym_kcp_fail";
@@ -149,8 +153,10 @@ pub fn refresh_in_background() {
     });
 }
 
-/// Whether a controller starts the symmetric leg: only for an easy symmetric NAT with one exit
-/// IP, and never when the relay is forced by policy or a proxy is set. `use_ws()` is not an
+/// Whether a controller starts the symmetric leg: only for an easy symmetric NAT (the S end, which
+/// predicts the target's ports) or a cone one (the T end, for a target that turns out to be an
+/// easy symmetric NAT) with one exit IP, and never when the relay is forced by policy or a proxy
+/// is set. `use_ws()` is not an
 /// input on purpose: under WSS only the signalling is tunnelled and UDP can still go out.
 pub fn sym_leg_wanted(
     policy_relay: bool,
@@ -163,11 +169,14 @@ pub fn sym_leg_wanted(
         && !policy_relay
         && !proxy
         && !ip_varies
-        && matches!(class, NatClass::EasyInc | NatClass::EasyDec)
+        && matches!(
+            class,
+            NatClass::Cone | NatClass::EasyInc | NatClass::EasyDec
+        )
 }
 
 /// Why a leg that would otherwise be wanted is not: the monitor's code. `None` for classes this
-/// leg is not for at all (cone, hard) and when the option is off or the relay is forced.
+/// leg is not for at all (hard) and when the option is off or the relay is forced.
 pub fn class_skip_reason(class: Option<&Classification>) -> Option<&'static str> {
     let c = match class {
         None => return Some(detail::CLASS_UNKNOWN),
@@ -245,6 +254,20 @@ pub fn build_request(c: &Classification, tid: Tid) -> Option<SymRequest> {
     SymRequest::new(c.class, DEFAULT_WINDOW, DEFAULT_SOCKETS, ip, tid, None)
 }
 
+/// A cone controller's 1006 for the leg: its class, the mapping of the spray socket (`ip` is what
+/// its STUN answer gave, the server compares it with the one it observes; `port` is the one the
+/// symmetric target probes).
+pub fn build_cone_request(ip: std::net::Ipv4Addr, port: u16, tid: Tid) -> Option<SymRequest> {
+    SymRequest::new(
+        NatClass::Cone,
+        DEFAULT_WINDOW,
+        DEFAULT_SOCKETS,
+        ip,
+        tid,
+        Some(port),
+    )
+}
+
 /// Why a symmetric leg failed, as far as it decides how long to stay away from the target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailKind {
@@ -254,6 +277,8 @@ pub enum FailKind {
     IpMismatch,
     /// The target is symmetric as well.
     PeerNotCone,
+    /// The target of a cone controller is not symmetric: the classic legs are for it.
+    PeerNotSym,
     /// The target declared no capability.
     PeerOld,
 }
@@ -264,6 +289,7 @@ impl FailKind {
             FailKind::Other => detail::COOLDOWN,
             FailKind::IpMismatch => detail::IP_MISMATCH,
             FailKind::PeerNotCone => detail::PEER_NOT_CONE,
+            FailKind::PeerNotSym => detail::PEER_NOT_SYM,
             FailKind::PeerOld => detail::PEER_OLD,
         }
     }
@@ -392,7 +418,7 @@ mod tests {
                                 && !policy
                                 && !proxy
                                 && !varies
-                                && matches!(class, EasyInc | EasyDec);
+                                && matches!(class, Cone | EasyInc | EasyDec);
                             assert_eq!(
                                 sym_leg_wanted(policy, proxy, class, varies, on),
                                 want,
@@ -418,9 +444,18 @@ mod tests {
         assert_eq!(d(true, false, false, Some(&cls(Unknown, false)), None).skip, Some("sym_class_unknown"));
         assert_eq!(d(true, false, false, Some(&cls(CgnatShared, false)), None).skip, Some("sym_cgnat"));
         assert_eq!(d(true, false, false, Some(&cls(Hard, true)), None).skip, Some("sym_ip_varies"));
-        // a cone or hard NAT is not this leg's business
-        assert_eq!(d(true, false, false, Some(&cls(Cone, false)), None), LegDecision::OFF);
-        assert_eq!(d(true, false, false, Some(&cls(Hard, false)), None), LegDecision::OFF);
+        // a cone NAT is the T end of the reverse case; a hard one is not this leg's business
+        assert_eq!(
+            d(true, false, false, Some(&cls(Cone, false)), None),
+            LegDecision {
+                wanted: true,
+                skip: None
+            }
+        );
+        assert_eq!(
+            d(true, false, false, Some(&cls(Hard, false)), None),
+            LegDecision::OFF
+        );
         let blocked = d(true, false, false, Some(&inc), Some("sym_cooldown"));
         assert_eq!(blocked, LegDecision { wanted: false, skip: Some("sym_cooldown") });
     }
@@ -458,6 +493,17 @@ mod tests {
     }
 
     #[test]
+    fn cone_request_carries_the_mapped_port() {
+        let tid = [9, 8, 7, 6, 5, 4, 3, 2];
+        let r = build_cone_request(Ipv4Addr::new(203, 0, 113, 10), 40000, tid).unwrap();
+        assert_eq!(
+            r.encode(),
+            vec![1, 1, 16, 3, 203, 0, 113, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0x9c, 0x40]
+        );
+        assert!(build_cone_request(Ipv4Addr::LOCALHOST, 0, tid).is_none());
+    }
+
+    #[test]
     fn failure_memory() {
         let t0 = Instant::now();
         let mut m = FailMemory::default();
@@ -474,6 +520,7 @@ mod tests {
         for (kind, code) in [
             (FailKind::IpMismatch, "sym_ip_mismatch"),
             (FailKind::PeerNotCone, "sym_peer_not_cone"),
+            (FailKind::PeerNotSym, "sym_peer_not_sym"),
             (FailKind::PeerOld, "sym_peer_old"),
         ] {
             let mut m = FailMemory::default();

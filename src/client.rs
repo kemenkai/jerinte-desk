@@ -943,8 +943,9 @@ impl Client {
                 .await
             }
         };
-        // Fork: the symmetric punch leg takes the UDP slot when the classic leg left it empty.
-        let sym_leg = (plan.sym_leg && udp_leg_state.is_none()).then(|| {
+        // Fork: the symmetric punch leg: the UDP slot's when the classic leg left it empty (this
+        // end a symmetric NAT), else beside it (this end a cone NAT, the target a symmetric one).
+        let sym_leg = plan.sym_leg.then(|| {
             let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
             let (interface, rs, servers) =
                 (interface.clone(), rendezvous_server.clone(), servers.clone());
@@ -1080,7 +1081,12 @@ impl Client {
                 },
             )
         });
-        let udp_fut = udp_fut.or(sym_leg);
+        let udp_fut = match (udp_fut, sym_leg) {
+            (Some(udp), Some(sym)) => {
+                Some(async move { select_ok(vec![udp, sym]).await.map(|c| c.0) }.boxed())
+            }
+            (udp, sym) => udp.or(sym),
+        };
         let res = race_legs(
             preferred_fut,
             has_webrtc_offerer,
@@ -2096,10 +2102,11 @@ impl Client {
     /// secure handshake on the socket that won. The punch has `SYM_LEG_DEADLINE_MS` of its own.
     const SYM_POST_HIT_MS: u64 = 1500;
 
-    /// Fork: the symmetric punch leg (this end an easy symmetric NAT, the target a cone one). Its
-    /// own request on its own encrypted rendezvous connection, which the hints go on; direct
-    /// only, so it never asks for or joins a relay. The win goes through `connect` like the
-    /// classic UDP leg's, as the same `UDP` transport.
+    /// Fork: the symmetric punch leg: this end an easy symmetric NAT and the target a cone one
+    /// (S), or this end a cone NAT and the target an easy symmetric one (T; only the target's
+    /// answer says so). Its own request on its own encrypted rendezvous connection, which the
+    /// hints go on; direct only, so it never asks for or joins a relay. The win goes through
+    /// `connect` like the classic UDP leg's, as the same `UDP` transport.
     async fn sym_leg(
         peer: &str,
         key: &str,
@@ -2114,7 +2121,7 @@ impl Client {
         bool,
     )> {
         use crate::sym_punch::{
-            classify::NAT_CACHE,
+            classify::{NatClass, NAT_CACHE},
             leg,
             plan::{self, detail},
             s_side::SymPunchConfig,
@@ -2124,32 +2131,60 @@ impl Client {
         let class = NAT_CACHE
             .get(std::time::Instant::now(), None)
             .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
-        let request = plan::build_request(&class, wire::new_tid())
-            .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
-        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
-        for server in servers {
-            if socket.is_ok() {
-                break;
+        let cone = class.class == NatClass::Cone;
+        // A cone end learns the mapping of its spray socket while the connection is made: the
+        // request names its port.
+        let connect = async {
+            let mut server = rendezvous_server.clone();
+            let mut socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+            for other in &servers {
+                if socket.is_ok() {
+                    break;
+                }
+                let other = check_port(other.clone(), RENDEZVOUS_PORT);
+                socket = connect_tcp(&*other, CONNECT_TIMEOUT).await;
+                if socket.is_ok() {
+                    server = other;
+                }
             }
-            let server = check_port(server, RENDEZVOUS_PORT);
-            socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
-            if socket.is_ok() {
-                rendezvous_server = server;
-            }
-        }
-        let mut socket = socket?;
+            socket.map(|s| (s, server))
+        };
+        let (connected, spray) = if cone {
+            let (c, s) = tokio::join!(connect, leg::bind_spray(Vec::new(), None));
+            (c, Some(s))
+        } else {
+            (connect.await, None)
+        };
+        let (mut socket, rs) = connected?;
+        rendezvous_server = rs;
         let my_addr = socket.local_addr();
         // The request names this end's exit IP, and the hints name ports: only on an encrypted
         // connection, else this leg is not run.
         secure_tcp_required(&mut socket, key)
             .await
             .map_err(|e| anyhow!("sym punch needs an encrypted rendezvous connection: {e}"))?;
+        let spray = match spray {
+            Some(s) => Some(s?),
+            None => None,
+        };
+        let request = match &spray {
+            Some((_, mapped)) => {
+                plan::build_cone_request(*mapped.ip(), mapped.port(), wire::new_tid())
+            }
+            None => plan::build_request(&class, wire::new_tid()),
+        }
+        .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
         let mut punch = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
-            // Ours is a symmetric NAT: a target that does not take the symmetric punch answers
-            // with a relay, which this direct-only leg turns down at once.
-            nat_type: NatType::SYMMETRIC.into(),
+            // A symmetric end's target that does not take the symmetric punch answers with a
+            // relay, which this direct-only leg turns down at once.
+            nat_type: if cone {
+                NatType::ASYMMETRIC
+            } else {
+                NatType::SYMMETRIC
+            }
+            .into(),
             licence_key: key.to_owned(),
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
@@ -2160,23 +2195,42 @@ impl Client {
         leg::mark_request(&mut punch, &request);
         let mut msg = RendezvousMessage::new();
         msg.set_punch_hole_request(punch);
-        let cfg = SymPunchConfig {
-            deadline: Duration::from_millis(plan::SYM_LEG_DEADLINE_MS).saturating_sub(started.elapsed()),
-            ..Default::default()
+        let deadline =
+            Duration::from_millis(plan::SYM_LEG_DEADLINE_MS).saturating_sub(started.elapsed());
+        let hit = match spray {
+            Some((socket_udp, _)) => {
+                leg::run_cone(
+                    socket,
+                    msg,
+                    leg::ConeParams {
+                        peer_id: peer.to_owned(),
+                        request,
+                        socket: socket_udp,
+                        deadline,
+                        public_only: true,
+                    },
+                )
+                .await?
+            }
+            None => {
+                leg::run(
+                    socket,
+                    msg,
+                    leg::LegParams {
+                        peer_id: peer.to_owned(),
+                        class: class.class,
+                        request,
+                        cfg: SymPunchConfig {
+                            deadline,
+                            ..Default::default()
+                        },
+                        servers: Vec::new(),
+                        stun: None,
+                    },
+                )
+                .await?
+            }
         };
-        let hit = leg::run(
-            socket,
-            msg,
-            leg::LegParams {
-                peer_id: peer.to_owned(),
-                class: class.class,
-                request,
-                cfg,
-                servers: Vec::new(),
-                stun: None,
-            },
-        )
-        .await?;
         let ph = &hit.response;
         hit.socket.connect(hit.peer).await?;
         let peer_addr = AddrMangle::decode(&ph.socket_addr);

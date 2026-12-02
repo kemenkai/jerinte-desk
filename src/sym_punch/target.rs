@@ -1,20 +1,30 @@
-//! The target's (T role, a cone NAT) half of a symmetric punch: the spray socket and its mapping,
-//! the answer, the hints that come back by the server, the T engine, and the KCP accept on the
-//! socket that was hit. The answer is sent by a callback and the hints are fed by `HINT_ROUTES`,
-//! so this runs against a stand-in for the server.
+//! The target's half of a symmetric punch, and the KCP accept on the socket that was hit.
+//!
+//! * `serve`: the target is the cone end (T): the spray socket and its mapping, the answer, the
+//!   hints that come back by the server, the T engine. The answer is sent by a callback and the
+//!   hints are fed by `HINT_ROUTES`.
+//! * `serve_s`: the target is the symmetric end (S) of a cone controller: the S engine probing
+//!   the controller's declared port, its answer and hints written on one connection to the server.
+//!
+//! Both run against a stand-in for the server.
 
 use super::{
     classify::NatClass,
-    s_side::{default_stun_query, hint_window, StunQuery},
+    s_side::{
+        default_stun_query, hint_window, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
+        SymPunchConfig,
+    },
     stun,
     t_side::{self, Hint, Outcome, Params},
     wire::{self, SymAnswer, SymHole},
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
+    bytes::Bytes,
     log,
-    tokio::{net::UdpSocket, sync::mpsc},
-    ResultType,
+    rendezvous_proto::{IceCandidate, PunchHoleSent, RendezvousMessage},
+    tokio::{self, net::UdpSocket, sync::mpsc, task::JoinHandle},
+    ResultType, Stream,
 };
 use std::{
     collections::HashMap,
@@ -178,6 +188,146 @@ where
             outcome.spray_sent
         ),
     }
+}
+
+/// What the S role of the target needs besides the request.
+pub struct SEnv {
+    /// STUN servers; empty for the configured ones.
+    pub servers: Vec<String>,
+    /// STUN hook; `None` for the real one.
+    pub stun: Option<StunQuery>,
+    /// The S engine's rounds and deadline; the window is the request's.
+    pub config: SymPunchConfig,
+}
+
+impl Default for SEnv {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            stun: None,
+            config: SymPunchConfig::default(),
+        }
+    }
+}
+
+/// The socket a hit was made on, as the S end sees it.
+pub struct SServed {
+    pub socket: Arc<UdpSocket>,
+    pub peer: SocketAddr,
+    pub round: u8,
+}
+
+/// Owns the connection to the server the answer and the hints go on, and ends it when dropped.
+/// The answer goes out with the first hint (its port is the answer's, which says nothing a hint
+/// does not), and every hint, the first included, follows as an `IceCandidate` that names no
+/// device but quotes the forward's address, which is what the server routes it back by.
+struct SWriter {
+    tx: mpsc::UnboundedSender<RoundHint>,
+    task: JoinHandle<()>,
+}
+
+impl SWriter {
+    fn spawn<C, A>(connect: C, quote: Bytes, tid: wire::Tid, answer_for: A) -> Self
+    where
+        C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
+        A: Fn(u16) -> PunchHoleSent + Send + 'static,
+    {
+        let (tx, mut rx) = mpsc::unbounded_channel::<RoundHint>();
+        // The connection is made at once, while the engine opens its sockets and asks STUN.
+        let task = tokio::spawn(async move {
+            let mut conn = match connect.await {
+                Ok(c) => c,
+                Err(e) => {
+                    log::debug!("sym punch: no connection for the answer: {e}");
+                    return;
+                }
+            };
+            let mut answered = false;
+            while let Some(h) = rx.recv().await {
+                if !answered {
+                    let mut msg = RendezvousMessage::new();
+                    msg.set_punch_hole_sent(answer_for(h.port));
+                    if conn.send(&msg).await.is_err() {
+                        return;
+                    }
+                    answered = true;
+                }
+                let mut msg = RendezvousMessage::new();
+                msg.set_ice_candidate(IceCandidate {
+                    socket_addr: quote.clone(),
+                    session_key: wire::HINT_SESSION_KEY.to_owned(),
+                    candidate: wire::Hint {
+                        tid,
+                        round: h.round,
+                        port: h.port,
+                    }
+                    .to_candidate(),
+                    ..Default::default()
+                });
+                if conn.send(&msg).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Self { tx, task }
+    }
+}
+
+impl Drop for SWriter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The S end of a cone controller's request: probe the controller's declared port (`controller`,
+/// the IP the server vouched for and the port the request declared), publish each round's hint
+/// with `answer_for` (the answer, built from the first hint's port) over the connection
+/// `connect` makes, and `Ok` on a hit. `class` is this end's own (`EasyInc` / `EasyDec`).
+pub async fn serve_s<C, A>(
+    hole: &SymHole,
+    controller: SocketAddr,
+    class: NatClass,
+    env: SEnv,
+    quote: Bytes,
+    answer_for: A,
+    connect: C,
+) -> ResultType<SServed>
+where
+    C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
+    A: Fn(u16) -> PunchHoleSent + Send + 'static,
+{
+    let writer = SWriter::spawn(connect, quote, hole.tid, answer_for);
+    let publish: HintSender = {
+        let tx = writer.tx.clone();
+        Arc::new(move |h: RoundHint| {
+            let sent = tx
+                .send(h)
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::BrokenPipe, "writer is gone"));
+            Box::pin(async move { sent })
+        })
+    };
+    let mut config = env.config;
+    config.window = u16::from(hole.window);
+    config.sockets_per_round = usize::from(hole.sockets);
+    let stun_query = env.stun.unwrap_or_else(default_stun_query);
+    let hit = punch_s_side_with_stun(
+        controller,
+        u64::from_be_bytes(hole.tid),
+        &env.servers,
+        class,
+        config,
+        publish,
+        stun_query,
+    )
+    .await;
+    drop(writer);
+    let hit = hit.map_err(|e| anyhow!("sym punch: no hit: {e}"))?;
+    log::info!("sym punch: hit by {} in round {}", hit.peer, hit.round);
+    Ok(SServed {
+        socket: hit.socket,
+        peer: hit.peer,
+        round: hit.round,
+    })
 }
 
 /// The KCP session over a hit socket, as the classic UDP target does it: connect to the peer, the

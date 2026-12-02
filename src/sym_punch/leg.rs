@@ -1,20 +1,29 @@
-//! The controller's (S role) half of a symmetric punch: one request on a rendezvous connection,
-//! the target's answer, the S engine with its hints published over that same connection, and the
-//! socket that won. Everything after the win (KCP, the secure handshake) is the caller's, so
-//! this can run against a stand-in for the server.
+//! The controller's half of a symmetric punch: one request on a rendezvous connection, the
+//! target's answer, and the socket that won. Everything after the win (KCP, the secure handshake)
+//! is the caller's, so this can run against a stand-in for the server.
+//!
+//! * `run`: this end is the symmetric one (S): the S engine, its hints published over the
+//!   connection the request went on.
+//! * `run_cone`: this end is a cone NAT (T) and the target answers as the symmetric one: a spray
+//!   socket whose mapping the request declared, the target's hints read from the same connection,
+//!   the T engine.
 
 use super::{
     classify::NatClass,
     plan::{detail, FailKind},
     s_side::{
-        default_stun_query, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
+        default_stun_query, hint_window, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
         SymPunchConfig,
     },
+    stun,
+    t_side::{self, Params as TParams},
+    target::sprayable,
     wire::{self, SymAnswer, SymRequest},
 };
 use hbb_common::{
     anyhow::{anyhow, bail},
     log,
+    protobuf::Message,
     rendezvous_proto::{
         punch_hole_response, rendezvous_message, IceCandidate, PunchHoleRequest, PunchHoleResponse,
         RendezvousMessage,
@@ -30,7 +39,7 @@ use hbb_common::{
 };
 use std::{
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::{
         atomic::{AtomicU8, Ordering},
         Arc,
@@ -116,15 +125,18 @@ fn failure_message(ph: &PunchHoleResponse) -> String {
     }
 }
 
-/// The target's answer in `ph`: its mapped address, when it is one a symmetric punch can use.
-fn target_mapping(ph: &PunchHoleResponse) -> ResultType<SocketAddr> {
+/// The target's answer in `ph`: its 1006, or why there is none.
+fn answer_of(ph: &PunchHoleResponse) -> ResultType<SymAnswer> {
     if ph.socket_addr.is_empty() {
         bail!(failure_message(ph));
     }
     // No 1006 in the answer: an older target, one that is not capable, or a server that dropped it.
-    let Some(answer) = SymAnswer::from_response(ph) else {
-        return Err(fail(FailKind::PeerOld, detail::PEER_OLD));
-    };
+    SymAnswer::from_response(ph).ok_or_else(|| fail(FailKind::PeerOld, detail::PEER_OLD))
+}
+
+/// The target's answer in `ph`: its mapped address, when it is one a symmetric punch can use.
+fn target_mapping(ph: &PunchHoleResponse) -> ResultType<SocketAddr> {
+    let answer = answer_of(ph)?;
     if answer.class != wire::CLASS_CONE {
         return Err(fail(FailKind::PeerNotCone, detail::PEER_NOT_CONE));
     }
@@ -273,6 +285,176 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
             log::debug!("sym punch: {e}");
             let code = match top_round.load(Ordering::Relaxed) {
                 0 => detail::STUN_FAIL,
+                round => detail::miss(round).unwrap_or(detail::DEADLINE),
+            };
+            Err(fail(FailKind::Other, code))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The cone controller (T role) of a symmetric target.
+
+/// Hints kept from before the answer, and read from the connection after it: the engine takes
+/// `t_side::MAX_HINTS` of them, and a server carries at most 8 a direction.
+const HINT_BACKLOG: usize = 8;
+
+pub struct ConeParams {
+    pub peer_id: String,
+    /// What the request declares: class cone, the spray socket's mapped port, its tid.
+    pub request: SymRequest,
+    /// The spray socket whose mapping the request declared (`bind_spray`).
+    pub socket: Arc<UdpSocket>,
+    /// The whole leg's budget from the start of `run_cone`: the answer's wait comes off it, and
+    /// the engine gets what is left.
+    pub deadline: Duration,
+    /// Spray only at a public IPv4 address the server vouched for (always, but in a test on
+    /// loopback).
+    pub public_only: bool,
+}
+
+/// Bind the spray socket and learn its mapping, as a cone NAT gives one for every destination:
+/// the controller's declared port. `stun` is the hook; `None` for the real one.
+pub async fn bind_spray(
+    servers: Vec<String>,
+    stun_query: Option<StunQuery>,
+) -> ResultType<(Arc<UdpSocket>, SocketAddrV4)> {
+    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+    let servers = if servers.is_empty() {
+        stun::stun_servers()
+    } else {
+        servers
+    };
+    let query = stun_query.unwrap_or_else(default_stun_query);
+    let mapped = query(Arc::clone(&socket), servers)
+        .await
+        .map_err(|_| fail(FailKind::Other, detail::STUN_FAIL))?;
+    match mapped {
+        SocketAddr::V4(m) if m.port() != 0 => Ok((socket, m)),
+        _ => Err(fail(FailKind::Other, detail::STUN_FAIL)),
+    }
+}
+
+/// The hint `ice` carries for the negotiation `tid`, if it is one.
+fn hint_of(ice: &IceCandidate, tid: wire::Tid) -> Option<wire::Hint> {
+    if ice.session_key != wire::HINT_SESSION_KEY {
+        return None;
+    }
+    wire::Hint::parse(&ice.candidate).filter(|h| h.tid == tid)
+}
+
+/// Run the T role of the leg on `conn`, the connection the request goes on and the target's
+/// hints come back on. `request` is the complete `PunchHoleRequest` message with the symmetric
+/// field already in it (`mark_request`). The target's hints can overtake its answer, so those
+/// are kept until the answer says which way its ports run. The hit's `round` is the number of
+/// hints the engine took.
+pub async fn run_cone(
+    mut conn: Stream,
+    request: RendezvousMessage,
+    p: ConeParams,
+) -> ResultType<LegHit> {
+    conn.send(&request).await?;
+    let started = Instant::now();
+    let tid = p.request.tid;
+    let mut backlog: Vec<wire::Hint> = Vec::new();
+    let response = loop {
+        let left = p.deadline.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return Err(fail(FailKind::Other, detail::DEADLINE));
+        }
+        let ms = (left.as_millis() as u64).max(1);
+        let Some(msg) = crate::get_next_nonkeyexchange_msg(&mut conn, Some(ms)).await else {
+            return Err(fail(FailKind::Other, detail::DEADLINE));
+        };
+        match msg.union {
+            Some(rendezvous_message::Union::PunchHoleResponse(ph)) => break ph,
+            Some(rendezvous_message::Union::RelayResponse(_)) => {
+                return Err(fail(FailKind::PeerOld, detail::PEER_OLD))
+            }
+            Some(rendezvous_message::Union::IceCandidate(ice)) => {
+                if let Some(h) = hint_of(&ice, tid) {
+                    if backlog.len() < HINT_BACKLOG {
+                        backlog.push(h);
+                    }
+                }
+            }
+            _ => {}
+        }
+    };
+    let answer = answer_of(&response)?;
+    // The target answers as the symmetric end: any other class is one the classic legs cover.
+    let peer_class = match wire::class_from_wire(answer.class) {
+        Some(c @ (NatClass::EasyInc | NatClass::EasyDec)) => c,
+        _ => return Err(fail(FailKind::PeerNotSym, detail::PEER_NOT_SYM)),
+    };
+    if p.public_only && !sprayable(answer.ip) {
+        return Err(fail(FailKind::PeerOld, detail::PEER_ADDR));
+    }
+    log::debug!("sym punch: target is {peer_class:?} at {}", answer.ip);
+
+    let window = u16::from(p.request.window);
+    let to_engine = |h: &wire::Hint| t_side::Hint {
+        port: h.port,
+        round: h.round,
+        window: hint_window(window, h.round, false),
+    };
+    let (tx, rx) = mpsc::channel(HINT_BACKLOG);
+    for h in &backlog {
+        let _ = tx.try_send(to_engine(h));
+    }
+    let mut params = TParams::new(IpAddr::V4(answer.ip), u64::from_be_bytes(tid), peer_class);
+    params.deadline = p
+        .deadline
+        .saturating_sub(started.elapsed())
+        .max(MIN_ROUNDS_BUDGET);
+    let mut conn_open = true;
+    let mut top_round = backlog.iter().map(|h| h.round).max().unwrap_or(0);
+    // In a block of its own: the engine borrows the socket, which the hit takes along.
+    let outcome = {
+        let engine = t_side::run(&p.socket, &params, rx);
+        tokio::pin!(engine);
+        loop {
+            tokio::select! {
+                r = &mut engine => break r?,
+                incoming = conn.next(), if conn_open => {
+                    let Some(Ok(bytes)) = incoming else {
+                        conn_open = false;
+                        continue;
+                    };
+                    let Ok(RendezvousMessage { union: Some(rendezvous_message::Union::IceCandidate(ice)), .. }) =
+                        RendezvousMessage::parse_from_bytes(&bytes)
+                    else {
+                        continue;
+                    };
+                    if let Some(h) = hint_of(&ice, tid) {
+                        top_round = top_round.max(h.round);
+                        let _ = tx.try_send(to_engine(&h));
+                    }
+                }
+            }
+        }
+    };
+    drop(tx);
+    match outcome.hit {
+        Some(peer) => {
+            let round = u8::try_from(outcome.hints_accepted)
+                .unwrap_or(u8::MAX)
+                .max(1);
+            log::info!(
+                "sym punch: hit by {peer} after {} hint(s)",
+                outcome.hints_accepted
+            );
+            Ok(LegHit {
+                socket: p.socket,
+                peer,
+                round,
+                response,
+            })
+        }
+        None => {
+            log::debug!("sym punch: no hit, {} hint(s)", outcome.hints_accepted);
+            let code = match top_round {
+                0 => detail::DEADLINE,
                 round => detail::miss(round).unwrap_or(detail::DEADLINE),
             };
             Err(fail(FailKind::Other, code))

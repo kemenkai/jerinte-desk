@@ -8,13 +8,18 @@
 //! field for the target, vouches for the IP in the answer, and routes the hints by the
 //! negotiation's connection. The secure handshake of a connection is not part of it (it needs an
 //! identity on both sides); the test ends with data over the KCP session both ends accepted.
+//!
+//! The reverse case (a cone controller, an easy symmetric target) is the same the other way
+//! around: the controller's spray socket has a silent socket's mapping, the target's STUN is the
+//! sequential one, and the target's hints come back to the controller on its request's
+//! connection, quoting the address of the forward.
 
 use super::{
     classify::NatClass,
-    leg::{self, LegParams},
+    leg::{self, ConeParams, LegParams},
     plan::detail,
     s_side::{StunQuery, SymPunchConfig},
-    target::{self, TargetEnv, HINT_ROUTES},
+    target::{self, SEnv, TargetEnv, HINT_ROUTES},
     wire::{self, SymAnswer, SymHole, SymRequest},
 };
 use hbb_common::{
@@ -50,6 +55,10 @@ enum Answer {
     Strip,
     /// With the target's class as a symmetric one.
     Symmetric,
+    /// With the target's class as a cone one.
+    Cone,
+    /// As hbbs, but a moment late: the target's hints overtake it.
+    Late,
 }
 
 #[derive(Default)]
@@ -58,6 +67,9 @@ struct State {
     proof: Option<Bytes>,
     hints_seen: usize,
     hints_routed: usize,
+    /// The target's hints that came with the forward's address, and those the stand-in routed.
+    target_hints_seen: usize,
+    target_hints_routed: usize,
     direct_only_seen: bool,
 }
 
@@ -156,7 +168,11 @@ async fn serve_conn(
                             ..Default::default()
                         };
                         resp.set_nat_type(NatType::ASYMMETRIC);
-                        let class = if answer == Answer::Symmetric { wire::CLASS_EASY_INC } else { declared.class };
+                        let class = match answer {
+                            Answer::Symmetric => wire::CLASS_EASY_INC,
+                            Answer::Cone => wire::CLASS_CONE,
+                            _ => declared.class,
+                        };
                         if answer != Answer::Strip {
                             let observed = SymAnswer { class, ip: declared.ip, port: declared.port };
                             resp.mut_unknown_fields()
@@ -165,6 +181,36 @@ async fn serve_conn(
                         let mut out = RendezvousMessage::new();
                         out.set_punch_hole_response(resp);
                         if let Some(requester) = requester {
+                            if answer == Answer::Late {
+                                tokio::spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(300)).await;
+                                    let _ = requester.send(out);
+                                });
+                            } else {
+                                let _ = requester.send(out);
+                            }
+                        }
+                    }
+                    Some(rendezvous_message::Union::IceCandidate(ice)) if ice.id.is_empty() => {
+                        // the target's hint: it names no device, it quotes the forward's address
+                        assert_eq!(ice.session_key, wire::HINT_SESSION_KEY);
+                        let (requester, proof) = {
+                            let mut s = state.lock().unwrap();
+                            s.target_hints_seen += 1;
+                            (s.requester.clone(), s.proof.clone())
+                        };
+                        if Some(&ice.socket_addr) != proof.as_ref() {
+                            continue;
+                        }
+                        // only the candidate and its session key go on
+                        let mut out = RendezvousMessage::new();
+                        out.set_ice_candidate(hbb_common::rendezvous_proto::IceCandidate {
+                            session_key: ice.session_key,
+                            candidate: ice.candidate,
+                            ..Default::default()
+                        });
+                        if let Some(requester) = requester {
+                            state.lock().unwrap().target_hints_routed += 1;
                             let _ = requester.send(out);
                         }
                     }
@@ -301,27 +347,31 @@ async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
     }
 }
 
-/// The KCP session over what both ends hit on, and a message each way.
-async fn kcp_both_ways(hit: leg::LegHit, served: target::Served) {
+/// The KCP session over what both ends hit on (the controller's socket and its peer, the
+/// target's), and a message each way.
+async fn kcp_both_ways(
+    ctl_socket: Arc<UdpSocket>,
+    ctl_peer: SocketAddr,
+    tgt_socket: Arc<UdpSocket>,
+    tgt_peer: SocketAddr,
+) {
     let ctl = async {
-        hit.socket.connect(hit.peer).await.unwrap();
-        crate::client::udp_nat_connect(hit.socket.clone(), "UDP", 3000).await
+        ctl_socket.connect(ctl_peer).await.unwrap();
+        crate::client::udp_nat_connect(ctl_socket.clone(), "UDP", 3000).await
     };
-    let tgt = target::accept_kcp(served.socket, served.peer, Duration::from_millis(3000));
+    let tgt = target::accept_kcp(tgt_socket, tgt_peer, Duration::from_millis(3000));
     let (ctl, tgt) = tokio::join!(ctl, tgt);
     // the sessions end with their KcpStream handles: keep them for the exchange
     let (ctl, kcp_ctl, typ) = ctl.expect("the controller's KCP connect");
     let (kcp_tgt, tgt) = tgt.expect("the target's KCP accept");
     let (mut ctl, mut tgt) = (ctl, tgt);
     assert_eq!(typ, "UDP");
-    ctl.send_raw(b"from the symmetric end".to_vec())
-        .await
-        .unwrap();
+    ctl.send_raw(b"from the controller".to_vec()).await.unwrap();
     let got = tgt.next_timeout(2000).await.expect("data").expect("read");
-    assert_eq!(&got[..], b"from the symmetric end");
-    tgt.send_raw(b"from the cone end".to_vec()).await.unwrap();
+    assert_eq!(&got[..], b"from the controller");
+    tgt.send_raw(b"from the target".to_vec()).await.unwrap();
     let got = ctl.next_timeout(2000).await.expect("data").expect("read");
-    assert_eq!(&got[..], b"from the cone end");
+    assert_eq!(&got[..], b"from the target");
     drop((kcp_ctl, kcp_tgt));
 }
 
@@ -356,7 +406,7 @@ async fn controller_and_target_meet_in_round_one_and_speak_kcp() {
         (1..=2).contains(&served.outcome.hints_accepted),
         "a repeat is dropped as a repeat"
     );
-    kcp_both_ways(hit, served).await;
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
 }
 
 #[tokio::test]
@@ -364,10 +414,11 @@ async fn a_wrong_first_hint_costs_a_round_and_the_second_wins() {
     let r = run(Answer::Vouch, &[1]).await;
     let hit = r.leg.expect("the leg hits");
     let served = r.served.expect("the target is hit");
-    assert_eq!(hit.round, 2);
-    assert_eq!(served.outcome.hints_accepted, 2);
+    // a third round when the second hint's port opened a 64-port block
+    assert!((2..=3).contains(&hit.round), "round {}", hit.round);
+    assert!((2..=3).contains(&served.outcome.hints_accepted));
     assert!(r.state.lock().unwrap().hints_routed >= 2);
-    kcp_both_ways(hit, served).await;
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
 }
 
 #[tokio::test]
@@ -403,5 +454,195 @@ async fn a_symmetric_target_is_not_punched() {
     assert_eq!(
         leg::fail_kind(&err),
         crate::sym_punch::plan::FailKind::PeerNotCone
+    );
+}
+
+// ----------------------------------------------------------------------- the reverse case
+
+struct RunReverse {
+    leg: hbb_common::ResultType<leg::LegHit>,
+    served: hbb_common::ResultType<target::SServed>,
+    state: Arc<Mutex<State>>,
+    /// The mapping the controller declared (the silent socket's).
+    declared: SocketAddr,
+}
+
+/// One cone controller and one easy symmetric target against the stand-in. `s_wrong_stun` are
+/// the target's STUN calls (1-based) that answer a wrong port.
+async fn run_reverse(answer: Answer, s_wrong_stun: &'static [usize]) -> RunReverse {
+    let mut hbbs = fake_hbbs(answer).await;
+    let hbbs_addr = hbbs.addr;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let declared = silent.local_addr().unwrap();
+
+    // the target: waits for the forwarded request, probes the port it declares, answers and hints
+    let target_task = tokio::spawn(async move {
+        let ph = hbbs.holes.recv().await.expect("a forwarded request");
+        let hole = SymHole::from_punch_hole(&ph).expect("the rebuilt field");
+        assert_eq!(hole.class, wire::CLASS_CONE);
+        let ip = AddrMangle::decode(&ph.socket_addr).ip();
+        let controller = SocketAddr::new(ip, hole.port.expect("the port the controller declared"));
+        let quote = ph.socket_addr.clone();
+        let env = SEnv {
+            stun: Some(sequential_stun(s_wrong_stun)),
+            config: cfg(),
+            ..Default::default()
+        };
+        let served = target::serve_s(
+            &hole,
+            controller,
+            NatClass::EasyInc,
+            env,
+            quote,
+            move |port| {
+                let answer = SymAnswer {
+                    class: wire::CLASS_EASY_INC,
+                    ip: Ipv4Addr::LOCALHOST,
+                    port,
+                };
+                crate::rendezvous_mediator::sym_answer_sent(
+                    &ph,
+                    String::new(),
+                    NatType::ASYMMETRIC,
+                    &answer,
+                )
+            },
+            async move { Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?)) },
+        )
+        .await;
+        (served, hbbs.state)
+    });
+
+    // the controller: a spray socket whose mapping is the silent one
+    let mapping: StunQuery = Arc::new(move |_, _| Box::pin(async move { Ok(declared) }));
+    let (spray, mapped) = leg::bind_spray(Vec::new(), Some(mapping)).await.unwrap();
+    assert_eq!(SocketAddr::V4(mapped), declared);
+    let conn = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await.unwrap());
+    let request = SymRequest::new(
+        NatClass::Cone,
+        16,
+        3,
+        Ipv4Addr::LOCALHOST,
+        wire::new_tid(),
+        Some(mapped.port()),
+    )
+    .unwrap();
+    let mut punch = PunchHoleRequest {
+        id: "target".to_owned(),
+        ..Default::default()
+    };
+    leg::mark_request(&mut punch, &request);
+    let mut msg = RendezvousMessage::new();
+    msg.set_punch_hole_request(punch);
+    let leg_result = leg::run_cone(
+        conn,
+        msg,
+        ConeParams {
+            peer_id: "target".to_owned(),
+            request,
+            socket: spray,
+            deadline: Duration::from_millis(2400),
+            public_only: false,
+        },
+    )
+    .await;
+    let (served, state) = target_task.await.unwrap();
+    drop(silent);
+    RunReverse {
+        leg: leg_result,
+        served,
+        state,
+        declared,
+    }
+}
+
+#[tokio::test]
+async fn a_cone_controller_and_a_symmetric_target_meet_in_round_one_and_speak_kcp() {
+    let r = run_reverse(Answer::Vouch, &[]).await;
+    let hit = r.leg.expect("the leg hits");
+    let served = r.served.expect("the target is hit");
+    {
+        let s = r.state.lock().unwrap();
+        assert!(
+            s.direct_only_seen,
+            "the request is a direct-only one as well"
+        );
+        // a hint per round published, a second round's when the first hint's port opened a
+        // 64-port block (the next round then starts at once); the request's own hints: none
+        assert!(
+            (1..=3).contains(&s.target_hints_seen),
+            "{} hints",
+            s.target_hints_seen
+        );
+        assert_eq!(s.target_hints_routed, s.target_hints_seen);
+        assert_eq!(s.hints_seen, 0, "the controller has no hint to give");
+    }
+    assert!(served.round <= 2);
+    assert!((1..=2).contains(&hit.round));
+    // the answer says what the target is, with the IP vouched for; its port is the first hint's
+    let answer = SymAnswer::from_response(&hit.response).expect("the answer's field");
+    assert_eq!(answer.class, wire::CLASS_EASY_INC);
+    assert_eq!(std::net::IpAddr::V4(answer.ip), hit.peer.ip());
+    // what won is the controller's real spray socket, not its (silent) mapping
+    assert_eq!(served.peer.port(), hit.socket.local_addr().unwrap().port());
+    assert_ne!(served.peer, r.declared);
+    // and the target's own socket, one of the round's, answered it
+    assert_eq!(hit.peer.port(), served.socket.local_addr().unwrap().port());
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
+}
+
+#[tokio::test]
+async fn a_wrong_first_hint_costs_the_cone_controller_a_round_and_the_second_wins() {
+    let r = run_reverse(Answer::Vouch, &[1]).await;
+    let hit = r.leg.expect("the leg hits");
+    let served = r.served.expect("the target is hit");
+    // a third round when the second hint's port opened a 64-port block
+    assert!((2..=3).contains(&hit.round), "round {}", hit.round);
+    assert!((2..=3).contains(&served.round), "round {}", served.round);
+    assert!(r.state.lock().unwrap().target_hints_routed >= 2);
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
+}
+
+#[tokio::test]
+async fn hints_that_overtake_a_late_answer_are_kept() {
+    let r = run_reverse(Answer::Late, &[]).await;
+    let hit = r.leg.expect("the leg hits");
+    let served = r.served.expect("the target is hit");
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
+}
+
+#[tokio::test]
+async fn hints_that_never_land_end_the_cone_leg_with_the_round_it_reached() {
+    let r = run_reverse(Answer::Vouch, &[1, 2, 3]).await;
+    let err = r.leg.err().expect("no hit");
+    assert_eq!(err.to_string(), detail::miss(3).unwrap());
+    assert_eq!(
+        leg::fail_kind(&err),
+        crate::sym_punch::plan::FailKind::Other
+    );
+    assert!(r.served.is_err(), "the target ends without a hit as well");
+    // at most 8 hints a direction are carried
+    assert!(r.state.lock().unwrap().target_hints_seen <= 8);
+}
+
+#[tokio::test]
+async fn a_cone_target_is_left_to_the_classic_legs() {
+    let r = run_reverse(Answer::Cone, &[]).await;
+    let err = r.leg.err().expect("no leg");
+    assert_eq!(err.to_string(), detail::PEER_NOT_SYM);
+    assert_eq!(
+        leg::fail_kind(&err),
+        crate::sym_punch::plan::FailKind::PeerNotSym
+    );
+}
+
+#[tokio::test]
+async fn a_cone_controllers_answer_without_the_field_is_an_old_target() {
+    let r = run_reverse(Answer::Strip, &[]).await;
+    let err = r.leg.err().expect("no leg");
+    assert_eq!(err.to_string(), detail::PEER_OLD);
+    assert_eq!(
+        leg::fail_kind(&err),
+        crate::sym_punch::plan::FailKind::PeerOld
     );
 }
