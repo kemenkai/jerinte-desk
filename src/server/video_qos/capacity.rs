@@ -960,6 +960,40 @@ pub(super) struct Restart {
     tried_back: bool,
 }
 
+/// Drops what is older than the span the window's blocking is judged over.
+pub(super) fn prune_window_log<T>(log: &mut VecDeque<(Instant, T)>, now: Instant) {
+    while log
+        .front()
+        .is_some_and(|(at, _)| now.saturating_duration_since(*at) > WINDOW_LOG_SPAN)
+    {
+        log.pop_front();
+    }
+}
+
+/// Whether the in-flight window limited this display over the last second, judged on the frames
+/// and waits of that second, so that blocked frames taking turns with unblocked ones count. Run
+/// once a second.
+fn window_limited(display: &mut DisplayData, now: Instant) -> bool {
+    prune_window_log(&mut display.window_frames, now);
+    prune_window_log(&mut display.window_waits, now);
+    let frames = display.window_frames.len();
+    let blocked = display.window_frames.iter().filter(|(_, b)| *b).count();
+    let waited: u64 = display.window_waits.iter().map(|(_, ms)| *ms).sum();
+    let limited = (blocked >= WINDOW_LIMITED_FRAMES
+        && blocked as f32 >= frames as f32 * WINDOW_LIMITED_SHARE)
+        || waited >= WINDOW_LIMITED_WAIT_MS;
+    display.window_limited_checks = if limited {
+        display.window_limited_checks.saturating_add(1)
+    } else {
+        0
+    };
+    // Continuous blocking for `WINDOW_DIRECT_CUT_AFTER`, or limiting twice running, or that
+    // much waiting in one second.
+    display.window_blocked_for >= WINDOW_DIRECT_CUT_AFTER
+        || display.window_limited_checks >= 2
+        || waited >= WINDOW_DIRECT_CUT_AFTER.as_millis() as u64
+}
+
 impl VideoQoS {
     /// A probe came back, after `delay_ms`. Between the probe before it and this one the
     /// connection wrote `bytes` of video, in `sent` by this side's clock; the viewer says they
@@ -1561,18 +1595,20 @@ impl VideoQoS {
                 None => self.capacity.no_word_of_output(),
             }
         }
-        let blocked_for = display.window_blocked_for;
-        self.cut_on_window(video_service_name, blocked_for, delivered_kbps);
+        let now = self.now();
+        let display = self.displays.get_mut(video_service_name);
+        let limited = display.map_or(false, |display| window_limited(display, now));
+        self.cut_on_window(video_service_name, limited, delivered_kbps);
         self.keep_under_limits();
     }
 
     fn cut_on_window(
         &mut self,
         _video_service_name: &str,
-        blocked_for: Duration,
+        limited: bool,
         delivered_kbps: Option<f32>,
     ) {
-        if blocked_for < WINDOW_DIRECT_CUT_AFTER || !self.in_vbr_state() {
+        if !limited || !self.in_vbr_state() {
             return;
         }
         let Some(delivered_kbps) = delivered_kbps.filter(|rate| rate.is_finite() && *rate > 0.0)

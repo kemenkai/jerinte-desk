@@ -70,6 +70,16 @@ const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if en
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
 const WINDOW_WAIT_MEANINGFUL_MS: u64 = 100;
 const WINDOW_DIRECT_CUT_AFTER: Duration = Duration::from_millis(600);
+/// The span the window's blocking is judged over; blocked and unblocked frames take turns on a
+/// narrowed path, so what counts is how much of this span it limited, not a unbroken run.
+const WINDOW_LOG_SPAN: Duration = Duration::from_secs(1);
+/// The window limited the span if at least this share of its frames waited ...
+const WINDOW_LIMITED_SHARE: f32 = 0.5;
+/// ... and at least this many did (a few isolated waits are not a narrow path) ...
+const WINDOW_LIMITED_FRAMES: usize = 8;
+/// ... or it waited this long in all; two such checks in a row cut, or one of
+/// `WINDOW_DIRECT_CUT_AFTER` of waiting.
+const WINDOW_LIMITED_WAIT_MS: u64 = 250;
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
 #[derive(Default, Debug, Clone)]
@@ -299,6 +309,11 @@ struct DisplayData {
     window_blocked_period: bool,
     window_blocked_for: Duration,
     window_blocked_at: Option<Instant>,
+    // fork: what the window did over the last second, which survives blocked and unblocked
+    // frames taking turns where `window_blocked_for` (continuous) does not.
+    window_frames: VecDeque<(Instant, bool)>,
+    window_waits: VecDeque<(Instant, u64)>,
+    window_limited_checks: u8,
     delivered_kbps: Option<f32>,
     restartable: bool,      // fork: its encoder may be created again for another bitrate
     restart: bool,          // fork: and is to be, for the ratio its video loop now reads
@@ -722,7 +737,12 @@ impl VideoQoS {
     }
 
     pub fn record_window_wait(&mut self, name: &str, waited: Duration) {
+        let now = self.now();
         if let Some(display) = self.displays.get_mut(name) {
+            display
+                .window_waits
+                .push_back((now, waited.as_millis().min(u64::MAX as u128) as u64));
+            capacity::prune_window_log(&mut display.window_waits, now);
             display.window_wait_ms = display
                 .window_wait_ms
                 .saturating_add(waited.as_millis().min(u64::MAX as u128) as u64);
@@ -733,6 +753,8 @@ impl VideoQoS {
         let now = self.now();
         if let Some(display) = self.displays.get_mut(name) {
             display.window_blocked = blocked;
+            display.window_frames.push_back((now, blocked));
+            capacity::prune_window_log(&mut display.window_frames, now);
             if blocked {
                 if let Some(previous) = display.window_blocked_at.replace(now) {
                     display.window_blocked_for = display

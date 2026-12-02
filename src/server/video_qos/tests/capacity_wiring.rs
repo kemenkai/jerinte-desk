@@ -1710,3 +1710,75 @@ fn a_cut_the_late_replies_confirm_is_asked_how_fast_its_queue_leaves_as_well() {
     let kbps = BASE_KBPS * allowed(&mut qos);
     assert!((10_800.0..=11_600.0).contains(&kbps), "{kbps} kbps");
 }
+
+/// One second of `fps` frames, `blocked(i)` saying which of them the window held up (for
+/// `wait_ms` each), then the second's rates with `delivered_kbps` acknowledged.
+fn alternating_second(
+    qos: &mut VideoQoS,
+    fps: u64,
+    wait_ms: u64,
+    blocked: impl Fn(u64) -> bool,
+    delivered_kbps: f32,
+) {
+    for i in 0..fps {
+        qos.advance_ms(1000 / fps);
+        sync(qos);
+        let held = blocked(i);
+        if held {
+            qos.record_window_wait(DISPLAY, Duration::from_millis(wait_ms));
+        }
+        qos.record_window_frame(DISPLAY, held);
+    }
+    qos.update_display_rates_with_ack(
+        DISPLAY,
+        400_000,
+        fps as usize,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Some(delivered_kbps),
+    );
+    sync(qos);
+}
+
+/// Seconds until the first cut, with 3 Mbps acknowledged against the 7.2 Mbps target.
+fn seconds_to_first_cut(fps: u64, wait_ms: u64, blocked: impl Fn(u64) -> bool + Copy) -> usize {
+    let mut qos = session(7200.0 / BASE_KBPS);
+    let before = qos.ratio();
+    for second in 1..=5 {
+        alternating_second(&mut qos, fps, wait_ms, blocked, 3_000.0);
+        if qos.ratio() < before {
+            return second;
+        }
+    }
+    panic!("never cut, ratio {}", qos.ratio());
+}
+
+#[test]
+fn ack_window_cuts_when_blocked_and_unblocked_frames_alternate() {
+    // Every other frame at 22 fps, 40 ms each: 440 ms waited, half the frames held up.
+    assert!(seconds_to_first_cut(22, 40, |i| i % 2 == 0) <= 2);
+    // 70% of the frames at 30 fps, 20 ms each: 420 ms waited.
+    assert!(seconds_to_first_cut(30, 20, |i| i % 10 < 7) <= 2);
+}
+
+#[test]
+fn ack_window_alternating_with_random_loss_delivering_the_target_does_not_cut() {
+    let mut qos = session(7200.0 / BASE_KBPS);
+    let before = qos.ratio();
+    for _ in 0..10 {
+        alternating_second(&mut qos, 24, 40, |i| i % 2 == 0, 7200.0 * 0.95);
+    }
+    assert_eq!(qos.ratio(), before);
+    assert!(!qos.capacity.has_ceiling());
+}
+
+#[test]
+fn ack_window_isolated_blocking_does_not_cut() {
+    let mut qos = session(7200.0 / BASE_KBPS);
+    let before = qos.ratio();
+    for _ in 0..10 {
+        // Three held-up frames of 25, a few ms each, with little delivered.
+        alternating_second(&mut qos, 25, 20, |i| i % 8 == 0 && i < 24, 3_000.0);
+    }
+    assert_eq!(qos.ratio(), before);
+}
