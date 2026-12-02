@@ -17,6 +17,8 @@ mod client;
 // Fork: the quality monitor's channel table.
 mod channel_monitor;
 mod lan;
+// Fork: symmetric <-> cone UDP punch with port prediction (not wired into connections yet).
+mod sym_punch;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;
 #[cfg(not(any(target_os = "ios")))]

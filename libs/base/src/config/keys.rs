@@ -202,6 +202,9 @@ pub const OPTION_PRE_ELEVATE_SERVICE: &str = "pre-elevate-service";
 /// (off by default: an `allow-` option is on only at "Y"). A Config option, not a LocalConfig
 /// one: the controlled side decides in the `--server` process, which LocalConfig never reaches.
 pub const OPTION_ALLOW_WS_LAN_DIRECT: &str = "allow-ws-lan-direct";
+/// Comma-separated `host:port` STUN servers for the symmetric-NAT punch's NAT test; replaces the
+/// built-in list when set. Read with `Config::get_option`, so it lives in KEYS_SETTINGS.
+pub const OPTION_STUN_SERVERS: &str = "stun-servers";
 
 // DEFAULT_DISPLAY_SETTINGS, OVERWRITE_DISPLAY_SETTINGS
 pub const KEYS_DISPLAY_SETTINGS: &[&str] = &[
@@ -296,6 +299,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     // land in DEFAULT_SETTINGS / OVERWRITE_SETTINGS, not the local ones.
     OPTION_TCP_RACE_COUNT,
     OPTION_ALLOW_WS_LAN_DIRECT,
+    OPTION_STUN_SERVERS,
     OPTION_ENABLE_KEYBOARD,
     OPTION_ENABLE_CLIPBOARD,
     OPTION_ENABLE_FILE_TRANSFER,
@@ -443,7 +447,11 @@ mod tests {
     #[test]
     fn config_read_options_are_config_settings() {
         use super::*;
-        for key in [OPTION_TCP_RACE_COUNT, OPTION_ALLOW_WS_LAN_DIRECT] {
+        for key in [
+            OPTION_TCP_RACE_COUNT,
+            OPTION_ALLOW_WS_LAN_DIRECT,
+            OPTION_STUN_SERVERS,
+        ] {
             assert!(KEYS_SETTINGS.contains(&key), "{key} not in KEYS_SETTINGS");
             assert!(
                 !KEYS_LOCAL_SETTINGS.contains(&key),
