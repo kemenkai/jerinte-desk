@@ -1,5 +1,6 @@
 {
   "extends": "jerinte",
+  "android-application-id": "com.jerinte.desk.customer",
   "conn-type": "incoming",
   "disable-settings": "Y",
   "disable-ab": "Y",

@@ -112,6 +112,12 @@ if base:
 # How the variant was put together, not settings: none of it goes into the client.
 for key in ("extends", "inherit-overlay"):
     data.pop(key, None)
+# Android only, and not a setting either: the applicationId of the APK, so that it installs beside
+# the official RustDesk app (same id = same app, and a different signature refuses the install).
+# The Java package, the namespace and the JNI class names stay com.carriez.flutter_hbb.
+android_id = data.pop("android-application-id", "")
+if android_id and not re.fullmatch(r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+", android_id):
+    sys.exit("res/custom-client.json: android-application-id is not a valid application id")
 
 
 def unset(value, path=""):
@@ -197,7 +203,7 @@ if name:
         f"{nl}\t<key>LSHasLocalizedDisplayName</key>{nl}\t<true/>",
     )])
     # Fork: Android: launcher and app display name only (InputService's "RustDesk Input" label,
-    # applicationId and package names stay as they are).
+    # the package names stay as they are; applicationId: android-application-id below).
     patch("flutter/android/app/src/main/AndroidManifest.xml", [
         ('android:label="RustDesk"', f'android:label="{name}"'),
     ])
@@ -208,6 +214,11 @@ if name:
         with open(env, "a", encoding="utf-8") as f:
             f.write(f"CUSTOM_APP_DISPLAY_NAME={name}\n")
     print(f"Display name {name}")
+if android_id:
+    patch("flutter/android/app/build.gradle", [
+        ('applicationId "com.carriez.flutter_hbb"', f'applicationId "{android_id}"'),
+    ])
+    print(f"Android application id {android_id}")
 # Later steps skip what custom clients do not ship (the MSI).
 if env:
     with open(env, "a", encoding="utf-8") as f:

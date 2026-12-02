@@ -1,5 +1,6 @@
 {
   "extends": "jerinte",
   "inherit-overlay": false,
+  "android-application-id": "com.carriez.flutter_hbb",
   "app-display-name": "RustDesk"
 }
