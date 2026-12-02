@@ -445,7 +445,11 @@ mod tests {
     #[test]
     fn config_read_options_are_config_settings() {
         use super::*;
-        for key in [OPTION_TCP_RACE_COUNT, OPTION_ALLOW_WS_LAN_DIRECT] {
+        for key in [
+            OPTION_TCP_RACE_COUNT,
+            OPTION_ALLOW_WS_LAN_DIRECT,
+            OPTION_VIDEO_INFLIGHT_WINDOW,
+        ] {
             assert!(KEYS_SETTINGS.contains(&key), "{key} not in KEYS_SETTINGS");
             assert!(
                 !KEYS_LOCAL_SETTINGS.contains(&key),
