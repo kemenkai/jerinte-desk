@@ -1593,7 +1593,7 @@ impl RendezvousMediator {
         let accepted = crate::sym_punch::target::accept_kcp(
             served.socket,
             peer,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
+            crate::sym_punch::target::KCP_ACCEPT,
         )
         .await;
         let (_kcp, stream) = accepted.map_err(|e| {
@@ -1660,7 +1660,7 @@ impl RendezvousMediator {
         let accepted = target::accept_kcp(
             served.socket,
             peer,
-            Duration::from_millis(CONNECT_TIMEOUT as _),
+            crate::sym_punch::target::KCP_ACCEPT,
         )
         .await;
         let (_kcp, stream) = accepted.map_err(|e| {

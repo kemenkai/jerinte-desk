@@ -25,7 +25,9 @@ pub const SYM_LEG_DEADLINE_MS: u64 = 2400;
 /// Prediction window and sockets per round a request asks for (T0b: 16 covers the common case).
 pub const DEFAULT_WINDOW: u8 = 16;
 pub const DEFAULT_SOCKETS: u8 = 3;
-/// How long a registration waits for the first NAT test at most.
+/// How long a registration waits for the first NAT test at most. Deliberate: with the option on
+/// and no NAT result cached, the first registration waits up to this for STUN so that it declares
+/// its capability right away; with the option off nothing waits.
 const MEASURE_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// Quality monitor `detail` codes of the symmetric leg (they ride the UDP row).

@@ -6,7 +6,7 @@
 //! * `PunchHoleRequest` 1006, 16 or 18 bytes: `ver class W n ip[4] tid[8] (port[2])`.
 //! * `PunchHole` 1006, 12 or 14 bytes: `ver class W n tid[8] (port[2])`.
 //! * `PunchHoleSent` / `PunchHoleResponse` 1006, 8 bytes: `ver class ip[4] port[2]`.
-//! * Hints ride `IceCandidate { session_key: "sym", candidate: "sym1 <tid hex> <round> <port>" }`.
+//! * Hints ride `IceCandidate { session_key: "sym", candidate: "sym1 <tid hex> <round> <port> <window>" }`.
 //!
 //! `class` is 1 cone, 2 easy symmetric (increasing ports), 3 easy symmetric (decreasing).
 
@@ -298,12 +298,14 @@ pub fn declare_cap(rk: &mut RegisterPk, cap: u8) {
     }
 }
 
-/// A hint: `sym1 <tid> <round> <port>`, in exactly this spelling.
+/// A hint: `sym1 <tid> <round> <port> <window>`, in exactly this spelling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Hint {
     pub tid: Tid,
     pub round: u8,
     pub port: u16,
+    /// The prediction window the sender wants sprayed, 1..=MAX_WINDOW.
+    pub window: u8,
 }
 
 impl Hint {
@@ -312,7 +314,8 @@ impl Hint {
             return None;
         }
         let mut it = s.split(' ');
-        let (magic, tid, round, port) = (it.next()?, it.next()?, it.next()?, it.next()?);
+        let (magic, tid, round, port, window) =
+            (it.next()?, it.next()?, it.next()?, it.next()?, it.next()?);
         if magic != "sym1" || it.next().is_some() || tid.len() != 16 {
             return None;
         }
@@ -324,15 +327,19 @@ impl Hint {
             tid: t,
             round: round.parse().ok()?,
             port: port.parse().ok()?,
+            window: window.parse().ok()?,
         };
         // Canonical only: no sign, no leading zero, no upper case.
-        (hint.to_candidate() == s && (1..=MAX_HINT_ROUND).contains(&hint.round) && hint.port != 0)
-            .then_some(hint)
+        (hint.to_candidate() == s
+            && (1..=MAX_HINT_ROUND).contains(&hint.round)
+            && hint.port != 0
+            && (1..=MAX_WINDOW).contains(&hint.window))
+        .then_some(hint)
     }
 
     pub fn to_candidate(&self) -> String {
         let tid: String = self.tid.iter().map(|b| format!("{b:02x}")).collect();
-        format!("sym1 {tid} {} {}", self.round, self.port)
+        format!("sym1 {tid} {} {} {}", self.round, self.port, self.window)
     }
 }
 
@@ -496,28 +503,36 @@ mod tests {
 
     #[test]
     fn hints_are_canonical_or_nothing() {
-        let h = Hint::parse("sym1 0102030405060708 2 40000").unwrap();
+        let h = Hint::parse("sym1 0102030405060708 2 40000 32").unwrap();
         assert_eq!(h.tid, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert_eq!((h.round, h.port), (2, 40000));
-        assert_eq!(h.to_candidate(), "sym1 0102030405060708 2 40000");
+        assert_eq!((h.round, h.port, h.window), (2, 40000, 32));
+        assert_eq!(h.to_candidate(), "sym1 0102030405060708 2 40000 32");
+        assert_eq!(Hint::parse("sym1 0102030405060708 1 1 1").unwrap().window, 1);
+        assert_eq!(Hint::parse("sym1 0102030405060708 4 65535 40").unwrap().window, 40);
         for bad in [
             "",
-            "sym2 0102030405060708 2 40000",
-            "sym1 0102030405060708 0 40000",
-            "sym1 0102030405060708 5 40000",
-            "sym1 0102030405060708 2 0",
-            "sym1 0102030405060708 2 65536",
-            "sym1 0102030405060708 2 040000",
-            "sym1 0102030405060708 +2 40000",
-            "sym1 010203040506070 2 40000",
-            "sym1 01020304050607080 2 40000",
-            "sym1 010203040506070G 2 40000",
-            "sym1 010203040506070A 2 40000",
-            "sym1 0102030405060708 2 40000 ",
-            "sym1 0102030405060708 2 40000 x",
-            "sym1  0102030405060708 2 40000",
+            "sym2 0102030405060708 2 40000 32",
+            "sym1 0102030405060708 0 40000 32",
+            "sym1 0102030405060708 5 40000 32",
+            "sym1 0102030405060708 2 0 32",
+            "sym1 0102030405060708 2 65536 32",
+            "sym1 0102030405060708 2 040000 32",
+            "sym1 0102030405060708 +2 40000 32",
+            "sym1 010203040506070 2 40000 32",
+            "sym1 01020304050607080 2 40000 32",
+            "sym1 010203040506070G 2 40000 32",
+            "sym1 010203040506070A 2 40000 32",
+            "sym1 0102030405060708 2 40000 32 ",
+            "sym1 0102030405060708 2 40000 32 x",
+            "sym1  0102030405060708 2 40000 32",
             "sym1 0102030405060708 2",
-            &format!("sym1 0102030405060708 2 {}", "9".repeat(60)),
+            "sym1 0102030405060708 2 40000",
+            "sym1 0102030405060708 2 40000 0",
+            "sym1 0102030405060708 2 40000 41",
+            "sym1 0102030405060708 2 40000 032",
+            "sym1 0102030405060708 2 40000 +32",
+            "sym1 0102030405060708 2 40000 256",
+            &format!("sym1 0102030405060708 2 {} 32", "9".repeat(60)),
         ] {
             assert!(Hint::parse(bad).is_none(), "{bad:?}");
         }

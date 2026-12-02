@@ -12,7 +12,7 @@ use super::{
     classify::NatClass,
     plan::{detail, FailKind},
     s_side::{
-        default_stun_query, hint_window, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
+        default_stun_query, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
         SymPunchConfig,
     },
     stun,
@@ -252,6 +252,7 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
                         tid,
                         round: h.round,
                         port: h.port,
+                        window: h.window.clamp(1, wire::MAX_WINDOW.into()) as u8,
                     }
                     .to_candidate(),
                 )
@@ -343,6 +344,16 @@ fn hint_of(ice: &IceCandidate, tid: wire::Tid) -> Option<wire::Hint> {
     wire::Hint::parse(&ice.candidate).filter(|h| h.tid == tid)
 }
 
+/// The T engine's hint for a wire hint: the sender's window, which the engine clamps to its own
+/// 8..=40.
+pub fn engine_hint(h: &wire::Hint) -> t_side::Hint {
+    t_side::Hint {
+        port: h.port,
+        round: h.round,
+        window: u16::from(h.window),
+    }
+}
+
 /// Run the T role of the leg on `conn`, the connection the request goes on and the target's
 /// hints come back on. `request` is the complete `PunchHoleRequest` message with the symmetric
 /// field already in it (`mark_request`). The target's hints can overtake its answer, so those
@@ -392,15 +403,9 @@ pub async fn run_cone(
     }
     log::debug!("sym punch: target is {peer_class:?} at {}", answer.ip);
 
-    let window = u16::from(p.request.window);
-    let to_engine = |h: &wire::Hint| t_side::Hint {
-        port: h.port,
-        round: h.round,
-        window: hint_window(window, h.round, false),
-    };
     let (tx, rx) = mpsc::channel(HINT_BACKLOG);
     for h in &backlog {
-        let _ = tx.try_send(to_engine(h));
+        let _ = tx.try_send(engine_hint(h));
     }
     let mut params = TParams::new(IpAddr::V4(answer.ip), u64::from_be_bytes(tid), peer_class);
     params.deadline = p
@@ -428,7 +433,7 @@ pub async fn run_cone(
                     };
                     if let Some(h) = hint_of(&ice, tid) {
                         top_round = top_round.max(h.round);
-                        let _ = tx.try_send(to_engine(&h));
+                        let _ = tx.try_send(engine_hint(&h));
                     }
                 }
             }

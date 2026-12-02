@@ -33,6 +33,10 @@ pub const SLOW_STUN_WINDOW: u16 = 32;
 /// Upper bound of any hint window (the T side clamps to the same value).
 pub const MAX_WINDOW: u16 = 40;
 
+/// What one STUN query may take: a slow or dead server must fail the round fast, not use up the
+/// session (which holds one of the target's few punch slots).
+pub const STUN_BUDGET: Duration = Duration::from_millis(1200);
+
 /// Whether `port` is at the start of a 64-port block (see `BLOCK_START_SLACK`).
 pub fn at_block_start(port: u16) -> bool {
     port % BLOCK_SIZE <= BLOCK_START_SLACK
@@ -255,7 +259,7 @@ async fn run_rounds(
 
         // 2. STUN on the last socket, still serving the earlier sockets meanwhile.
         let stun = tokio::time::timeout_at(
-            deadline,
+            deadline.min(tokio::time::Instant::now() + STUN_BUDGET),
             stun_query(Arc::clone(&sockets[last].socket), servers.to_vec()),
         );
         tokio::pin!(stun);
@@ -300,7 +304,8 @@ async fn run_rounds(
                 skip_wait = true;
             }
             Err(_) => {
-                last_error = Some(timed_out("STUN query exceeded the punch deadline"));
+                last_error = Some(timed_out("STUN query exceeded its budget or the deadline"));
+                skip_wait = true;
             }
         }
         // Nothing to wait for: try again with fresh sockets. (The last round still waits for

@@ -11,7 +11,7 @@
 use super::{
     classify::NatClass,
     s_side::{
-        default_stun_query, hint_window, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
+        self, default_stun_query, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
         SymPunchConfig,
     },
     stun,
@@ -34,6 +34,17 @@ use std::{
     time::Duration,
 };
 
+/// The whole target-side session, from the request's arrival to the hit: STUN, the answer and
+/// the engine. It is the engine's own `t_side::SESSION_DEADLINE`, which is as long as the
+/// controller sprays and probes (`s_side::MAX_SESSION`): past it nobody is left to hit. The
+/// session holds one of the few `SYM_PUNCHES` slots, so nothing in it may wait past this.
+pub const OVERALL_DEADLINE: Duration = t_side::SESSION_DEADLINE;
+/// What the STUN step may take of it: a few servers are tried one after the other, a slow or
+/// dead one must fail the session at once and not use its time.
+pub const STUN_BUDGET: Duration = s_side::STUN_BUDGET;
+/// The KCP accept after a hit, with the slot still held.
+pub const KCP_ACCEPT: Duration = Duration::from_secs(5);
+
 /// Hints a session's channel holds; the engine takes `t_side::MAX_HINTS` of them and drops more.
 const HINT_QUEUE: usize = 8;
 
@@ -41,7 +52,7 @@ const HINT_QUEUE: usize = 8;
 /// for as long as it is in here.
 pub static HINT_ROUTES: HintRoutes = HintRoutes(Mutex::new(None));
 
-pub struct HintRoutes(Mutex<Option<HashMap<u64, (mpsc::Sender<Hint>, u16)>>>);
+pub struct HintRoutes(Mutex<Option<HashMap<u64, mpsc::Sender<Hint>>>>);
 
 /// Takes a session's route away when dropped.
 pub struct RouteGuard(u64);
@@ -55,15 +66,14 @@ impl Drop for RouteGuard {
 }
 
 impl HintRoutes {
-    /// Start taking hints for `tid`; `window` is the request's, which the rounds' windows derive
-    /// from as S's do.
-    pub fn register(&self, tid: u64, window: u8) -> (mpsc::Receiver<Hint>, RouteGuard) {
+    /// Start taking hints for `tid`; each hint carries the window its sender wants sprayed.
+    pub fn register(&self, tid: u64) -> (mpsc::Receiver<Hint>, RouteGuard) {
         let (tx, rx) = mpsc::channel(HINT_QUEUE);
         self.0
             .lock()
             .unwrap()
             .get_or_insert_with(Default::default)
-            .insert(tid, (tx, u16::from(window)));
+            .insert(tid, tx);
         (rx, RouteGuard(tid))
     }
 
@@ -74,18 +84,13 @@ impl HintRoutes {
             return false;
         };
         let routes = self.0.lock().unwrap();
-        let Some((tx, window)) = routes
+        let Some(tx) = routes
             .as_ref()
             .and_then(|r| r.get(&u64::from_be_bytes(hint.tid)))
         else {
             return false;
         };
-        tx.try_send(Hint {
-            port: hint.port,
-            round: hint.round,
-            window: hint_window(*window, hint.round, false),
-        })
-        .is_ok()
+        tx.try_send(super::leg::engine_hint(&hint)).is_ok()
     }
 }
 
@@ -119,8 +124,10 @@ pub struct TargetEnv {
     pub servers: Vec<String>,
     /// STUN hook; `None` for the real one.
     pub stun: Option<StunQuery>,
-    /// How long the session may take, from the start of the engine.
+    /// How long the whole session (STUN, answer, engine) may take, from the call.
     pub session: Duration,
+    /// How long the STUN step may take.
+    pub stun_budget: Duration,
 }
 
 impl Default for TargetEnv {
@@ -128,14 +135,16 @@ impl Default for TargetEnv {
         Self {
             servers: Vec::new(),
             stun: None,
-            session: t_side::SESSION_DEADLINE,
+            session: OVERALL_DEADLINE,
+            stun_budget: STUN_BUDGET,
         }
     }
 }
 
 /// Bind the spray socket, learn its mapping (we are a cone: one answer says it), register for
 /// the hints, send the answer with `answer`, and run the engine on `controller` (the IP the
-/// server vouched for). `Ok` only on a hit.
+/// server vouched for). `Ok` only on a hit. All of it is within `env.session`: the STUN step
+/// within `env.stun_budget`, the engine with what is left.
 pub async fn serve<F, Fut>(
     hole: &SymHole,
     controller: IpAddr,
@@ -149,45 +158,60 @@ where
     let peer_class = wire::class_from_wire(hole.class)
         .filter(|c| matches!(c, NatClass::EasyInc | NatClass::EasyDec))
         .ok_or_else(|| anyhow!("the controller is not an easy symmetric NAT"))?;
-    let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
-    let servers = if env.servers.is_empty() {
-        stun::stun_servers()
-    } else {
-        env.servers
-    };
-    let stun_query = env.stun.unwrap_or_else(default_stun_query);
-    let mapped = stun_query(Arc::clone(&socket), servers).await?;
-    let SocketAddr::V4(mapped) = mapped else {
-        bail!("the spray socket's mapping is not an IPv4 one");
-    };
-    let answer_field = SymAnswer::new(NatClass::Cone, *mapped.ip(), mapped.port())
-        .ok_or_else(|| anyhow!("no usable mapping"))?;
-    let tid = u64::from_be_bytes(hole.tid);
-    // The route first: the controller's first hint may be on its way before the answer is out.
-    let (hints, _route) = HINT_ROUTES.register(tid, hole.window);
-    answer(answer_field).await?;
-    let mut params = Params::new(controller, tid, peer_class);
-    params.deadline = env.session;
-    let outcome = t_side::run(&socket, &params, hints).await?;
-    match outcome.hit {
-        Some(peer) => {
-            log::info!(
-                "sym punch: hit by {peer} after {} hint(s), {} spray packets",
+    let session = env.session;
+    let end = tokio::time::Instant::now() + session;
+    tokio::time::timeout_at(end, async move {
+        let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
+        let servers = if env.servers.is_empty() {
+            stun::stun_servers()
+        } else {
+            env.servers
+        };
+        let stun_query = env.stun.unwrap_or_else(default_stun_query);
+        let mapped = tokio::time::timeout(
+            env.stun_budget,
+            stun_query(Arc::clone(&socket), servers),
+        )
+        .await
+        .map_err(|_| anyhow!("sym punch: STUN took more than {:?}", env.stun_budget))??;
+        let SocketAddr::V4(mapped) = mapped else {
+            bail!("the spray socket's mapping is not an IPv4 one");
+        };
+        let answer_field = SymAnswer::new(NatClass::Cone, *mapped.ip(), mapped.port())
+            .ok_or_else(|| anyhow!("no usable mapping"))?;
+        let tid = u64::from_be_bytes(hole.tid);
+        // The route first: the controller's first hint may be on its way before the answer is
+        // out.
+        let (hints, _route) = HINT_ROUTES.register(tid);
+        answer(answer_field).await?;
+        let mut params = Params::new(controller, tid, peer_class);
+        // the engine gets what is left, never more than its own limit
+        params.deadline = end
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(params.deadline);
+        let outcome = t_side::run(&socket, &params, hints).await?;
+        match outcome.hit {
+            Some(peer) => {
+                log::info!(
+                    "sym punch: hit by {peer} after {} hint(s), {} spray packets",
+                    outcome.hints_accepted,
+                    outcome.spray_sent
+                );
+                Ok(Served {
+                    socket,
+                    peer,
+                    outcome,
+                })
+            }
+            None => bail!(
+                "sym punch: no hit, {} hint(s), {} spray packets",
                 outcome.hints_accepted,
                 outcome.spray_sent
-            );
-            Ok(Served {
-                socket,
-                peer,
-                outcome,
-            })
+            ),
         }
-        None => bail!(
-            "sym punch: no hit, {} hint(s), {} spray packets",
-            outcome.hints_accepted,
-            outcome.spray_sent
-        ),
-    }
+    })
+    .await
+    .map_err(|_| anyhow!("sym punch: session exceeded {session:?}"))?
 }
 
 /// What the S role of the target needs besides the request.
@@ -198,6 +222,8 @@ pub struct SEnv {
     pub stun: Option<StunQuery>,
     /// The S engine's rounds and deadline; the window is the request's.
     pub config: SymPunchConfig,
+    /// The whole session, from the call: STUN, the answer's connection, the engine.
+    pub session: Duration,
 }
 
 impl Default for SEnv {
@@ -206,6 +232,7 @@ impl Default for SEnv {
             servers: Vec::new(),
             stun: None,
             config: SymPunchConfig::default(),
+            session: OVERALL_DEADLINE,
         }
     }
 }
@@ -260,6 +287,7 @@ impl SWriter {
                         tid,
                         round: h.round,
                         port: h.port,
+                        window: h.window.clamp(1, wire::MAX_WINDOW.into()) as u8,
                     }
                     .to_candidate(),
                     ..Default::default()
@@ -309,19 +337,27 @@ where
     let mut config = env.config;
     config.window = u16::from(hole.window);
     config.sockets_per_round = usize::from(hole.sockets);
+    // STUN runs inside the engine, each query within `STUN_BUDGET`; the engine's deadline is
+    // the session's, if that is shorter.
+    config.deadline = config.deadline.min(env.session);
     let stun_query = env.stun.unwrap_or_else(default_stun_query);
-    let hit = punch_s_side_with_stun(
-        controller,
-        u64::from_be_bytes(hole.tid),
-        &env.servers,
-        class,
-        config,
-        publish,
-        stun_query,
+    let hit = tokio::time::timeout(
+        env.session,
+        punch_s_side_with_stun(
+            controller,
+            u64::from_be_bytes(hole.tid),
+            &env.servers,
+            class,
+            config,
+            publish,
+            stun_query,
+        ),
     )
     .await;
     drop(writer);
-    let hit = hit.map_err(|e| anyhow!("sym punch: no hit: {e}"))?;
+    let hit = hit
+        .map_err(|_| anyhow!("sym punch: session exceeded {:?}", env.session))?
+        .map_err(|e| anyhow!("sym punch: no hit: {e}"))?;
     log::info!("sym punch: hit by {} in round {}", hit.peer, hit.round);
     Ok(SServed {
         socket: hit.socket,
@@ -380,20 +416,22 @@ mod tests {
     async fn hints_reach_their_session_only() {
         let routes = &HINT_ROUTES;
         let tid = 0x7a11_0000_0000_0001u64;
-        let cand = |tid: u64, round: u8, port: u16| {
+        let cand = |tid: u64, round: u8, port: u16, window: u8| {
             wire::Hint {
                 tid: tid.to_be_bytes(),
                 round,
                 port,
+                window,
             }
             .to_candidate()
         };
-        assert!(!routes.route(&cand(tid, 1, 5000)), "no session yet");
-        let (mut rx, guard) = routes.register(tid, 16);
-        assert!(routes.route(&cand(tid, 1, 5000)));
-        assert!(routes.route(&cand(tid, 2, 5100)));
-        assert!(!routes.route(&cand(tid + 1, 1, 5000)), "another session's");
+        assert!(!routes.route(&cand(tid, 1, 5000, 16)), "no session yet");
+        let (mut rx, guard) = routes.register(tid);
+        assert!(routes.route(&cand(tid, 1, 5000, 16)));
+        assert!(routes.route(&cand(tid, 2, 5100, 32)));
+        assert!(!routes.route(&cand(tid + 1, 1, 5000, 16)), "another session's");
         assert!(!routes.route("sym1 nonsense"), "not a hint");
+        assert!(!routes.route(&format!("sym1 {tid:016x} 1 5000")), "no window");
         assert_eq!(
             rx.recv().await,
             Some(Hint {
@@ -402,7 +440,7 @@ mod tests {
                 window: 16
             })
         );
-        // the window follows the request's, doubled per round as S's is
+        // the window is the hint's own
         assert_eq!(
             rx.recv().await,
             Some(Hint {
@@ -413,7 +451,7 @@ mod tests {
         );
         drop(guard);
         assert!(
-            !routes.route(&cand(tid, 3, 5200)),
+            !routes.route(&cand(tid, 3, 5200, 16)),
             "route is gone with its guard"
         );
     }
@@ -421,7 +459,7 @@ mod tests {
     #[tokio::test]
     async fn hint_queue_is_bounded() {
         let tid = 0x7a11_0000_0000_0002u64;
-        let (_rx, _guard) = HINT_ROUTES.register(tid, 16);
+        let (_rx, _guard) = HINT_ROUTES.register(tid);
         let sent = (0..20)
             .filter(|i| {
                 HINT_ROUTES.route(
@@ -429,11 +467,78 @@ mod tests {
                         tid: tid.to_be_bytes(),
                         round: 1 + (i % 4) as u8,
                         port: 6000 + *i as u16,
+                        window: 16,
                     }
                     .to_candidate(),
                 )
             })
             .count();
         assert_eq!(sent, HINT_QUEUE);
+    }
+
+    fn hole(tid: u8) -> SymHole {
+        SymHole { class: wire::CLASS_EASY_INC, window: 16, sockets: 3, tid: [tid; 8], port: None }
+    }
+
+    fn never_stun() -> StunQuery {
+        Arc::new(|_, _| Box::pin(std::future::pending()))
+    }
+
+    #[tokio::test]
+    async fn a_stun_that_never_answers_fails_the_cone_target_fast() {
+        let started = std::time::Instant::now();
+        let env = TargetEnv {
+            stun: Some(never_stun()),
+            stun_budget: Duration::from_millis(150),
+            ..Default::default()
+        };
+        let r = serve(&hole(0x31), IpAddr::V4(Ipv4Addr::LOCALHOST), env, |_| async { Ok(()) }).await;
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn the_whole_cone_session_is_bounded_even_when_the_answer_hangs() {
+        let started = std::time::Instant::now();
+        let hole = hole(0x32);
+        let env = TargetEnv {
+            stun: Some(Arc::new(|_, _| {
+                Box::pin(async { Ok(SocketAddr::from(([203, 0, 113, 5], 40000))) })
+            })),
+            session: Duration::from_millis(300),
+            ..Default::default()
+        };
+        let r = serve(&hole, IpAddr::V4(Ipv4Addr::LOCALHOST), env, |_| async {
+            std::future::pending::<()>().await;
+            Ok(())
+        })
+        .await;
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
+        // the session's route went with it, so its place is free for the next
+        let cand = wire::Hint { tid: hole.tid, round: 1, port: 5000, window: 16 }.to_candidate();
+        assert!(!HINT_ROUTES.route(&cand));
+    }
+
+    #[tokio::test]
+    async fn the_symmetric_target_is_bounded_by_its_session() {
+        let started = std::time::Instant::now();
+        let env = SEnv {
+            stun: Some(never_stun()),
+            session: Duration::from_millis(400),
+            ..Default::default()
+        };
+        let r = serve_s(
+            &hole(0x33),
+            SocketAddr::from(([127, 0, 0, 1], 9)),
+            NatClass::EasyInc,
+            env,
+            Bytes::new(),
+            |port| PunchHoleSent { id: port.to_string(), ..Default::default() },
+            async { Err(anyhow!("no server")) },
+        )
+        .await;
+        assert!(r.is_err());
+        assert!(started.elapsed() < Duration::from_millis(1500), "{:?}", started.elapsed());
     }
 }

@@ -174,13 +174,7 @@ pub async fn run(
                             .map(|(off, port)| (now + off, SocketAddr::new(params.peer_ip, port))),
                     );
                     pending.sort_by_key(|p| p.0);
-                    let mut prev: Option<Instant> = None;
-                    for p in pending.iter_mut() {
-                        if let Some(prev) = prev {
-                            p.0 = p.0.max(prev + SLOT);
-                        }
-                        prev = Some(p.0);
-                    }
+                    respace(&mut pending, None);
                 }
             },
             _ = sleep_until(next_due.unwrap_or(deadline)), if next_due.is_some() => {
@@ -192,8 +186,23 @@ pub async fn run(
                     Err(e) => log::trace!("sym t: send: {e}"),
                 }
                 out.spray_sent += 1;
+                // After a stall the rest is overdue: space it from the real send, not from the
+                // schedule, so the rate never goes above one packet per SLOT.
+                respace(&mut pending, Some(Instant::now() + SLOT));
             }
         }
+    }
+}
+
+/// Keep `pending` (sorted by due time) at least `SLOT` apart, and, with `floor`, none due before
+/// it. At most `MAX_SPRAY_PACKETS` entries, so a pass over all of them per send is cheap.
+fn respace(pending: &mut [(Instant, SocketAddr)], floor: Option<Instant>) {
+    let mut earliest = floor;
+    for p in pending.iter_mut() {
+        if let Some(e) = earliest {
+            p.0 = p.0.max(e);
+        }
+        earliest = Some(p.0 + SLOT);
     }
 }
 
@@ -457,5 +466,31 @@ mod tests {
             Packet::decode(&b[..n]),
             Some(Packet::Ack { round: 1, tid: TID, port: peer_addr.port() })
         );
+    }
+
+    #[test]
+    fn respace_never_bursts_after_a_stall() {
+        let dst = SocketAddr::new(LO, 9);
+        let t0 = Instant::now();
+        // a 50 ms stall: 25 packets, due 2 ms apart, are all overdue when the task wakes
+        let mut pending: Vec<(Instant, SocketAddr)> =
+            (0..25).map(|i| (t0 + SLOT * i, dst)).collect();
+        let mut now = t0 + Duration::from_millis(50);
+        let mut sent = Vec::new();
+        while !pending.is_empty() {
+            let at = pending[0].0.max(now);
+            pending.remove(0);
+            sent.push(at);
+            now = at;
+            respace(&mut pending, Some(now + SLOT));
+        }
+        assert_eq!(sent.len(), 25);
+        for w in sent.windows(2) {
+            assert!(w[1] - w[0] >= SLOT, "burst: {:?}", w[1] - w[0]);
+        }
+        // without a stall the schedule is kept: ports stay SLOT apart, nothing moves earlier
+        let mut p: Vec<(Instant, SocketAddr)> = vec![(t0, dst), (t0, dst), (t0 + SLOT * 5, dst)];
+        respace(&mut p, None);
+        assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![t0, t0 + SLOT, t0 + SLOT * 5]);
     }
 }

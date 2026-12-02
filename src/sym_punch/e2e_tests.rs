@@ -70,6 +70,8 @@ struct State {
     /// The target's hints that came with the forward's address, and those the stand-in routed.
     target_hints_seen: usize,
     target_hints_routed: usize,
+    /// The candidates of the target's hints as the stand-in forwarded them.
+    target_hint_texts: Vec<String>,
     direct_only_seen: bool,
 }
 
@@ -203,6 +205,7 @@ async fn serve_conn(
                             continue;
                         }
                         // only the candidate and its session key go on
+                        let out_candidate = ice.candidate.clone();
                         let mut out = RendezvousMessage::new();
                         out.set_ice_candidate(hbb_common::rendezvous_proto::IceCandidate {
                             session_key: ice.session_key,
@@ -210,7 +213,9 @@ async fn serve_conn(
                             ..Default::default()
                         });
                         if let Some(requester) = requester {
-                            state.lock().unwrap().target_hints_routed += 1;
+                            let mut s = state.lock().unwrap();
+                            s.target_hints_routed += 1;
+                            s.target_hint_texts.push(out_candidate.clone());
                             let _ = requester.send(out);
                         }
                     }
@@ -251,6 +256,22 @@ fn sequential_stun(wrong_calls: &'static [usize]) -> StunQuery {
                 socket.local_addr()?.port() + 1
             };
             Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+        })
+    })
+}
+
+/// `sequential_stun` whose first answer takes `delay`: a slow STUN server.
+fn slow_first_stun(delay: Duration) -> StunQuery {
+    let inner = sequential_stun(&[]);
+    let calls = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |socket, servers| {
+        let first = calls.fetch_add(1, Ordering::SeqCst) == 0;
+        let fut = inner(socket, servers);
+        Box::pin(async move {
+            if first {
+                tokio::time::sleep(delay).await;
+            }
+            fut.await
         })
     })
 }
@@ -470,6 +491,10 @@ struct RunReverse {
 /// One cone controller and one easy symmetric target against the stand-in. `s_wrong_stun` are
 /// the target's STUN calls (1-based) that answer a wrong port.
 async fn run_reverse(answer: Answer, s_wrong_stun: &'static [usize]) -> RunReverse {
+    run_reverse_with(answer, sequential_stun(s_wrong_stun)).await
+}
+
+async fn run_reverse_with(answer: Answer, s_stun: StunQuery) -> RunReverse {
     let mut hbbs = fake_hbbs(answer).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -484,7 +509,7 @@ async fn run_reverse(answer: Answer, s_wrong_stun: &'static [usize]) -> RunRever
         let controller = SocketAddr::new(ip, hole.port.expect("the port the controller declared"));
         let quote = ph.socket_addr.clone();
         let env = SEnv {
-            stun: Some(sequential_stun(s_wrong_stun)),
+            stun: Some(s_stun),
             config: cfg(),
             ..Default::default()
         };
@@ -645,4 +670,23 @@ async fn a_cone_controllers_answer_without_the_field_is_an_old_target() {
         leg::fail_kind(&err),
         crate::sym_punch::plan::FailKind::PeerOld
     );
+}
+
+#[tokio::test]
+async fn a_slow_stun_round_makes_the_cone_controller_spray_32_ports() {
+    use crate::sym_punch::t_side::plan_hint;
+    let r = run_reverse_with(Answer::Vouch, slow_first_stun(Duration::from_millis(380))).await;
+    let hit = r.leg.expect("the leg hits");
+    let served = r.served.expect("the target is hit");
+    let texts = r.state.lock().unwrap().target_hint_texts.clone();
+    let first = wire::Hint::parse(texts.first().expect("a hint was forwarded")).unwrap();
+    assert_eq!(first.round, 1);
+    assert_eq!(first.window, 32, "the S side's widened window is on the wire: {texts:?}");
+    // what the controller's T engine sprays for that hint, with the leg's own conversion
+    let plan = plan_hint(NatClass::EasyInc, &leg::engine_hint(&first));
+    let ports: std::collections::BTreeSet<u16> = plan.iter().map(|&(_, p)| p).collect();
+    assert_eq!(ports.len(), 32);
+    assert_eq!(plan.len(), 2 * 32);
+    assert_eq!(ports.iter().next_back().copied(), Some(first.port - 1));
+    kcp_both_ways(hit.socket, hit.peer, served.socket, served.peer).await;
 }
