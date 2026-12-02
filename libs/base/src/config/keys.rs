@@ -206,6 +206,11 @@ pub const OPTION_ALLOW_WS_LAN_DIRECT: &str = "allow-ws-lan-direct";
 /// built-in list when set. Read with `Config::get_option`, so it lives in KEYS_SETTINGS.
 pub const OPTION_STUN_SERVERS: &str = "stun-servers";
 
+/// Symmetric <-> cone UDP punch with port prediction; on only at exactly "Y" (the name has no
+/// `allow-` prefix, so `option2bool` is not used). Read with `Config::get_option`, so it lives in
+/// KEYS_SETTINGS.
+pub const OPTION_SYM_PUNCH: &str = "sym-punch";
+
 // DEFAULT_DISPLAY_SETTINGS, OVERWRITE_DISPLAY_SETTINGS
 pub const KEYS_DISPLAY_SETTINGS: &[&str] = &[
     OPTION_VIEW_ONLY,
@@ -300,6 +305,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_TCP_RACE_COUNT,
     OPTION_ALLOW_WS_LAN_DIRECT,
     OPTION_STUN_SERVERS,
+    OPTION_SYM_PUNCH,
     OPTION_ENABLE_KEYBOARD,
     OPTION_ENABLE_CLIPBOARD,
     OPTION_ENABLE_FILE_TRANSFER,
@@ -451,6 +457,7 @@ mod tests {
             OPTION_TCP_RACE_COUNT,
             OPTION_ALLOW_WS_LAN_DIRECT,
             OPTION_STUN_SERVERS,
+            OPTION_SYM_PUNCH,
         ] {
             assert!(KEYS_SETTINGS.contains(&key), "{key} not in KEYS_SETTINGS");
             assert!(

@@ -8,4 +8,6 @@ pub mod classify;
 #[cfg(test)]
 mod fixture;
 pub mod packet;
+pub mod plan;
 pub mod stun;
+pub mod wire;

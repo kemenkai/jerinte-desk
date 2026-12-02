@@ -1486,6 +1486,14 @@ pub const PUNCH_HOLE_LAN_RACE: u32 = 1003;
 /// Fork: private `RelayResponse` field carrying the one-shot LAN listener address.
 pub const RELAY_RESPONSE_LAN_ADDR: u32 = 1004;
 
+/// Fork: private `RegisterPk` field (varint): capability bits of the symmetric punch.
+pub const REGISTER_PK_SYM_CAP: u32 = 1005;
+
+/// Fork: private 1006 on `PunchHoleRequest`, `PunchHole`, `PunchHoleSent` and `PunchHoleResponse`
+/// (bytes): the symmetric punch's request, as hbbs rebuilds it, and the answers
+/// (see `sym_punch::wire`).
+pub const PUNCH_SYM: u32 = 1006;
+
 pub fn mark_punch_direct_only(req: &mut PunchHoleRequest) {
     use hbb_common::protobuf::Message as _;
     req.mut_unknown_fields()
