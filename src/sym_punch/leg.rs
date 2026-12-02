@@ -78,27 +78,43 @@ const HINT_RESEND: Duration = Duration::from_millis(150);
 /// A hint's write may take this long at most, so a stalled connection cannot hold the leg.
 const SEND_TIMEOUT_MS: u64 = 3000;
 
-/// How far a leg is, for the race that holds a relay back for it: `answered` is set when the
-/// target's answer is in and the rounds can begin, `finished` by whoever ends the leg (its
-/// connection handshake included).
+/// How far a leg is, for the connection that holds a relay back for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymState {
+    /// No answer from the target yet (or the leg is over).
+    Idle,
+    /// The target's answer is in and the rounds are running.
+    Answered,
+    /// The punch has hit, this long ago: its KCP session and handshake are being made.
+    Hit(Duration),
+}
+
+/// What a running leg has reached: `answered` is set when the target's answer is in and the
+/// rounds can begin, `hit` when a round has hit.
 #[derive(Default)]
 pub struct Progress {
     answered: AtomicBool,
-    finished: AtomicBool,
+    hit_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl Progress {
-    /// The rounds are running (or the connection on their win is being made).
-    pub fn active(&self) -> bool {
-        self.answered.load(Ordering::Acquire) && !self.finished.load(Ordering::Acquire)
-    }
-
-    pub fn finish(&self) {
-        self.finished.store(true, Ordering::Release);
+    pub fn state(&self) -> SymState {
+        match *self.hit_at.lock().unwrap() {
+            Some(at) => SymState::Hit(at.elapsed()),
+            None if self.answered.load(Ordering::Acquire) => SymState::Answered,
+            None => SymState::Idle,
+        }
     }
 
     fn answered(&self) {
         self.answered.store(true, Ordering::Release);
+    }
+
+    fn hit(&self) {
+        self.hit_at
+            .lock()
+            .unwrap()
+            .get_or_insert_with(std::time::Instant::now);
     }
 }
 
@@ -282,6 +298,7 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
         progress.answered();
     }
 
+    let p_progress = p.progress.clone();
     let mut cfg = p.cfg;
     let left = p.overall.saturating_sub(answer_after);
     if left < MIN_ROUNDS_BUDGET {
@@ -343,6 +360,9 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
     drop(writer);
     match hit {
         Ok(r) => {
+            if let Some(progress) = &p_progress {
+                progress.hit();
+            }
             log::info!(
                 "sym punch: hit in round {} ({:?} after the answer)",
                 r.round,
@@ -529,6 +549,9 @@ pub async fn run_cone(
     drop(tx);
     match outcome.hit {
         Some(peer) => {
+            if let Some(progress) = &p.progress {
+                progress.hit();
+            }
             let round = u8::try_from(outcome.hints_accepted)
                 .unwrap_or(u8::MAX)
                 .max(1);
@@ -537,6 +560,15 @@ pub async fn run_cone(
                 outcome.hints_accepted,
                 started.elapsed()
             );
+            // the target's session comes from the mapping its own win is on, which need not be
+            // the one heard first here (see `learn_peer`)
+            let peer = super::target::learn_peer(
+                &p.socket,
+                IpAddr::V4(answer.ip),
+                peer,
+                super::target::LEARN_PEER_WAIT,
+            )
+            .await;
             Ok(LegHit {
                 socket: p.socket,
                 peer,

@@ -247,13 +247,6 @@ fn webrtc_ice_monitor_state(state: &str) -> crate::channel_monitor::ChannelState
 const WEBRTC_EARLY_RELEASE_MS: u64 = 1000;
 const WEBRTC_WINDOW_EXTENSION_MS: u64 = 800;
 type WebrtcProgressProbe<'a> = Box<dyn Fn() -> (bool, bool) + Send + Sync + 'a>;
-/// Fork: whether the symmetric punch leg has its target's answer and is still going.
-type SymProbe<'a> = Box<dyn Fn() -> bool + Send + Sync + 'a>;
-/// Fork: how long past the normal hold a relay result is held back for a symmetric punch leg
-/// that has its answer in. After this the relay goes whether the leg is done or not.
-const SYM_HOLD_EXTRA_MS: u64 = 1200;
-/// How often a relay held for the symmetric leg looks whether the leg is still going.
-const SYM_HOLD_POLL_MS: u64 = 50;
 
 fn webrtc_progress_probe(stream: WebRTCStream) -> WebrtcProgressProbe<'static> {
     Box::new(move || (stream.ice_ever_connected(), stream.is_connected()))
@@ -292,7 +285,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
-    race_transports_prefer_webrtc_with_probe(webrtc_fut, others, window_ms, is_p2p, None, None).await
+    race_transports_prefer_webrtc_with_probe(webrtc_fut, others, window_ms, is_p2p, None).await
 }
 
 async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
@@ -301,7 +294,6 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
     progress: Option<WebrtcProgressProbe<'a>>,
-    sym_active: Option<SymProbe<'a>>,
 ) -> ResultType<T> {
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
@@ -318,8 +310,6 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
     };
     let mut early_checkpoint = first_checkpoint_ms < window_ms;
     let mut extension_used = false;
-    // the latest a relay is held for the symmetric leg, set when it first is
-    let mut sym_cap: Option<Instant> = None;
     let mut base_deadline = Instant::now();
     loop {
         tokio::select! {
@@ -420,27 +410,12 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
             }
             _ = &mut window, if window_started => {
                 let current = progress.as_ref().map(|probe| probe());
-                let decision = relay_window_decision(
+                match relay_window_decision(
                     current,
                     early_checkpoint,
                     extension_used,
                     webrtc_fut.is_some(),
-                );
-                // Fork: a relay that would go now is held for the symmetric leg while it has its
-                // answer in and rounds to run, up to `SYM_HOLD_EXTRA_MS` past the normal hold.
-                // The leg ending (a win returns above; a failure leaves it inactive) ends it.
-                let cap = *sym_cap.get_or_insert(base_deadline + Duration::from_millis(SYM_HOLD_EXTRA_MS));
-                if decision == RelayWindowDecision::Release
-                    && held.is_some()
-                    && Instant::now() < cap
-                    && sym_active.as_ref().map_or(false, |active| active())
-                {
-                    window.as_mut().reset(
-                        (Instant::now() + Duration::from_millis(SYM_HOLD_POLL_MS)).min(cap),
-                    );
-                    continue;
-                }
-                match decision {
+                ) {
                     RelayWindowDecision::Extend => {
                         extension_used = true;
                         let deadline =
@@ -597,7 +572,6 @@ async fn race_legs<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
     progress: Option<WebrtcProgressProbe<'a>>,
-    sym_active: Option<SymProbe<'a>>,
 ) -> ResultType<T> {
     let preferred_err = Arc::new(Mutex::new(None::<String>));
     let tcp_err = Arc::new(Mutex::new(None::<String>));
@@ -641,7 +615,6 @@ async fn race_legs<'a, T: 'a>(
             window_ms,
             |(conn, preferred_finished)| *preferred_finished || is_p2p(conn),
             progress,
-            sym_active,
         )
         .await
         .map(|(conn, _)| conn)
@@ -658,6 +631,131 @@ async fn race_legs<'a, T: 'a>(
             Err(pick_leg_error(p, t))
         }
         r => r,
+    }
+}
+
+/// Fork: how long a relay that has won is held back for the symmetric leg when the leg has its
+/// answer in and its rounds are running (from the moment the relay is ready).
+const SYM_HOLD_ANSWER_MS: u64 = 1200;
+/// Fork: how long after the symmetric leg's hit its KCP session and secure handshake may take
+/// before a relay that has won is used after all.
+const SYM_HOLD_HIT_MS: u64 = 1500;
+/// How often a held relay looks at the symmetric leg's state.
+const SYM_HOLD_POLL_MS: u64 = 50;
+
+/// Fork: the symmetric leg run as a task of its own, so that its result can be waited for by the
+/// race and, if the race ends on a relay first, once more by whoever holds that relay back. The
+/// task ends with the last handle to it.
+struct SymTask<T> {
+    slot: Mutex<Option<ResultType<T>>>,
+    finished: std::sync::atomic::AtomicBool,
+    done: tokio::sync::Notify,
+    handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl<T: Send + 'static> SymTask<T> {
+    fn spawn(fut: BoxFuture<'static, ResultType<T>>) -> Arc<Self> {
+        let task = Arc::new(Self {
+            slot: Mutex::new(None),
+            finished: Default::default(),
+            done: Default::default(),
+            handle: Mutex::new(None),
+        });
+        let weak = Arc::downgrade(&task);
+        let handle = tokio::spawn(async move {
+            let res = fut.await;
+            if let Some(task) = weak.upgrade() {
+                *task.slot.lock().unwrap() = Some(res);
+                task.finished.store(true, std::sync::atomic::Ordering::Release);
+                task.done.notify_waiters();
+            }
+        });
+        *task.handle.lock().unwrap() = Some(handle);
+        task
+    }
+
+    fn finished(&self) -> bool {
+        self.finished.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The leg's result, once it has one; `None` if someone took it already.
+    async fn wait(&self) -> Option<ResultType<T>> {
+        loop {
+            let notified = self.done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(res) = self.slot.lock().unwrap().take() {
+                return Some(res);
+            }
+            if self.finished() {
+                return None;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl<T> Drop for SymTask<T> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.lock().unwrap().take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Fork: a relay that won while the symmetric leg is still going. The race commits the relay at
+/// once when the preferred (WebRTC) request, which has already held its own relay back, ends on
+/// it; the symmetric leg then would be cancelled, one that has hit included. So the relay waits:
+/// up to `SYM_HOLD_ANSWER_MS` while the leg has its answer in and its rounds running, up to
+/// `SYM_HOLD_HIT_MS` after the leg's hit (for its KCP session and handshake). The leg's win
+/// replaces the relay (which is dropped, closing it); its failure, or the end of the wait, leaves
+/// the relay. Without an answer there is no wait.
+async fn hold_relay_for_sym<T: Send + 'static>(
+    relay: T,
+    is_direct: impl Fn(&T) -> bool,
+    task: &SymTask<T>,
+    state: impl Fn() -> crate::sym_punch::leg::SymState,
+) -> T {
+    use crate::sym_punch::leg::SymState;
+    if is_direct(&relay) || task.finished() {
+        return relay;
+    }
+    let began = tokio::time::Instant::now();
+    let mut said = false;
+    loop {
+        let now = tokio::time::Instant::now();
+        let (limit, why) = match state() {
+            SymState::Idle => return relay,
+            SymState::Answered => (began + Duration::from_millis(SYM_HOLD_ANSWER_MS), "answer"),
+            SymState::Hit(since) => (
+                now.checked_sub(since).unwrap_or(now) + Duration::from_millis(SYM_HOLD_HIT_MS),
+                "hit",
+            ),
+        };
+        if now >= limit {
+            log::info!("relay used: sym leg did not finish within the hold ({why})");
+            return relay;
+        }
+        if !said {
+            said = true;
+            log::info!("relay held for sym leg ({why}), up to {:?}", limit - now);
+        }
+        tokio::select! {
+            res = task.wait() => {
+                return match res {
+                    Some(Ok(won)) => {
+                        log::info!("sym leg won over relay");
+                        won
+                    }
+                    Some(Err(e)) => {
+                        log::info!("relay used: sym leg failed after {why} ({e})");
+                        relay
+                    }
+                    None => relay,
+                };
+            }
+            _ = tokio::time::sleep((limit - now).min(Duration::from_millis(SYM_HOLD_POLL_MS))) => {}
+        }
     }
 }
 
@@ -985,14 +1083,6 @@ impl Client {
             let progress = sym_progress.clone();
             Self::tag_leg("sym", async move {
                 use crate::sym_punch::{leg, plan};
-                // however the leg ends, a relay held back for it is let go
-                struct Finish(Arc<leg::Progress>);
-                impl Drop for Finish {
-                    fn drop(&mut self) {
-                        self.0.finish();
-                    }
-                }
-                let _finish = Finish(progress.clone());
                 let lch = interface.get_lch();
                 let started = Instant::now();
                 let budget = plan::SYM_LEG_OVERALL_MS + Self::SYM_POST_HIT_MS;
@@ -1123,6 +1213,17 @@ impl Client {
                 },
             )
         });
+        // the symmetric leg runs as a task of its own: the race waits for it through a handle, and
+        // a relay that wins the race meanwhile is held for it (`hold_relay_for_sym`)
+        let sym_task = sym_leg.map(SymTask::spawn);
+        let sym_leg = sym_task.clone().map(|task| {
+            async move {
+                task.wait()
+                    .await
+                    .unwrap_or_else(|| Err(anyhow!("the symmetric leg's result was taken")))
+            }
+            .boxed()
+        });
         let udp_fut = match (udp_fut, sym_leg) {
             (Some(udp), Some(sym)) => {
                 Some(async move { select_ok(vec![udp, sym]).await.map(|c| c.0) }.boxed())
@@ -1137,13 +1238,18 @@ impl Client {
             Self::relay_fallback_delay_ms(),
             |result| result.0 .1,
             webrtc_progress,
-            plan.sym_leg.then(|| {
-                let progress = sym_progress.clone();
-                Box::new(move || progress.active()) as SymProbe<'static>
-            }),
         )
         .await;
-        res
+        match (res, sym_task) {
+            (Ok(relay), Some(task)) => Ok(hold_relay_for_sym(
+                relay,
+                |won| won.0 .1,
+                &task,
+                || sym_progress.state(),
+            )
+            .await),
+            (res, _) => res,
+        }
     }
 
     /// Fork: log which leg got a connection and over what, so a session's log says who won.
@@ -1897,7 +2003,6 @@ impl Client {
                                     Self::relay_fallback_delay_ms(),
                                     |result| result.3,
                                     Some(progress),
-                                    None,
                                 )
                                 .await
                             }
@@ -2516,7 +2621,6 @@ impl Client {
                         .and_then(|guard| guard.stream())
                         .cloned()
                         .map(webrtc_progress_probe),
-                    None,
                 )
                 .await
             }
@@ -7040,7 +7144,6 @@ mod race_legs_tests {
             60_000,
             |_| false,
             None,
-            None,
         )
         .await
         .unwrap_err();
@@ -7056,7 +7159,6 @@ mod race_legs_tests {
             Some(err_after(100, "no UDP socket")),
             60_000,
             |_| false,
-            None,
             None,
         )
         .await
@@ -7075,7 +7177,6 @@ mod race_legs_tests {
             60_000,
             |_| false,
             None,
-            None,
         )
         .await
         .unwrap_err();
@@ -7092,7 +7193,6 @@ mod race_legs_tests {
             Some(err_after(5, "udp")),
             60_000,
             |r| *r == "tcp",
-            None,
             None,
         )
         .await
@@ -7144,8 +7244,7 @@ mod udp_nat_memory_tests {
 mod webrtc_race_tests {
     use super::{
         race_legs, race_transports_prefer_webrtc, race_transports_prefer_webrtc_with_probe,
-        request_allows_tcp_punch, ws_lan_direct_leg, ws_lan_response_leg, SymProbe,
-        WebrtcProgressProbe,
+        request_allows_tcp_punch, ws_lan_direct_leg, ws_lan_response_leg, WebrtcProgressProbe,
     };
     use hbb_common::{
         anyhow::anyhow,
@@ -7202,7 +7301,6 @@ mod webrtc_race_tests {
                 window_ms,
                 |tag| *tag == "webrtc",
                 progress,
-            None,
             )
             .await
             .unwrap();
@@ -7211,41 +7309,76 @@ mod webrtc_race_tests {
         }
     }
 
-    // A relay that is ready is held 500 ms (from 100 ms) for a direct leg; the symmetric leg, once
-    // it has its answer in, gets up to 1.2 s more, and the relay goes the moment it is over.
+    // The relay that won (the preferred request's, ready `relay_ms` after the symmetric leg's hit
+    // at 0 or its answer at 0) waits for the leg, whose KCP session and handshake end at `leg_ms`
+    // (a win or a failure), or never.
     #[tokio::test(start_paused = true)]
-    async fn a_relay_is_held_for_a_symmetric_leg_that_has_its_answer() {
-        type Case = (&'static str, u64, bool, u64, &'static str, u64);
-        for (name, active_ms, sym_ok, sym_ms, expected, elapsed_ms) in [
-            // (name, answer-in until, the leg wins, its end, outcome, when)
-            ("wins inside the extra hold", u64::MAX, true, 1500, "direct", 1500),
-            ("outlasts the extra hold", u64::MAX, true, 3000, "relay", 1800),
-            ("no answer: the normal hold only", 0, true, 3000, "relay", 600),
-            ("fails with the answer in", 800, false, 800, "relay", 800),
-            ("wins before the normal hold ends", u64::MAX, true, 400, "direct", 400),
-        ] as [Case; 5]
-        {
-            let started = Instant::now();
-            let sym_leg = if sym_ok {
-                ok_after(sym_ms, "direct")
-            } else {
-                err_after(sym_ms, "sym leg failed")
-            };
-            let active = Box::new(move || started.elapsed() < Duration::from_millis(active_ms))
-                as SymProbe<'static>;
-            let got = race_transports_prefer_webrtc_with_probe(
-                ok_after(60_000, "webrtc"),
-                vec![ok_after(100, "relay"), sym_leg],
-                500,
-                |tag| *tag == "webrtc" || *tag == "direct",
-                None,
-                Some(active),
-            )
-            .await
-            .unwrap();
-            assert_eq!(got, expected, "{name}");
-            assert_eq!(started.elapsed(), Duration::from_millis(elapsed_ms), "{name}");
+    async fn a_relay_waits_for_the_symmetric_leg_that_has_hit_or_answered() {
+        use crate::sym_punch::leg::SymState;
+        use super::SymTask;
+        enum Leg {
+            Wins(u64),
+            Fails(u64),
+            Hangs,
         }
+        enum At {
+            Hit,
+            Answer,
+            Idle,
+        }
+        for (name, at, relay_ms, leg, expected, elapsed_ms) in [
+            ("relay 0.1 s after the hit, leg wins", At::Hit, 100, Leg::Wins(600), "direct", 600),
+            ("relay 0.8 s after the hit, leg wins", At::Hit, 800, Leg::Wins(1200), "direct", 1200),
+            ("leg slower than 1.5 s after the hit", At::Hit, 100, Leg::Wins(1800), "relay", 1500),
+            ("leg fails after the hit", At::Hit, 800, Leg::Fails(1000), "relay", 1000),
+            ("leg never ends after the hit", At::Hit, 800, Leg::Hangs, "relay", 1500),
+            ("answer in, leg wins in time", At::Answer, 100, Leg::Wins(1000), "direct", 1000),
+            ("answer in, leg too slow: 1.2 s from the relay", At::Answer, 100, Leg::Wins(3000), "relay", 1300),
+            ("answer in, leg fails", At::Answer, 100, Leg::Fails(500), "relay", 500),
+            ("no answer: no wait", At::Idle, 100, Leg::Wins(500), "relay", 100),
+        ] {
+            let started = Instant::now();
+            let task = SymTask::spawn(match leg {
+                Leg::Wins(ms) => ok_after(ms, "direct"),
+                Leg::Fails(ms) => err_after(ms, "kcp failed"),
+                Leg::Hangs => std::future::pending().boxed(),
+            });
+            sleep(Duration::from_millis(relay_ms)).await;
+            let got = super::hold_relay_for_sym(
+                "relay",
+                |r| *r == "direct",
+                &task,
+                || match at {
+                    At::Hit => SymState::Hit(started.elapsed()),
+                    At::Answer => SymState::Answered,
+                    At::Idle => SymState::Idle,
+                },
+            )
+            .await;
+            assert_eq!(got, expected, "{name}");
+            // the poll steps are 50 ms: a failure is seen at its time or the next step
+            let took = started.elapsed();
+            assert!(
+                took >= Duration::from_millis(elapsed_ms)
+                    && took <= Duration::from_millis(elapsed_ms + 50),
+                "{name}: {took:?}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_that_is_direct_or_a_leg_that_is_over_is_not_waited_for() {
+        use crate::sym_punch::leg::SymState;
+        use super::SymTask;
+        let started = Instant::now();
+        let task = SymTask::spawn(ok_after(10, "direct"));
+        sleep(Duration::from_millis(20)).await;
+        // the leg's result is in the slot: the relay goes at once
+        let got = super::hold_relay_for_sym("relay", |r| *r == "direct", &task, || SymState::Hit(Duration::ZERO)).await;
+        assert_eq!((got, started.elapsed()), ("relay", Duration::from_millis(20)));
+        let task = SymTask::spawn(ok_after(1000, "direct"));
+        let got = super::hold_relay_for_sym("direct", |r| *r == "direct", &task, || SymState::Hit(Duration::ZERO)).await;
+        assert_eq!(got, "direct");
     }
 
     #[tokio::test(start_paused = true)]
@@ -7261,7 +7394,6 @@ mod webrtc_race_tests {
                 2500,
                 |tag| *tag == "webrtc",
                 Some(Box::new(|| (false, false))),
-            None,
             )
             .boxed();
             let got = race_legs(
@@ -7272,7 +7404,6 @@ mod webrtc_race_tests {
                 2500,
                 |tag| *tag == "webrtc",
                 Some(Box::new(|| (false, false))),
-            None,
             )
             .await
             .unwrap();

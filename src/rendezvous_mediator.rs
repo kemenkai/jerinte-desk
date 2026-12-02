@@ -1601,7 +1601,14 @@ impl RendezvousMediator {
             },
         )
         .await?;
-        let peer = served.peer;
+        // the S end's session comes from the mapping its win is on: follow that one
+        let peer = crate::sym_punch::target::learn_peer(
+            &served.socket,
+            std::net::IpAddr::V4(controller),
+            served.peer,
+            crate::sym_punch::target::LEARN_PEER_WAIT,
+        )
+        .await;
         let accepted = crate::sym_punch::target::accept_kcp(
             served.socket,
             peer,

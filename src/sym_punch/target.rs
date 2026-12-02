@@ -209,12 +209,33 @@ where
             .await
             .map_err(|e| anyhow!("sym punch: the answer's connection: {e}"))??;
         log::info!("sym punch: answer connection ready after {:?}", begun.elapsed());
-        let _held = answer(answer_field, stream).await?;
+        let mut held = answer(answer_field, stream).await?;
         log::info!("sym punch: answer sent after {:?}", begun.elapsed());
         let mut params = Params::new(controller, tid, peer_class);
         // the engine gets what is left of the session, not the engine's own default
         params.deadline = end.saturating_duration_since(tokio::time::Instant::now());
-        let outcome = t_side::run(&socket, &params, hints).await?;
+        let outcome = {
+            let engine = t_side::run(&socket, &params, hints);
+            tokio::pin!(engine);
+            let mut open = true;
+            loop {
+                tokio::select! {
+                    r = &mut engine => break r?,
+                    // The answer's connection is only held; what comes on it, or its end, is
+                    // news worth a line (a server that refuses an answer closes it).
+                    m = held.next(), if open => {
+                        open = false;
+                        match m {
+                            None | Some(Err(_)) => log::info!(
+                                "sym punch: the answer's connection was closed after {:?}",
+                                begun.elapsed()
+                            ),
+                            Some(Ok(_)) => log::debug!("sym punch: the server wrote on the answer's connection"),
+                        }
+                    }
+                }
+            }
+        };
         match outcome.hit {
             Some(peer) => {
                 log::info!(
@@ -413,6 +434,43 @@ where
     })
 }
 
+/// How long the T end looks for the S end's own traffic before it takes the hit's address.
+pub const LEARN_PEER_WAIT: Duration = Duration::from_millis(600);
+
+/// The address the S end's KCP session comes from. The S end has up to three sockets, each with
+/// a mapping of its own, and the T end's spray can reach any of them: the T end's hit says which
+/// one it heard first, the S end's says which one it heard first, and the two need not be the
+/// same one. The S end's win is the one its punch handshake (`punch_udp`) and KCP session run on,
+/// so the T end, which is yet to connect its socket, takes the source of that handshake's first
+/// probe, and falls back on its own hit's address if none comes from the IP within `wait`. (One
+/// field run: the S end hit on one socket and the T end connected to another, the handshake
+/// never met, `sym_kcp_fail`.)
+pub async fn learn_peer(
+    socket: &UdpSocket,
+    ip: IpAddr,
+    hit: SocketAddr,
+    wait: Duration,
+) -> SocketAddr {
+    let end = tokio::time::Instant::now() + wait;
+    let mut buf = [0u8; 1500];
+    loop {
+        match tokio::time::timeout_at(end, socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, from)))
+                if from.ip().to_canonical() == ip.to_canonical()
+                    && crate::common::is_punch_probe(&buf[..n]) =>
+            {
+                if from != hit {
+                    log::info!("sym punch: the KCP traffic comes from another mapping than the hit's");
+                }
+                return from;
+            }
+            // the symmetric punch's own packets, or an error of an earlier send: not it
+            Ok(_) => {}
+            Err(_) => return hit,
+        }
+    }
+}
+
 /// The KCP session over a hit socket, as the classic UDP target does it: connect to the peer, the
 /// punch handshake as the listener, then accept.
 pub async fn accept_kcp(
@@ -460,6 +518,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_t_end_follows_the_mapping_the_s_ends_session_comes_from() {
+        use super::super::packet::Packet;
+        let t = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t_addr = t.local_addr().unwrap();
+        let (s1, s2) = (
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+        );
+        let (a1, a2) = (s1.local_addr().unwrap(), s2.local_addr().unwrap());
+        let ip = a1.ip();
+        let mut probe = b"RDP?".to_vec();
+        probe.extend_from_slice(&7u64.to_le_bytes());
+        let sender = tokio::spawn(async move {
+            // what the hit was heard from, with the symmetric punch's own packets; then the
+            // session's handshake, from the other mapping
+            s1.send_to(&Packet::Probe { round: 1, tid: 9 }.encode(), t_addr).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            s2.send_to(&probe, t_addr).await.unwrap();
+        });
+        let got = learn_peer(&t, ip, a1, Duration::from_secs(2)).await;
+        assert_eq!(got, a2, "the handshake's source, not the hit's");
+        sender.await.unwrap();
+        // nothing of the kind within the wait: the hit's address, after the wait
+        let t0 = std::time::Instant::now();
+        let got = learn_peer(&t, ip, a1, Duration::from_millis(200)).await;
+        assert_eq!(got, a1);
+        assert!(t0.elapsed() >= Duration::from_millis(190));
+        // a probe from another IP is not the S end's
+        let other: IpAddr = "127.0.0.9".parse().unwrap();
+        let got = learn_peer(&t, other, a1, Duration::from_millis(100)).await;
+        assert_eq!(got, a1);
+    }
+
+    #[tokio::test]
     async fn hints_reach_their_session_only() {
         let routes = &HINT_ROUTES;
         let tid = 0x7a11_0000_0000_0001u64;
@@ -476,7 +568,7 @@ mod tests {
         let (mut rx, guard) = routes.register(tid);
         assert!(routes.route(&cand(tid, 1, 5000, 16)));
         assert!(routes.route(&cand(tid, 2, 5100, 32)));
-        assert!(!routes.route(&cand(tid + 1, 1, 5000, 16)), "another session's");
+        assert!(!routes.route(&cand(tid ^ 0xff00, 1, 5000, 16)), "another session's");
         assert!(!routes.route("sym1 nonsense"), "not a hint");
         assert!(!routes.route(&format!("sym1 {tid:016x} 1 5000")), "no window");
         assert_eq!(
