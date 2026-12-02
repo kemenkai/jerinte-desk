@@ -277,8 +277,6 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
     OPTION_HIDE_RECORDING_BUTTON,
     OPTION_VIDEO_SAVE_DIRECTORY,
     OPTION_ENABLE_TCP_PUNCH,
-    OPTION_TCP_RACE_COUNT,
-    OPTION_ALLOW_WS_LAN_DIRECT,
     OPTION_ENABLE_UDP_PUNCH,
     OPTION_ENABLE_IPV6_PUNCH,
     OPTION_ENABLE_PORT_FORWARD_MUX,
@@ -294,6 +292,10 @@ pub const KEYS_LOCAL_SETTINGS: &[&str] = &[
 // DEFAULT_SETTINGS, OVERWRITE_SETTINGS
 pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ACCESS_MODE,
+    // Read with Config::get_option (the service process decides): custom-client values must
+    // land in DEFAULT_SETTINGS / OVERWRITE_SETTINGS, not the local ones.
+    OPTION_TCP_RACE_COUNT,
+    OPTION_ALLOW_WS_LAN_DIRECT,
     OPTION_ENABLE_KEYBOARD,
     OPTION_ENABLE_CLIPBOARD,
     OPTION_ENABLE_FILE_TRANSFER,
@@ -433,5 +435,20 @@ mod tests {
              with no diagnostic: {:?}",
             both
         );
+    }
+    /// Options read with `Config::get_option` must be in KEYS_SETTINGS: a custom client's
+    /// default-settings / override-settings for a key in KEYS_LOCAL_SETTINGS go to the local
+    /// maps, which `Config::get_option` never reads (v1.5.3-2 shipped allow-ws-lan-direct off
+    /// that way).
+    #[test]
+    fn config_read_options_are_config_settings() {
+        use super::*;
+        for key in [OPTION_TCP_RACE_COUNT, OPTION_ALLOW_WS_LAN_DIRECT] {
+            assert!(KEYS_SETTINGS.contains(&key), "{key} not in KEYS_SETTINGS");
+            assert!(
+                !KEYS_LOCAL_SETTINGS.contains(&key),
+                "{key} also in KEYS_LOCAL_SETTINGS"
+            );
+        }
     }
 }
