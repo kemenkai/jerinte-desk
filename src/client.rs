@@ -523,6 +523,13 @@ fn plan_legs(
     }
 }
 
+/// Fork: whether the win of transport `typ` stands in for the relay that ws or policy otherwise
+/// forces (the direct result is kept, not replaced by a relay one): WebRTC; the LAN leg under ws;
+/// and the symmetric punch's UDP, `sym_won` being that it is that leg's.
+fn stands_in_for_relay(typ: &str, lan_over_ws: bool, sym_won: bool) -> bool {
+    typ == "WebRTC" || (lan_over_ws && typ == "TCP") || (sym_won && typ == "UDP")
+}
+
 /// Fork: whether a punch answer is one the UDP leg can use.
 fn udp_answer_usable(is_udp: bool, is_local: bool) -> bool {
     is_udp && !is_local
@@ -937,10 +944,37 @@ impl Client {
             }
         };
         // Fork: the symmetric punch leg takes the UDP slot when the classic leg left it empty.
-        // Its body is not written yet: it only fails, and is only ever planned behind `sym-punch`.
         let sym_leg = (plan.sym_leg && udp_leg_state.is_none()).then(|| {
-            Self::tag_leg("sym", async {
-                bail!("sym punch not implemented");
+            let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
+            let (interface, rs, servers) =
+                (interface.clone(), rendezvous_server.clone(), servers.clone());
+            Self::tag_leg("sym", async move {
+                use crate::sym_punch::{leg, plan};
+                let lch = interface.get_lch();
+                let started = Instant::now();
+                let budget = plan::SYM_LEG_DEADLINE_MS + Self::SYM_POST_HIT_MS;
+                let res = match hbb_common::timeout(
+                    budget,
+                    Self::sym_leg(&peer, &key, &token, conn_type, interface, rs, servers),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => Err(anyhow!(plan::detail::DEADLINE)),
+                };
+                match &res {
+                    Ok(_) => plan::note_success(&peer),
+                    Err(e) => {
+                        plan::note_failure(&peer, leg::fail_kind(e));
+                        crate::channel_monitor::note_failed(
+                            &lch,
+                            crate::channel_monitor::BranchId::Udp,
+                            e,
+                            started.elapsed(),
+                        );
+                    }
+                }
+                res
             })
         });
         let leg_started = plan.tcp_leg || udp_leg_state.is_some() || sym_leg.is_some();
@@ -2050,11 +2084,141 @@ impl Client {
                 allow_tcp_punch,
                 &punch_type,
                 direct_only,
+                false,
             )
             .await?,
             (feedback, rendezvous_server),
             true,
         ))
+    }
+
+    /// What the symmetric punch leg may take after its punch has won: the KCP session and the
+    /// secure handshake on the socket that won. The punch has `SYM_LEG_DEADLINE_MS` of its own.
+    const SYM_POST_HIT_MS: u64 = 1500;
+
+    /// Fork: the symmetric punch leg (this end an easy symmetric NAT, the target a cone one). Its
+    /// own request on its own encrypted rendezvous connection, which the hints go on; direct
+    /// only, so it never asks for or joins a relay. The win goes through `connect` like the
+    /// classic UDP leg's, as the same `UDP` transport.
+    async fn sym_leg(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        mut rendezvous_server: String,
+        servers: Vec<String>,
+    ) -> ResultType<(
+        (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
+        (i32, String),
+        bool,
+    )> {
+        use crate::sym_punch::{
+            classify::NAT_CACHE,
+            leg,
+            plan::{self, detail},
+            s_side::SymPunchConfig,
+            wire,
+        };
+        let started = Instant::now();
+        let class = NAT_CACHE
+            .get(std::time::Instant::now(), None)
+            .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
+        let request = plan::build_request(&class, wire::new_tid())
+            .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
+        let mut socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await;
+        for server in servers {
+            if socket.is_ok() {
+                break;
+            }
+            let server = check_port(server, RENDEZVOUS_PORT);
+            socket = connect_tcp(&*server, CONNECT_TIMEOUT).await;
+            if socket.is_ok() {
+                rendezvous_server = server;
+            }
+        }
+        let mut socket = socket?;
+        let my_addr = socket.local_addr();
+        // The request names this end's exit IP, and the hints name ports: only on an encrypted
+        // connection, else this leg is not run.
+        secure_tcp_required(&mut socket, key)
+            .await
+            .map_err(|e| anyhow!("sym punch needs an encrypted rendezvous connection: {e}"))?;
+        let mut punch = PunchHoleRequest {
+            id: peer.to_owned(),
+            token: token.to_owned(),
+            // Ours is a symmetric NAT: a target that does not take the symmetric punch answers
+            // with a relay, which this direct-only leg turns down at once.
+            nat_type: NatType::SYMMETRIC.into(),
+            licence_key: key.to_owned(),
+            conn_type: conn_type.into(),
+            version: crate::VERSION.to_owned(),
+            force_relay: false,
+            switch_code: interface.get_switch_code(),
+            ..Default::default()
+        };
+        leg::mark_request(&mut punch, &request);
+        let mut msg = RendezvousMessage::new();
+        msg.set_punch_hole_request(punch);
+        let cfg = SymPunchConfig {
+            deadline: Duration::from_millis(plan::SYM_LEG_DEADLINE_MS).saturating_sub(started.elapsed()),
+            ..Default::default()
+        };
+        let hit = leg::run(
+            socket,
+            msg,
+            leg::LegParams {
+                peer_id: peer.to_owned(),
+                class: class.class,
+                request,
+                cfg,
+                servers: Vec::new(),
+                stun: None,
+            },
+        )
+        .await?;
+        let ph = &hit.response;
+        hit.socket.connect(hit.peer).await?;
+        let peer_addr = AddrMangle::decode(&ph.socket_addr);
+        let time_used = started.elapsed().as_millis() as u64;
+        log::info!(
+            "{} ms used to symmetric punch hole in round {}, {}",
+            time_used,
+            hit.round,
+            hit.peer
+        );
+        let (feedback, signed_id_pk, relay_server, peer_nat_type) =
+            (ph.feedback, ph.pk.to_vec(), ph.relay_server.clone(), ph.nat_type());
+        let won = Self::connect(
+            my_addr,
+            peer_addr,
+            peer,
+            signed_id_pk,
+            &relay_server,
+            &rendezvous_server,
+            time_used,
+            peer_nat_type,
+            Config::get_nat_type(),
+            false,
+            key,
+            token,
+            conn_type,
+            interface,
+            Some(hit.socket),
+            None,
+            None,
+            None,
+            false,
+            "UDP",
+            true,
+            true,
+        )
+        .await
+        .map_err(|e| {
+            log::debug!("symmetric punch won but the connection failed: {e}");
+            anyhow!(detail::KCP_FAIL)
+        })?;
+        Ok((won, (feedback, rendezvous_server), true))
     }
 
     /// Connect to the peer.
@@ -2080,6 +2244,7 @@ impl Client {
         allow_tcp_punch: bool,
         punch_type: &str,
         direct_only: bool,
+        sym_won: bool,
     ) -> ResultType<(
         Stream,
         bool,
@@ -2273,7 +2438,9 @@ impl Client {
         // the relay requirement, and under ws-forced relay a direct full-ICE connection is the
         // preferred outcome, not a violation. The LAN leg under ws: the only TCP leg there is,
         // sent only with no relay policy.
-        let stands_in_for_relay = typ == "WebRTC" || (lan_over_ws && typ == "TCP");
+        // Fork: so does the symmetric punch's UDP win (`sym_won`: this is its leg), which is a
+        // direct-only leg and so never falls back to a relay either.
+        let stands_in_for_relay = stands_in_for_relay(typ, lan_over_ws, sym_won);
         if direct_only && conn.is_err() {
             // Fork: a direct-only leg that failed to punch asks for no relay.
             bail!("Failed to make direct connection to remote desktop");
@@ -2324,7 +2491,7 @@ impl Client {
         .await;
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
-            Err(e) if stands_in_for_relay && !relay_server.is_empty() => {
+            Err(e) if stands_in_for_relay && !sym_won && !relay_server.is_empty() => {
                 // WebRTC won the race but identity/DTLS binding failed; fall back to a freshly
                 // coordinated relay instead of failing the whole attempt. The guard is dropped
                 // first so the bad pc is closed promptly. Likewise the LAN leg under ws, which
@@ -6620,7 +6787,7 @@ async fn test_udp_uat(
 }
 
 #[inline]
-async fn udp_nat_connect(
+pub(crate) async fn udp_nat_connect(
     socket: Arc<UdpSocket>,
     typ: &'static str,
     ms_timeout: u64,
@@ -6676,6 +6843,18 @@ mod leg_plan_tests {
 
     // The symmetric leg is merged beside the classic plan: under a forced relay (WSS) the plan is
     // empty and the leg is still allowed; it changes nothing else.
+    #[test]
+    fn only_the_listed_wins_stand_in_for_the_relay() {
+        use super::stands_in_for_relay as f;
+        assert!(f("WebRTC", false, false));
+        assert!(f("TCP", true, false) && !f("TCP", false, false));
+        assert!(f("UDP", false, true), "the symmetric leg's UDP");
+        assert!(!f("UDP", false, false), "any other UDP is replaced by the relay as before");
+        assert!(!f("UDP", true, false));
+        assert!(!f("IPv6", false, true), "sym_won names the UDP transport only");
+        assert!(!f("Relay", false, false));
+    }
+
     #[test]
     fn sym_leg_is_merged_beside_the_classic_plan() {
         let forced = plan_legs(true, true, true, true, true);

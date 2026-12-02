@@ -145,7 +145,7 @@ fn timed_out(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
-fn default_stun_query() -> StunQuery {
+pub fn default_stun_query() -> StunQuery {
     Arc::new(|socket, servers| {
         Box::pin(async move {
             stun::sample(&socket, &servers, 1, stun::TRY_TIMEOUT, stun::RETRIES)

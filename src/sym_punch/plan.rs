@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     net::IpAddr,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Mutex,
     },
     time::{Duration, Instant},
@@ -109,6 +109,20 @@ pub async fn measure_and_cache() -> Classification {
 /// The capability to register with: the cached classification, or one test bounded by
 /// `MEASURE_TIMEOUT` when there is none. 0 without a test when the option is off.
 pub async fn registration_capability() -> u8 {
+    let cap = registration_capability_inner().await;
+    DECLARED_CAP.store(cap, Ordering::Relaxed);
+    cap
+}
+
+/// What the last registration declared: the answer a request is checked against, as the server
+/// checked it, whatever the NAT cache holds by now.
+pub fn declared_capability() -> u8 {
+    DECLARED_CAP.load(Ordering::Relaxed)
+}
+
+static DECLARED_CAP: AtomicU8 = AtomicU8::new(0);
+
+async fn registration_capability_inner() -> u8 {
     if !enabled() || Config::is_proxy() {
         return 0;
     }
