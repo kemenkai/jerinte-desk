@@ -233,7 +233,7 @@ pub async fn prepare_for_start() {
 }
 /// The cache's life is `CACHE_TTL`; it is refreshed a little before it runs out.
 const REFRESH_EVERY: Duration = Duration::from_secs(540);
-/// How often a loop with nothing to measure (option off, a proxy) looks again.
+/// How far ahead of its end a cached class counts as due for a new measurement.
 const IDLE_EVERY: Duration = Duration::from_secs(60);
 
 static LOOP_STARTED: AtomicBool = AtomicBool::new(false);
@@ -243,7 +243,11 @@ static REMEASURE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// cached class is dropped and measured again at once. Starts the measuring loop if the option
 /// is on.
 pub fn network_changed() {
-    if !enabled() {
+    if !option_on() {
+        // a loop still running is woken to find the option off and end
+        if LOOP_STARTED.load(Ordering::Acquire) {
+            REMEASURE.notify_one();
+        }
         return;
     }
     NAT_CACHE.invalidate();
@@ -253,7 +257,7 @@ pub fn network_changed() {
 
 /// The option `sym-punch` was set (at runtime, from the settings): once the setting has reached
 /// the config (the service writes it, this process reads it back) the class is measured at once,
-/// not by the first connection. Starts nothing when it was switched off.
+/// not by the first connection. Starts nothing when it was switched off (a loop running ends).
 pub fn option_changed() {
     let _ = std::thread::Builder::new().name("sym-opt".to_owned()).spawn(|| {
         std::thread::sleep(Duration::from_secs(1));
@@ -280,20 +284,82 @@ fn ensure_loop() {
     }
 }
 
+/// Whether the loop has anything to keep up: the option is on and no proxy is set.
+fn loop_wanted() -> bool {
+    option_on() && !Config::is_proxy()
+}
+
+/// `enabled()`, which a test can override (the real option lives in the shared config).
+fn option_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = test_hook::option() {
+        return v;
+    }
+    enabled()
+}
+
+/// Ends when it finds nothing to keep up (option off, a proxy), leaving `LOOP_STARTED` cleared
+/// so that `ensure_loop` starts a new one when the option comes back.
 async fn measure_loop() {
+    #[cfg(test)]
+    let _live = test_hook::Live::new();
     loop {
-        let wait = if enabled() && !Config::is_proxy() {
-            if NAT_CACHE.get(Instant::now() + IDLE_EVERY, None).is_none() {
-                refresh_in_background();
-                wait_measurement(MEASURE_TIMEOUT).await;
+        if !loop_wanted() {
+            LOOP_STARTED.store(false, Ordering::Release);
+            // switched on just as this ended: the caller's `ensure_loop` may have seen the flag
+            // still set and started nothing, so take the flag back (or leave it to whoever did)
+            if loop_wanted() && !LOOP_STARTED.swap(true, Ordering::AcqRel) {
+                continue;
             }
-            REFRESH_EVERY
-        } else {
-            IDLE_EVERY
-        };
+            return;
+        }
+        #[cfg(test)]
+        let measure = test_hook::option().is_none();
+        #[cfg(not(test))]
+        let measure = true;
+        if measure && NAT_CACHE.get(Instant::now() + IDLE_EVERY, None).is_none() {
+            refresh_in_background();
+            wait_measurement(MEASURE_TIMEOUT).await;
+        }
         tokio::select! {
-            _ = tokio::time::sleep(wait) => {}
+            _ = tokio::time::sleep(REFRESH_EVERY) => {}
             _ = REMEASURE.notified() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_hook {
+    use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+
+    /// 0: not overridden, 1: off, 2: on.
+    static OPTION: AtomicU8 = AtomicU8::new(0);
+    /// How many `measure_loop`s are running.
+    pub static LIVE: AtomicIsize = AtomicIsize::new(0);
+
+    pub fn option() -> Option<bool> {
+        match OPTION.load(Ordering::Acquire) {
+            0 => None,
+            v => Some(v == 2),
+        }
+    }
+
+    pub fn set_option(v: Option<bool>) {
+        OPTION.store(v.map_or(0, |on| 1 + on as u8), Ordering::Release);
+    }
+
+    pub struct Live;
+
+    impl Live {
+        pub fn new() -> Self {
+            LIVE.fetch_add(1, Ordering::AcqRel);
+            Live
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::AcqRel);
         }
     }
 }
@@ -852,5 +918,61 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 45003, "one burst for the three of them");
         NAT_CACHE.invalidate();
         *TEST_SERVERS.lock().unwrap() = None;
+    }
+
+    /// Waits (at most 5 s) for a condition a loop thread brings about.
+    async fn until(what: &str, cond: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while !cond() {
+            assert!(Instant::now() < end, "timed out waiting for: {what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    fn live() -> isize {
+        test_hook::LIVE.load(Ordering::Acquire)
+    }
+
+    #[tokio::test]
+    async fn the_loop_ends_when_the_option_is_off_and_a_later_start_brings_it_back() {
+        let _turn = GLOBALS.lock().await;
+        assert_eq!(live(), 0);
+        assert!(!LOOP_STARTED.load(Ordering::Acquire));
+        test_hook::set_option(Some(true));
+        network_changed();
+        until("loop up", || live() == 1).await;
+        // no second concurrent loop, however often it is asked for
+        for _ in 0..5 {
+            network_changed();
+            ensure_loop();
+        }
+        assert_eq!(live(), 1);
+        // switched off: the loop is woken and ends, the flag is free again
+        test_hook::set_option(Some(false));
+        network_changed();
+        until("loop down", || live() == 0 && !LOOP_STARTED.load(Ordering::Acquire)).await;
+        // nothing starts while it is off
+        network_changed();
+        assert!(!LOOP_STARTED.load(Ordering::Acquire));
+        // switched on again: a new loop
+        test_hook::set_option(Some(true));
+        network_changed();
+        until("loop up again", || live() == 1).await;
+        assert!(LOOP_STARTED.load(Ordering::Acquire));
+        // and it ends again, so the process is left with no thread
+        test_hook::set_option(Some(false));
+        network_changed();
+        until("loop down again", || live() == 0 && !LOOP_STARTED.load(Ordering::Acquire)).await;
+        test_hook::set_option(None);
+        NAT_CACHE.invalidate();
+    }
+
+    #[tokio::test]
+    async fn a_loop_started_with_the_option_off_ends_at_once() {
+        let _turn = GLOBALS.lock().await;
+        test_hook::set_option(Some(false));
+        ensure_loop();
+        until("loop ended", || live() == 0 && !LOOP_STARTED.load(Ordering::Acquire)).await;
+        test_hook::set_option(None);
     }
 }

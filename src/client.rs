@@ -942,7 +942,9 @@ impl Client {
         let udp_enabled = crate::get_udp_punch_enabled();
         // Fork: the symmetric punch's NAT class is there before the legs are decided: a
         // measurement in progress is waited for (a moment at most) beside the setup below.
-        let sym_ready = tokio::spawn(crate::sym_punch::plan::prepare_for_start());
+        // Nothing is spawned with the option off.
+        let sym_ready = crate::sym_punch::plan::enabled()
+            .then(|| tokio::spawn(crate::sym_punch::plan::prepare_for_start()));
         let force_relay = interface.is_force_relay();
         // Fork: a symmetric NAT's mapping is useless to the peer, so no UDP leg from it.
         let symmetric = Config::get_nat_type() == NatType::SYMMETRIC as i32;
@@ -1004,7 +1006,9 @@ impl Client {
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
         let webrtc_progress = webrtc_offerer.clone().map(webrtc_progress_probe);
-        let _ = sym_ready.await;
+        if let Some(ready) = sym_ready {
+            let _ = ready.await;
+        }
         let sym = crate::sym_punch::plan::decide_for(peer, interface.is_policy_relay());
         crate::sym_punch::plan::log_decision(&sym);
         let plan = plan_legs(

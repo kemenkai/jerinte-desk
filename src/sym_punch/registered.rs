@@ -374,7 +374,8 @@ mod tests {
         // a registration stream is there, but the server closes a connection after an answer
         let mut out = Outgoing::with(dialer(addr, made.clone()), true, false, false);
         assert!(!out.is_registered());
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        // `with` spawns the connection from the dial closure itself, so the count is already
+        // final here: no waiting needed
         assert_eq!(made.load(Ordering::SeqCst), 1, "begun before anything is sent");
         out.send_answer(msg("answer")).await.unwrap();
         assert_eq!(id_of(&seen.recv().await.unwrap()), "answer");
@@ -416,7 +417,6 @@ mod tests {
         let (addr, mut seen) = listener().await;
         let made = counter();
         let mut out = Outgoing::with(dialer(addr, made.clone()), false, false, true);
-        tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(made.load(Ordering::SeqCst), 2, "two connections begun at once");
         out.send_answer(msg("answer")).await.unwrap();
         out.send_hint(msg("hint")).await.unwrap();
