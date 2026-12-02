@@ -268,6 +268,11 @@ mod tests {
             let mut buf = [0u8; 1500];
             loop {
                 let Ok((len, from)) = sock.recv_from(&mut buf).await else { return };
+                // Loopback ports are shared with parallel tests (the sym_punch engines spray
+                // 16-byte packets at neighbouring ports): only a STUN header counts.
+                if len < 20 {
+                    continue;
+                }
                 let k = n.fetch_add(1, Ordering::SeqCst);
                 let req = &buf[..len];
                 match mode {

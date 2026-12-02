@@ -364,7 +364,8 @@ async fn on_event(
     }
     Ok(Some(SymPunchResult {
         socket: Arc::clone(&sockets[index].socket),
-        peer,
+        // The datagram's real source: the peer's mapped address as seen by this NAT.
+        peer: from,
         round: sockets[index].round,
         observed_peer_port: from.port(),
     }))
@@ -455,7 +456,7 @@ async fn send_probe(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sym_punch::packet::Packet;
+    use crate::sym_punch::{packet::Packet, t_side};
     use hbb_common::tokio::time;
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -651,6 +652,136 @@ mod tests {
         assert_eq!(hint_window(16, 3, false), 40);
         assert_eq!(hint_window(16, 1, true), 32);
         assert_eq!(hint_window(16, 3, true), 40);
+    }
+
+    /// STUN stand-in for a sequential NAT: `P` = the STUN socket's port + 1, except for the
+    /// calls listed in `wrong_calls` (1-based), which answer a far-away port.
+    fn sequential_query(wrong_calls: &'static [usize], delay: Duration) -> StunQuery {
+        let calls = Arc::new(AtomicUsize::new(0));
+        Arc::new(move |socket, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                time::sleep(delay).await;
+                let port = if wrong_calls.contains(&call) {
+                    1000
+                } else {
+                    socket.local_addr()?.port() + 1
+                };
+                Ok(SocketAddr::from(([127, 0, 0, 1], port)))
+            })
+        })
+    }
+
+    fn hint_channel() -> (HintSender, mpsc::Receiver<t_side::Hint>, Arc<Mutex<Vec<RoundHint>>>) {
+        let (tx, rx) = mpsc::channel(8);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let log_for_sender = Arc::clone(&log);
+        let sender: HintSender = Arc::new(move |hint| {
+            let tx = tx.clone();
+            log_for_sender.lock().unwrap().push(hint);
+            Box::pin(async move {
+                let _ = tx
+                    .send(t_side::Hint {
+                        port: hint.port,
+                        round: hint.round,
+                        window: hint.window,
+                    })
+                    .await;
+                Ok(())
+            })
+        });
+        (sender, rx, log)
+    }
+
+    /// S and T engines against each other on loopback; returns both outcomes.
+    ///
+    /// Loopback has no NAT, so T's PROBE reception would complete the leg in round 1 and the
+    /// predicted spray would never matter. A real cone NAT drops S's PROBEs until T has sent to
+    /// that port. This is emulated by pointing S's PROBEs at a silent socket: only T's SPRAY (from
+    /// T's own address) can reach S, exactly the path that needs the right hint.
+    async fn run_pair(
+        query: StunQuery,
+        s_config: SymPunchConfig,
+    ) -> (SymPunchResult, t_side::Outcome, Vec<RoundHint>, SocketAddr) {
+        let tid = 0x5eed_0001;
+        let t_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let t_addr = t_sock.local_addr().unwrap();
+        let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let silent_addr = silent.local_addr().unwrap();
+        let (sender, rx, log) = hint_channel();
+        let params = t_side::Params::new(t_addr.ip(), tid, NatClass::EasyInc);
+        let t = tokio::spawn(async move { t_side::run(&t_sock, &params, rx).await });
+        let s = punch_s_side_with_stun(silent_addr, tid, &[], NatClass::EasyInc, s_config, sender, query)
+            .await
+            .unwrap();
+        drop(silent);
+        let outcome = t.await.unwrap().unwrap();
+        let hints = log.lock().unwrap().clone();
+        (s, outcome, hints, t_addr)
+    }
+
+    fn e2e_config() -> SymPunchConfig {
+        SymPunchConfig {
+            round_timeout: Duration::from_millis(400),
+            deadline: Duration::from_millis(2400),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn s_and_t_engines_meet_in_round_one() {
+        let (s, t, hints, t_addr) = run_pair(sequential_query(&[], Duration::ZERO), e2e_config()).await;
+        let hit = t.hit.expect("T reports the hit");
+        assert_eq!(s.peer, t_addr);
+        assert_eq!(hit.port(), s.socket.local_addr().unwrap().port());
+        assert_eq!(hit.ip(), t_addr.ip());
+        assert_eq!(s.observed_peer_port, t_addr.port());
+        assert_eq!(s.round, 1);
+        assert_eq!(hints[0].round, 1);
+        assert_eq!(hints[0].port, s.socket.local_addr().unwrap().port() + 1);
+    }
+
+    #[tokio::test]
+    async fn s_and_t_engines_meet_in_round_two_after_a_wrong_hint() {
+        let (s, t, hints, t_addr) =
+            run_pair(sequential_query(&[1], Duration::ZERO), e2e_config()).await;
+        let hit = t.hit.expect("T reports the hit");
+        assert_eq!(s.round, 2);
+        assert_eq!(s.peer, t_addr);
+        assert_eq!(hit.port(), s.socket.local_addr().unwrap().port());
+        assert_eq!(hints[0].round, 1);
+        assert_eq!(hints[0].port, 1000);
+        assert_eq!(hints[1].round, 2);
+        assert_eq!(hints[1].window, 32);
+        assert_eq!(t.hints_accepted, 2);
+    }
+
+    #[tokio::test]
+    async fn slow_stun_widens_the_window_and_starts_the_next_round_at_once() {
+        // Round 1: STUN answers after 350 ms with a wrong port. A 400 ms round timeout would
+        // not have allowed round 2 to finish inside the 800 ms deadline; the early start does.
+        let config = SymPunchConfig {
+            round_timeout: Duration::from_millis(400),
+            deadline: Duration::from_millis(800),
+            ..Default::default()
+        };
+        let query: StunQuery = {
+            let calls = Arc::new(AtomicUsize::new(0));
+            Arc::new(move |socket, _| {
+                let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    if call == 1 {
+                        time::sleep(Duration::from_millis(350)).await;
+                        return Ok(SocketAddr::from(([127, 0, 0, 1], 1000)));
+                    }
+                    Ok(SocketAddr::from(([127, 0, 0, 1], socket.local_addr()?.port() + 1)))
+                })
+            })
+        };
+        let (s, t, hints, _) = run_pair(query, config).await;
+        assert!(t.hit.is_some());
+        assert_eq!(s.round, 2);
+        assert_eq!(hints[0].window, 32, "slow STUN widens the window");
     }
 
     #[tokio::test]
