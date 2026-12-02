@@ -437,6 +437,9 @@ pub fn set_options(m: HashMap<String, String>) {
 }
 
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
+    if m.contains_key(keys::OPTION_SYM_PUNCH) {
+        crate::sym_punch::plan::option_changed();
+    }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         if !crate::trusted_devices::config::changes_authentication(&m) {
@@ -472,6 +475,9 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    if key == keys::OPTION_SYM_PUNCH {
+        crate::sym_punch::plan::option_changed();
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION

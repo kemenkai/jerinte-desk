@@ -143,18 +143,26 @@ impl Default for TargetEnv {
 }
 
 /// Bind the spray socket, learn its mapping (we are a cone: one answer says it), register for
-/// the hints, send the answer with `answer`, and run the engine on `controller` (the IP the
-/// server vouched for). `Ok` only on a hit. All of it is within `env.session`: the STUN step
-/// within `env.stun_budget`, the engine with what is left.
-pub async fn serve<F, Fut>(
+/// the hints, send the answer, and run the engine on `controller` (the IP the server vouched
+/// for). `Ok` only on a hit. All of it is within `env.session`: the STUN step within
+/// `env.stun_budget`, the engine with what is left.
+///
+/// `connect` makes the connection the answer goes on (an encrypted one to the server: its TCP
+/// connect and key exchange cost round trips to a far server, seen as 0.7 s). It starts with the
+/// session, beside the STUN step, and `answer` gets it once STUN is done. The connection is held
+/// to the end of the session: closing it right after the write let a gateway in between drop the
+/// frame in one field run, and the controller never got its answer.
+pub async fn serve<C, F, Fut>(
     hole: &SymHole,
     controller: IpAddr,
     env: TargetEnv,
+    connect: C,
     answer: F,
 ) -> ResultType<Served>
 where
-    F: FnOnce(SymAnswer) -> Fut,
-    Fut: Future<Output = ResultType<()>>,
+    C: Future<Output = ResultType<Stream>> + Send + 'static,
+    F: FnOnce(SymAnswer, Stream) -> Fut,
+    Fut: Future<Output = ResultType<Stream>>,
 {
     let peer_class = wire::class_from_wire(hole.class)
         .filter(|c| matches!(c, NatClass::EasyInc | NatClass::EasyDec))
@@ -166,6 +174,8 @@ where
         "sym punch: request received (controller class {peer_class:?}, window {})",
         hole.window
     );
+    // aborted with the session, whichever way it ends
+    let mut connection = AbortOnDrop(tokio::spawn(connect));
     tokio::time::timeout_at(end, async move {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
         let servers = if env.servers.is_empty() {
@@ -195,7 +205,11 @@ where
         // The route first: the controller's first hint may be on its way before the answer is
         // out.
         let (hints, _route) = HINT_ROUTES.register(tid);
-        answer(answer_field).await?;
+        let stream = (&mut connection.0)
+            .await
+            .map_err(|e| anyhow!("sym punch: the answer's connection: {e}"))??;
+        log::info!("sym punch: answer connection ready after {:?}", begun.elapsed());
+        let _held = answer(answer_field, stream).await?;
         log::info!("sym punch: answer sent after {:?}", begun.elapsed());
         let mut params = Params::new(controller, tid, peer_class);
         // the engine gets what is left of the session, not the engine's own default
@@ -231,6 +245,15 @@ where
     })
     .await
     .map_err(|_| anyhow!("sym punch: session exceeded {session:?}"))?
+}
+
+/// A spawned task that ends with its owner.
+struct AbortOnDrop<T>(JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// What the S role of the target needs besides the request.
@@ -273,7 +296,7 @@ struct SWriter {
 }
 
 impl SWriter {
-    fn spawn<C, A>(connect: C, quote: Bytes, tid: wire::Tid, answer_for: A) -> Self
+    fn spawn<C, A>(connect: C, quote: Bytes, tid: wire::Tid, near: bool, answer_for: A) -> Self
     where
         C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
         A: Fn(u16) -> PunchHoleSent + Send + 'static,
@@ -305,7 +328,11 @@ impl SWriter {
                     candidate: wire::Hint {
                         tid,
                         round: h.round,
-                        port: h.port,
+                        port: if near {
+                            s_side::near_hint_port(h.port, h.window)
+                        } else {
+                            h.port
+                        },
                         window: h.window.clamp(1, wire::MAX_WINDOW.into()) as u8,
                     }
                     .to_candidate(),
@@ -334,6 +361,7 @@ pub async fn serve_s<C, A>(
     hole: &SymHole,
     controller: SocketAddr,
     class: NatClass,
+    near: bool,
     env: SEnv,
     quote: Bytes,
     answer_for: A,
@@ -343,7 +371,7 @@ where
     C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
     A: Fn(u16) -> PunchHoleSent + Send + 'static,
 {
-    let writer = SWriter::spawn(connect, quote, hole.tid, answer_for);
+    let writer = SWriter::spawn(connect, quote, hole.tid, near, answer_for);
     let publish: HintSender = {
         let tx = writer.tx.clone();
         Arc::new(move |h: RoundHint| {
@@ -511,13 +539,20 @@ mod tests {
             stun_budget: Duration::from_millis(150),
             ..Default::default()
         };
-        let r = serve(&hole(0x31), IpAddr::V4(Ipv4Addr::LOCALHOST), env, |_| async { Ok(()) }).await;
+        let r = serve(
+            &hole(0x31),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            env,
+            std::future::pending::<ResultType<Stream>>(),
+            |_, stream| async { Ok(stream) },
+        )
+        .await;
         assert!(r.is_err());
         assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
     }
 
     #[tokio::test]
-    async fn the_whole_cone_session_is_bounded_even_when_the_answer_hangs() {
+    async fn the_whole_cone_session_is_bounded_even_when_the_answers_connection_hangs() {
         let started = std::time::Instant::now();
         let hole = hole(0x32);
         let env = TargetEnv {
@@ -527,10 +562,14 @@ mod tests {
             session: Duration::from_millis(300),
             ..Default::default()
         };
-        let r = serve(&hole, IpAddr::V4(Ipv4Addr::LOCALHOST), env, |_| async {
-            std::future::pending::<()>().await;
-            Ok(())
-        })
+        // the answer's connection never comes up: the session ends all the same
+        let r = serve(
+            &hole,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            env,
+            std::future::pending::<ResultType<Stream>>(),
+            |_, stream| async { Ok(stream) },
+        )
         .await;
         assert!(r.is_err());
         assert!(started.elapsed() < Duration::from_millis(1000), "{:?}", started.elapsed());
@@ -551,6 +590,7 @@ mod tests {
             &hole(0x33),
             SocketAddr::from(([127, 0, 0, 1], 9)),
             NatClass::EasyInc,
+            false,
             env,
             Bytes::new(),
             |port| PunchHoleSent { id: port.to_string(), ..Default::default() },

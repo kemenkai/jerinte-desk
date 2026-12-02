@@ -1519,8 +1519,8 @@ impl RendezvousMediator {
         let (ph, server) = (ph.clone(), server.clone());
         tokio::spawn(async move {
             match s_role {
-                Some((controller, class, exit_ip)) => allow_err!(
-                    rz.serve_sym_punch_s(ph, hole, controller, class, exit_ip, slot, server)
+                Some((controller, class, near, exit_ip)) => allow_err!(
+                    rz.serve_sym_punch_s(ph, hole, controller, class, near, exit_ip, slot, server)
                         .await
                 ),
                 None => {
@@ -1543,6 +1543,7 @@ impl RendezvousMediator {
     ) -> Option<(
         SocketAddr,
         crate::sym_punch::classify::NatClass,
+        bool,
         std::net::Ipv4Addr,
     )> {
         use crate::sym_punch::classify::{NatClass, NAT_CACHE};
@@ -1557,6 +1558,7 @@ impl RendezvousMediator {
         Some((
             SocketAddr::new(std::net::IpAddr::V4(controller), port),
             class.class,
+            class.near,
             exit_ip,
         ))
     }
@@ -1584,8 +1586,18 @@ impl RendezvousMediator {
             &hole,
             std::net::IpAddr::V4(controller),
             Default::default(),
-            |answer| async move {
-                send_sym_answer(&host, sym_answer_sent(&ph, relay_server, nat_type, &answer)).await
+            // made beside the STUN step, an encrypted stream and never the plain UDP channel:
+            // the answer names this end's mapping
+            async move {
+                let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+                Ok(socket)
+            },
+            |answer, mut socket| async move {
+                let mut msg_out = Message::new();
+                msg_out.set_punch_hole_sent(sym_answer_sent(&ph, relay_server, nat_type, &answer));
+                socket.send(&msg_out).await?;
+                Ok(socket)
             },
         )
         .await?;
@@ -1618,6 +1630,7 @@ impl RendezvousMediator {
         hole: crate::sym_punch::wire::SymHole,
         controller: SocketAddr,
         class: crate::sym_punch::classify::NatClass,
+        near: bool,
         exit_ip: std::net::Ipv4Addr,
         slot: PunchSlot,
         server: ServerPtr,
@@ -1637,6 +1650,7 @@ impl RendezvousMediator {
             &hole,
             controller,
             class,
+            near,
             Default::default(),
             quote,
             move |port| {
@@ -2302,17 +2316,6 @@ pub(crate) fn sym_answer_sent(
     };
     answer.mark(&mut sent);
     sent
-}
-
-/// Send a symmetric-punch answer over its own encrypted TCP connection to the server, never the
-/// plain UDP mediator channel: it names this end's mapping, and a WSS-registered target has no
-/// UDP channel anyway. Sent only if the channel is secured.
-async fn send_sym_answer(host: &str, sent: PunchHoleSent) -> ResultType<()> {
-    let mut msg_out = Message::new();
-    msg_out.set_punch_hole_sent(sent);
-    let mut socket = connect_tcp(host, CONNECT_TIMEOUT).await?;
-    crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
-    socket.send(&msg_out).await
 }
 
 /// Why a punch request is answered with a relay, for the log: the terms of `relay_v4` that hold.

@@ -12,8 +12,8 @@ use super::{
     classify::NatClass,
     plan::{detail, FailKind},
     s_side::{
-        default_stun_query, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
-        SymPunchConfig,
+        default_stun_query, near_hint_port, punch_s_side_with_stun, HintSender, RoundHint,
+        StunQuery, SymPunchConfig,
     },
     stun,
     t_side::{self, Params as TParams},
@@ -41,7 +41,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr, SocketAddrV4},
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc,
     },
     time::Duration,
@@ -78,6 +78,30 @@ const HINT_RESEND: Duration = Duration::from_millis(150);
 /// A hint's write may take this long at most, so a stalled connection cannot hold the leg.
 const SEND_TIMEOUT_MS: u64 = 3000;
 
+/// How far a leg is, for the race that holds a relay back for it: `answered` is set when the
+/// target's answer is in and the rounds can begin, `finished` by whoever ends the leg (its
+/// connection handshake included).
+#[derive(Default)]
+pub struct Progress {
+    answered: AtomicBool,
+    finished: AtomicBool,
+}
+
+impl Progress {
+    /// The rounds are running (or the connection on their win is being made).
+    pub fn active(&self) -> bool {
+        self.answered.load(Ordering::Acquire) && !self.finished.load(Ordering::Acquire)
+    }
+
+    pub fn finish(&self) {
+        self.finished.store(true, Ordering::Release);
+    }
+
+    fn answered(&self) {
+        self.answered.store(true, Ordering::Release);
+    }
+}
+
 pub struct LegParams {
     pub peer_id: String,
     /// What the request declares; its tid names the negotiation.
@@ -95,6 +119,9 @@ pub struct LegParams {
     pub servers: Vec<String>,
     /// STUN hook; `None` for the real one.
     pub stun: Option<StunQuery>,
+    /// This end's exit is a "near" one: the hints are moved up (see `near_hint_port`).
+    pub near: bool,
+    pub progress: Option<Arc<Progress>>,
 }
 
 /// The least the rounds get, whatever the answer took.
@@ -251,6 +278,9 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
     let target = target_mapping(&response)?;
     log::info!("sym punch: answer received after {answer_after:?}");
     log::debug!("sym punch: target mapped at {target}");
+    if let Some(progress) = &p.progress {
+        progress.answered();
+    }
 
     let mut cfg = p.cfg;
     let left = p.overall.saturating_sub(answer_after);
@@ -262,21 +292,35 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
     let writer = HintWriter::spawn(conn, p.peer_id);
     let top_round = Arc::new(AtomicU8::new(0));
     let publish: HintSender = {
-        let (tx, top, tid) = (writer.tx.clone(), Arc::clone(&top_round), p.request.tid);
+        let (tx, top, tid, near) = (
+            writer.tx.clone(),
+            Arc::clone(&top_round),
+            p.request.tid,
+            p.near,
+        );
         Arc::new(move |h: RoundHint| {
             top.fetch_max(h.round, Ordering::Relaxed);
             log::info!(
-                "sym punch: round {} hint P={} W={}",
+                "sym punch: round {} hint P={} W={}{}",
                 h.round,
                 h.port,
-                h.window
+                h.window,
+                if near {
+                    " (near: sent moved up by half the window)"
+                } else {
+                    ""
+                }
             );
             let sent = tx
                 .send(
                     wire::Hint {
                         tid,
                         round: h.round,
-                        port: h.port,
+                        port: if near {
+                            near_hint_port(h.port, h.window)
+                        } else {
+                            h.port
+                        },
                         window: h.window.clamp(1, wire::MAX_WINDOW.into()) as u8,
                     }
                     .to_candidate(),
@@ -341,6 +385,7 @@ pub struct ConeParams {
     /// Spray only at a public IPv4 address the server vouched for (always, but in a test on
     /// loopback).
     pub public_only: bool,
+    pub progress: Option<Arc<Progress>>,
 }
 
 /// Bind the spray socket and learn its mapping, as a cone NAT gives one for every destination:
@@ -438,6 +483,9 @@ pub async fn run_cone(
         "sym punch: answer received after {:?}, the target is {peer_class:?}",
         started.elapsed()
     );
+    if let Some(progress) = &p.progress {
+        progress.answered();
+    }
 
     let (tx, rx) = mpsc::channel(HINT_BACKLOG);
     for h in &backlog {

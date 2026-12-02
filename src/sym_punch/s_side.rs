@@ -50,6 +50,14 @@ pub fn hint_window(base: u16, round: u8, slow_stun: bool) -> u16 {
     w.min(MAX_WINDOW)
 }
 
+/// The hint port of a "near" exit (`Classification::near`): ports that are a few apart in no one
+/// direction. The T side sprays `P'-W .. P'-1` for a hint `P'` (an increasing exit), so a hint
+/// moved up by half the window covers `P-W/2 .. P+W/2-1` around the measured port: both sides of
+/// it, with the wire protocol as it is.
+pub fn near_hint_port(port: u16, window: u16) -> u16 {
+    port.saturating_add(window.div_ceil(2))
+}
+
 /// The default interval between probe retransmissions.
 pub const PROBE_INTERVAL: Duration = Duration::from_millis(150);
 /// The default amount of time spent waiting in a round.

@@ -10,6 +10,9 @@ pub const MIN_SAMPLES: usize = 3;
 const JUMP_ABS: i32 = 64;
 /// Steps of an easy NAT lie within this distance of zero.
 const STEP_MAX: i32 = 24;
+/// Steps of a "near" exit (ports within a few of each other but in no one direction) lie within
+/// this distance of zero.
+const NEAR_STEP_MAX: i32 = 8;
 /// Allowed block jumps within one sample run.
 const MAX_JUMPS: usize = 1;
 /// Port blocks the office exit allocates from (observed; only used for statistics).
@@ -42,6 +45,11 @@ pub struct Classification {
     pub jumps: Vec<(u16, u16)>,
     /// First port of each extra socket minus the last sample's port (queue-jumping strength).
     pub extra_gaps: Vec<i32>,
+    /// A busy exit whose neighbouring mappings are a few ports apart but in no one direction
+    /// (field: steps like `[-3, -3, 5, -1, -2, -3]`): `class` is `EasyInc` for the wire, and the
+    /// S end's hint is moved up by half the window so that the target's spray, which runs
+    /// downwards from the hint, covers both sides of the measured port.
+    pub near: bool,
 }
 
 impl Classification {
@@ -52,6 +60,7 @@ impl Classification {
             exit_ip: None,
             jumps: Vec::new(),
             extra_gaps: Vec::new(),
+            near: false,
         }
     }
 
@@ -124,6 +133,9 @@ pub fn classify(samples: &[SocketAddr], extra_bind: &[SocketAddr]) -> Classifica
         out.class = NatClass::EasyInc;
     } else if share(-STEP_MAX, -1) {
         out.class = NatClass::EasyDec;
+    } else if steps.len() >= 2 && steps.iter().all(|d| d.abs() <= NEAR_STEP_MAX) {
+        out.class = NatClass::EasyInc;
+        out.near = true;
     }
     out
 }
@@ -235,9 +247,98 @@ mod tests {
     }
 
     #[test]
-    fn mixed_direction_is_hard() {
+    fn mixed_direction_within_a_few_ports_is_near() {
         let c = classify(&on(&[5000, 5002, 5001, 5003, 5002, 5004]), &[]);
-        assert_eq!(c.class, NatClass::Hard);
+        assert_eq!((c.class, c.near), (NatClass::EasyInc, true));
+        // wider than a few ports, or in two blocks, it is not
+        let c = classify(&on(&[5000, 5012, 5001, 5013, 5002]), &[]);
+        assert_eq!((c.class, c.near), (NatClass::Hard, false));
+        let c = classify(&on(&[100, 102, 101, 5000, 5002, 5001, 9000]), &[]);
+        assert_eq!(c.class, NatClass::Hard, "two block jumps");
+        // one block jump is tolerated, as for the easy classes
+        let c = classify(&on(&[5000, 5002, 5001, 5003, 9000, 9002, 9001]), &[]);
+        assert_eq!((c.class, c.near), (NatClass::EasyInc, true));
+        // the easy classes stay what they were, and are not near
+        let c = classify(&on(&[5000, 5001, 5003, 5004, 5006]), &[]);
+        assert_eq!((c.class, c.near), (NatClass::EasyInc, false));
+    }
+
+    /// The controller's measurements of the second field run (steps between the ports of the
+    /// servers asked back to back from one socket, a busy server exit): all of them within a few
+    /// ports, in no one direction; the exit it came from was hit by a prediction twice.
+    const FIELD_STEPS: &[&[i32]] = &[
+        &[-6, 1, 2, -1, 5, -2],
+        &[-3, 6, -1, -1],
+        &[-1, -1, 5, 2, -4, 3],
+        &[-3, 5, -4, 3, 3],
+        &[-5, 6, -5, 6],
+        &[-1, 4, -2, -4],
+        &[4, -6, 3, -2, -2],
+        &[-2, 3, -2, -2, 7],
+        &[-7, 1, 1, 4, -3],
+        &[-4, -3, 5, -4, 5, -4],
+        &[2, -4, -3, 4],
+        &[2, -5, 6, -2],
+        &[-4, 5, -6, 4, -5, 3],
+        &[-5, -1, -2, 4],
+        &[1, -2, -3, -2, 1, 3],
+        &[-3, -2, 3, 4],
+        &[-2, 4, 1, -6, 2],
+        &[-3, 1, -2, 3, -4, -1],
+        &[-4, -2, -1, 4, -2],
+        &[-3, -2, 4, -1, 3],
+        &[-5, 4, -6, 4, -1, -2],
+        &[-3, -3, 5, -1, -2, -3],
+        &[-6, -1, 3, 2, 1],
+        &[3, -1, 4, -2, -3],
+        &[-4, -2, 3, -2, 7, -4],
+        &[-3, 2, 3],
+        &[-2, 6, -5, 6],
+        &[-4, 3, 2, -6, 3],
+        &[2, 1, -2, -5, 3],
+        &[4, -1, 2, -3, 4],
+        &[2, -1, 4, -2, 3],
+        &[1, -4, -1, 3],
+        &[1, 1, 3, -1, 2, -3],
+        &[5, -3, -3, -1, 5, 1],
+        &[4, 2, -5, 1],
+        &[-3, -4, 6, -4, 3, -2],
+        &[2, 1, -4, 7, -5, 4],
+        &[2, -1, 4, -1, 2],
+        &[-2, -4, 2, -1, 4, 2],
+        &[1, 6, -5, 3, -2],
+        &[2, -1, 4, -7, 1],
+        &[6, -7, 4, -2, 1],
+        &[-2, -1, -2],
+        &[-1, 2, 3, 1, -2, -1],
+        &[3, 1, 1, -7, -1],
+    ];
+
+    #[test]
+    fn the_second_field_runs_samples_are_predictable() {
+        let (mut easy, mut near) = (0, 0);
+        for steps in FIELD_STEPS {
+            let mut port = 20000i32;
+            let mut ports = vec![port];
+            for d in *steps {
+                port += d;
+                ports.push(port);
+            }
+            let c = classify(&on(&ports.iter().map(|p| *p as u16).collect::<Vec<_>>()), &[]);
+            assert!(
+                matches!(c.class, NatClass::EasyInc | NatClass::EasyDec),
+                "{steps:?} is {:?}",
+                c.class
+            );
+            if c.near {
+                near += 1;
+                assert_eq!(c.class, NatClass::EasyInc);
+            } else {
+                easy += 1;
+            }
+        }
+        assert_eq!(easy + near, FIELD_STEPS.len());
+        assert!(near > 30, "most of them are only near: {near} of {}", FIELD_STEPS.len());
     }
 
     #[test]

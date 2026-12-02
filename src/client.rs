@@ -247,6 +247,13 @@ fn webrtc_ice_monitor_state(state: &str) -> crate::channel_monitor::ChannelState
 const WEBRTC_EARLY_RELEASE_MS: u64 = 1000;
 const WEBRTC_WINDOW_EXTENSION_MS: u64 = 800;
 type WebrtcProgressProbe<'a> = Box<dyn Fn() -> (bool, bool) + Send + Sync + 'a>;
+/// Fork: whether the symmetric punch leg has its target's answer and is still going.
+type SymProbe<'a> = Box<dyn Fn() -> bool + Send + Sync + 'a>;
+/// Fork: how long past the normal hold a relay result is held back for a symmetric punch leg
+/// that has its answer in. After this the relay goes whether the leg is done or not.
+const SYM_HOLD_EXTRA_MS: u64 = 1200;
+/// How often a relay held for the symmetric leg looks whether the leg is still going.
+const SYM_HOLD_POLL_MS: u64 = 50;
 
 fn webrtc_progress_probe(stream: WebRTCStream) -> WebrtcProgressProbe<'static> {
     Box::new(move || (stream.ice_ever_connected(), stream.is_connected()))
@@ -285,7 +292,7 @@ async fn race_transports_prefer_webrtc<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
 ) -> ResultType<T> {
-    race_transports_prefer_webrtc_with_probe(webrtc_fut, others, window_ms, is_p2p, None).await
+    race_transports_prefer_webrtc_with_probe(webrtc_fut, others, window_ms, is_p2p, None, None).await
 }
 
 async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
@@ -294,6 +301,7 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
     progress: Option<WebrtcProgressProbe<'a>>,
+    sym_active: Option<SymProbe<'a>>,
 ) -> ResultType<T> {
     let mut webrtc_fut = Some(webrtc_fut);
     let mut others_fut = Some(select_ok(others));
@@ -310,6 +318,8 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
     };
     let mut early_checkpoint = first_checkpoint_ms < window_ms;
     let mut extension_used = false;
+    // the latest a relay is held for the symmetric leg, set when it first is
+    let mut sym_cap: Option<Instant> = None;
     let mut base_deadline = Instant::now();
     loop {
         tokio::select! {
@@ -410,12 +420,27 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
             }
             _ = &mut window, if window_started => {
                 let current = progress.as_ref().map(|probe| probe());
-                match relay_window_decision(
+                let decision = relay_window_decision(
                     current,
                     early_checkpoint,
                     extension_used,
                     webrtc_fut.is_some(),
-                ) {
+                );
+                // Fork: a relay that would go now is held for the symmetric leg while it has its
+                // answer in and rounds to run, up to `SYM_HOLD_EXTRA_MS` past the normal hold.
+                // The leg ending (a win returns above; a failure leaves it inactive) ends it.
+                let cap = *sym_cap.get_or_insert(base_deadline + Duration::from_millis(SYM_HOLD_EXTRA_MS));
+                if decision == RelayWindowDecision::Release
+                    && held.is_some()
+                    && Instant::now() < cap
+                    && sym_active.as_ref().map_or(false, |active| active())
+                {
+                    window.as_mut().reset(
+                        (Instant::now() + Duration::from_millis(SYM_HOLD_POLL_MS)).min(cap),
+                    );
+                    continue;
+                }
+                match decision {
                     RelayWindowDecision::Extend => {
                         extension_used = true;
                         let deadline =
@@ -572,6 +597,7 @@ async fn race_legs<'a, T: 'a>(
     window_ms: u64,
     is_p2p: impl Fn(&T) -> bool,
     progress: Option<WebrtcProgressProbe<'a>>,
+    sym_active: Option<SymProbe<'a>>,
 ) -> ResultType<T> {
     let preferred_err = Arc::new(Mutex::new(None::<String>));
     let tcp_err = Arc::new(Mutex::new(None::<String>));
@@ -615,6 +641,7 @@ async fn race_legs<'a, T: 'a>(
             window_ms,
             |(conn, preferred_finished)| *preferred_finished || is_p2p(conn),
             progress,
+            sym_active,
         )
         .await
         .map(|(conn, _)| conn)
@@ -950,18 +977,28 @@ impl Client {
         };
         // Fork: the symmetric punch leg: the UDP slot's when the classic leg left it empty (this
         // end a symmetric NAT), else beside it (this end a cone NAT, the target a symmetric one).
+        let sym_progress = Arc::new(crate::sym_punch::leg::Progress::default());
         let sym_leg = plan.sym_leg.then(|| {
             let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
             let (interface, rs, servers) =
                 (interface.clone(), rendezvous_server.clone(), servers.clone());
+            let progress = sym_progress.clone();
             Self::tag_leg("sym", async move {
                 use crate::sym_punch::{leg, plan};
+                // however the leg ends, a relay held back for it is let go
+                struct Finish(Arc<leg::Progress>);
+                impl Drop for Finish {
+                    fn drop(&mut self) {
+                        self.0.finish();
+                    }
+                }
+                let _finish = Finish(progress.clone());
                 let lch = interface.get_lch();
                 let started = Instant::now();
                 let budget = plan::SYM_LEG_OVERALL_MS + Self::SYM_POST_HIT_MS;
                 let res = match hbb_common::timeout(
                     budget,
-                    Self::sym_leg(&peer, &key, &token, conn_type, interface, rs, servers),
+                    Self::sym_leg(&peer, &key, &token, conn_type, interface, rs, servers, progress),
                 )
                 .await
                 {
@@ -1100,6 +1137,10 @@ impl Client {
             Self::relay_fallback_delay_ms(),
             |result| result.0 .1,
             webrtc_progress,
+            plan.sym_leg.then(|| {
+                let progress = sym_progress.clone();
+                Box::new(move || progress.active()) as SymProbe<'static>
+            }),
         )
         .await;
         res
@@ -1856,6 +1897,7 @@ impl Client {
                                     Self::relay_fallback_delay_ms(),
                                     |result| result.3,
                                     Some(progress),
+                                    None,
                                 )
                                 .await
                             }
@@ -2121,6 +2163,7 @@ impl Client {
         interface: impl Interface,
         mut rendezvous_server: String,
         servers: Vec<String>,
+        progress: Arc<crate::sym_punch::leg::Progress>,
     ) -> ResultType<(
         (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
         (i32, String),
@@ -2220,6 +2263,7 @@ impl Client {
                         socket: socket_udp,
                         deadline: overall,
                         public_only: true,
+                        progress: Some(progress),
                     },
                 )
                 .await?
@@ -2239,6 +2283,8 @@ impl Client {
                         overall,
                         servers: Vec::new(),
                         stun: None,
+                        near: class.near,
+                        progress: Some(progress),
                     },
                 )
                 .await?
@@ -2470,6 +2516,7 @@ impl Client {
                         .and_then(|guard| guard.stream())
                         .cloned()
                         .map(webrtc_progress_probe),
+                    None,
                 )
                 .await
             }
@@ -6993,6 +7040,7 @@ mod race_legs_tests {
             60_000,
             |_| false,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -7008,6 +7056,7 @@ mod race_legs_tests {
             Some(err_after(100, "no UDP socket")),
             60_000,
             |_| false,
+            None,
             None,
         )
         .await
@@ -7026,6 +7075,7 @@ mod race_legs_tests {
             60_000,
             |_| false,
             None,
+            None,
         )
         .await
         .unwrap_err();
@@ -7042,6 +7092,7 @@ mod race_legs_tests {
             Some(err_after(5, "udp")),
             60_000,
             |r| *r == "tcp",
+            None,
             None,
         )
         .await
@@ -7093,7 +7144,8 @@ mod udp_nat_memory_tests {
 mod webrtc_race_tests {
     use super::{
         race_legs, race_transports_prefer_webrtc, race_transports_prefer_webrtc_with_probe,
-        request_allows_tcp_punch, ws_lan_direct_leg, ws_lan_response_leg, WebrtcProgressProbe,
+        request_allows_tcp_punch, ws_lan_direct_leg, ws_lan_response_leg, SymProbe,
+        WebrtcProgressProbe,
     };
     use hbb_common::{
         anyhow::anyhow,
@@ -7150,6 +7202,44 @@ mod webrtc_race_tests {
                 window_ms,
                 |tag| *tag == "webrtc",
                 progress,
+            None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(got, expected, "{name}");
+            assert_eq!(started.elapsed(), Duration::from_millis(elapsed_ms), "{name}");
+        }
+    }
+
+    // A relay that is ready is held 500 ms (from 100 ms) for a direct leg; the symmetric leg, once
+    // it has its answer in, gets up to 1.2 s more, and the relay goes the moment it is over.
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_is_held_for_a_symmetric_leg_that_has_its_answer() {
+        type Case = (&'static str, u64, bool, u64, &'static str, u64);
+        for (name, active_ms, sym_ok, sym_ms, expected, elapsed_ms) in [
+            // (name, answer-in until, the leg wins, its end, outcome, when)
+            ("wins inside the extra hold", u64::MAX, true, 1500, "direct", 1500),
+            ("outlasts the extra hold", u64::MAX, true, 3000, "relay", 1800),
+            ("no answer: the normal hold only", 0, true, 3000, "relay", 600),
+            ("fails with the answer in", 800, false, 800, "relay", 800),
+            ("wins before the normal hold ends", u64::MAX, true, 400, "direct", 400),
+        ] as [Case; 5]
+        {
+            let started = Instant::now();
+            let sym_leg = if sym_ok {
+                ok_after(sym_ms, "direct")
+            } else {
+                err_after(sym_ms, "sym leg failed")
+            };
+            let active = Box::new(move || started.elapsed() < Duration::from_millis(active_ms))
+                as SymProbe<'static>;
+            let got = race_transports_prefer_webrtc_with_probe(
+                ok_after(60_000, "webrtc"),
+                vec![ok_after(100, "relay"), sym_leg],
+                500,
+                |tag| *tag == "webrtc" || *tag == "direct",
+                None,
+                Some(active),
             )
             .await
             .unwrap();
@@ -7171,6 +7261,7 @@ mod webrtc_race_tests {
                 2500,
                 |tag| *tag == "webrtc",
                 Some(Box::new(|| (false, false))),
+            None,
             )
             .boxed();
             let got = race_legs(
@@ -7181,6 +7272,7 @@ mod webrtc_race_tests {
                 2500,
                 |tag| *tag == "webrtc",
                 Some(Box::new(|| (false, false))),
+            None,
             )
             .await
             .unwrap();

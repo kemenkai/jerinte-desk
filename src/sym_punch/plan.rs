@@ -133,8 +133,9 @@ pub async fn measure_and_cache() -> Classification {
     let c = super::classify::classify(&samples, &[]);
     NAT_CACHE.put(c.clone(), Instant::now());
     hbb_common::log::info!(
-        "sym punch: NAT class {:?} from {} of {} STUN answers in {:?}, port steps {:?}, ip varies: {}",
+        "sym punch: NAT class {:?}{} from {} of {} STUN answers in {:?}, port steps {:?}, ip varies: {}",
         c.class,
+        if c.near { " (near: two-sided window)" } else { "" },
         samples.len(),
         servers.len(),
         started.elapsed(),
@@ -217,8 +218,9 @@ pub async fn ensure_measured(max: Duration) -> Option<Classification> {
     NAT_CACHE.get(Instant::now(), None)
 }
 
-/// How long a connection's start waits for a measurement that is running.
-pub const START_WAIT: Duration = Duration::from_millis(600);
+/// How long a connection's start waits for a measurement that is running (a burst takes
+/// 0.7-0.9 s: the window it waits for the silent servers).
+pub const START_WAIT: Duration = Duration::from_millis(1000);
 
 /// What a connection does first when the option is on: make sure the loop that keeps the cache
 /// full runs, and wait for the measurement in progress (at most `START_WAIT`) if there is no
@@ -247,6 +249,16 @@ pub fn network_changed() {
     NAT_CACHE.invalidate();
     ensure_loop();
     REMEASURE.notify_one();
+}
+
+/// The option `sym-punch` was set (at runtime, from the settings): once the setting has reached
+/// the config (the service writes it, this process reads it back) the class is measured at once,
+/// not by the first connection. Starts nothing when it was switched off.
+pub fn option_changed() {
+    let _ = std::thread::Builder::new().name("sym-opt".to_owned()).spawn(|| {
+        std::thread::sleep(Duration::from_secs(1));
+        network_changed();
+    });
 }
 
 /// The loop that keeps the cache full: a measurement now, another before the cache runs out or
@@ -385,7 +397,14 @@ pub fn log_decision(d: &LegDecision) {
     }
     let class = NAT_CACHE
         .get(Instant::now(), None)
-        .map(|c| format!("{:?}{}", c.class, if c.ip_varies { " (exit IP varies)" } else { "" }));
+        .map(|c| {
+            format!(
+                "{:?}{}{}",
+                c.class,
+                if c.near { " (near)" } else { "" },
+                if c.ip_varies { " (exit IP varies)" } else { "" }
+            )
+        });
     hbb_common::log::info!(
         "sym punch: own class {}, leg {}",
         class.as_deref().unwrap_or("not measured yet"),
@@ -554,6 +573,7 @@ mod tests {
             exit_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
             jumps: vec![],
             extra_gaps: vec![],
+            near: false,
         }
     }
 

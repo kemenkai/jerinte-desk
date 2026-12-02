@@ -284,6 +284,9 @@ fn cfg() -> SymPunchConfig {
     }
 }
 
+/// When each target-side answer connection was begun (the tests run one at a time on it).
+static CONNECT_STARTED: Mutex<Vec<std::time::Instant>> = Mutex::new(Vec::new());
+
 struct Run {
     leg: hbb_common::ResultType<leg::LegHit>,
     served: hbb_common::ResultType<target::Served>,
@@ -296,7 +299,8 @@ struct Run {
 async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
     run_timed(
         answer,
-        s_wrong_stun,
+        sequential_stun(s_wrong_stun),
+        false,
         Duration::ZERO,
         Duration::from_millis(5000),
         Duration::from_millis(2400),
@@ -308,7 +312,8 @@ async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
 /// target's session `session`.
 async fn run_timed(
     answer: Answer,
-    s_wrong_stun: &'static [usize],
+    s_stun: StunQuery,
+    near: bool,
     target_stun: Duration,
     overall: Duration,
     session: Duration,
@@ -334,20 +339,21 @@ async fn run_timed(
             stun_budget: Duration::from_secs(3),
             ..Default::default()
         };
-        let served = target::serve(&hole, controller, env, |answer| async move {
+        let connect = async move {
+            CONNECT_STARTED.lock().unwrap().push(std::time::Instant::now());
+            Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?))
+        };
+        let served = target::serve(&hole, controller, env, connect, |answer, mut conn| async move {
             let sent = crate::rendezvous_mediator::sym_answer_sent(
                 &ph,
                 String::new(),
                 NatType::ASYMMETRIC,
                 &answer,
             );
-            let mut conn = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?);
             let mut msg = RendezvousMessage::new();
             msg.set_punch_hole_sent(sent);
             conn.send(&msg).await?;
-            // the connection stays until the answer is read, as the real one would
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            Ok(())
+            Ok(conn)
         })
         .await;
         (served, hbbs.state)
@@ -380,7 +386,9 @@ async fn run_timed(
             cfg: cfg(),
             overall,
             servers: Vec::new(),
-            stun: Some(sequential_stun(s_wrong_stun)),
+            stun: Some(s_stun),
+            near,
+            progress: None,
         },
     )
     .await;
@@ -517,10 +525,10 @@ struct RunReverse {
 /// One cone controller and one easy symmetric target against the stand-in. `s_wrong_stun` are
 /// the target's STUN calls (1-based) that answer a wrong port.
 async fn run_reverse(answer: Answer, s_wrong_stun: &'static [usize]) -> RunReverse {
-    run_reverse_with(answer, sequential_stun(s_wrong_stun)).await
+    run_reverse_with(answer, sequential_stun(s_wrong_stun), false).await
 }
 
-async fn run_reverse_with(answer: Answer, s_stun: StunQuery) -> RunReverse {
+async fn run_reverse_with(answer: Answer, s_stun: StunQuery, near: bool) -> RunReverse {
     let mut hbbs = fake_hbbs(answer).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -543,6 +551,7 @@ async fn run_reverse_with(answer: Answer, s_stun: StunQuery) -> RunReverse {
             &hole,
             controller,
             NatClass::EasyInc,
+            near,
             env,
             quote,
             move |port| {
@@ -594,6 +603,7 @@ async fn run_reverse_with(answer: Answer, s_stun: StunQuery) -> RunReverse {
             socket: spray,
             deadline: Duration::from_millis(2400),
             public_only: false,
+            progress: None,
         },
     )
     .await;
@@ -701,7 +711,7 @@ async fn a_cone_controllers_answer_without_the_field_is_an_old_target() {
 #[tokio::test]
 async fn a_slow_stun_round_makes_the_cone_controller_spray_32_ports() {
     use crate::sym_punch::t_side::plan_hint;
-    let r = run_reverse_with(Answer::Vouch, slow_first_stun(Duration::from_millis(380))).await;
+    let r = run_reverse_with(Answer::Vouch, slow_first_stun(Duration::from_millis(380)), false).await;
     let hit = r.leg.expect("the leg hits");
     let served = r.served.expect("the target is hit");
     let texts = r.state.lock().unwrap().target_hint_texts.clone();
@@ -724,7 +734,8 @@ async fn the_punch_budget_is_counted_from_the_answer_not_from_the_start() {
     // start (0.6 s left) could not give; round 1 wins, round 2 needs the second STUN.
     let r = run_timed(
         Answer::Vouch,
-        &[1],
+        sequential_stun(&[1]),
+        false,
         Duration::from_millis(1800),
         Duration::from_millis(5000),
         Duration::from_millis(5500),
@@ -739,7 +750,8 @@ async fn the_punch_budget_is_counted_from_the_answer_not_from_the_start() {
 async fn an_answer_past_the_overall_limit_ends_the_leg() {
     let r = run_timed(
         Answer::Vouch,
-        &[],
+        sequential_stun(&[]),
+        false,
         Duration::from_millis(1500),
         Duration::from_millis(1000),
         Duration::from_millis(2000),
@@ -754,7 +766,8 @@ async fn an_answer_that_leaves_less_than_a_round_ends_the_leg_at_once() {
     // answers at ~1.0 s of a 1.1 s leg: 0.1 s is not a round
     let r = run_timed(
         Answer::Vouch,
-        &[],
+        sequential_stun(&[]),
+        false,
         Duration::from_millis(1000),
         Duration::from_millis(1100),
         Duration::from_millis(2000),
@@ -762,4 +775,70 @@ async fn an_answer_that_leaves_less_than_a_round_ends_the_leg_at_once() {
     .await;
     let err = r.leg.err().expect("too late for a round");
     assert_eq!(err.to_string(), detail::DEADLINE);
+}
+
+/// STUN stand-in for an exit whose neighbouring mappings are a few ports apart in no one
+/// direction: the STUN socket's mapping is `below` ports under the probing sockets'.
+fn scattered_stun(below: u16) -> StunQuery {
+    Arc::new(move |socket, _| {
+        Box::pin(async move {
+            Ok(SocketAddr::from(([127, 0, 0, 1], socket.local_addr()?.port() - below)))
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_near_exit_is_hit_by_a_hint_moved_up_and_missed_without_it() {
+    // P is 3 below the last probing socket's port: a hint at P sprays P-16..P-1, which stops
+    // short of it; moved up by half the window it covers both sides of P.
+    let hit = run_timed(
+        Answer::Vouch,
+        scattered_stun(3),
+        true,
+        Duration::ZERO,
+        Duration::from_millis(5000),
+        Duration::from_millis(2400),
+    )
+    .await;
+    hit.leg.expect("the near leg hits");
+    hit.served.expect("the target is hit");
+    let missed = run_timed(
+        Answer::Vouch,
+        scattered_stun(3),
+        false,
+        Duration::ZERO,
+        Duration::from_millis(5000),
+        Duration::from_millis(2400),
+    )
+    .await;
+    assert!(missed.leg.is_err(), "the same exit is a miss for the easy hint");
+}
+
+#[tokio::test]
+async fn the_target_opens_its_answer_connection_beside_its_stun_step() {
+    CONNECT_STARTED.lock().unwrap().clear();
+    let begun = std::time::Instant::now();
+    // STUN takes 0.6 s; the connection must not wait for it
+    let r = run_timed(
+        Answer::Vouch,
+        sequential_stun(&[]),
+        false,
+        Duration::from_millis(600),
+        Duration::from_millis(5000),
+        Duration::from_millis(5500),
+    )
+    .await;
+    r.leg.expect("the leg hits");
+    let started = CONNECT_STARTED.lock().unwrap().first().copied().expect("connected");
+    assert!(
+        started.duration_since(begun) < Duration::from_millis(400),
+        "begun {:?} into a 0.6 s STUN step",
+        started.duration_since(begun)
+    );
+}
+
+#[tokio::test]
+async fn a_near_exit_is_hit_in_the_reverse_direction_too() {
+    let r = run_reverse_with(Answer::Vouch, scattered_stun(3), true).await;
+    r.leg.expect("the cone controller is hit");
 }
