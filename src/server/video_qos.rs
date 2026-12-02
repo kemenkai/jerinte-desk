@@ -342,6 +342,7 @@ pub struct VideoQoS {
     ratio_at_rates: f32, // the ratio asked for when a video loop's last second ended
     steady_seconds: u8,  // for how many such seconds the ratio has not moved
     restart: capacity::Restart,
+    pub(super) window_signal: Option<(Instant, f32)>, // fork: when the window and the ACKs last said the path carries so much
     #[cfg(test)]
     test_now: Option<Instant>,
 }
@@ -365,6 +366,7 @@ impl Default for VideoQoS {
             ratio_at_rates: 0.0,
             steady_seconds: 0,
             restart: Default::default(),
+            window_signal: None,
             #[cfg(test)]
             test_now: None,
         }

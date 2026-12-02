@@ -196,6 +196,8 @@ const CLOSING_IN_APART: Duration = Duration::from_secs(2);
 /// The seconds of the video loop that are kept.
 const RATE_SECONDS: usize = 3;
 
+/// How long the window signal counts as confirmation for an encoder that restarts to change.
+const WINDOW_SIGNAL_FRESH: Duration = Duration::from_millis(1500);
 /// An encoder that takes a new bitrate only by being created again is created again no sooner
 /// than this after the last time. Each time the picture stops for a tenth of a second (measured
 /// with VAAPI: 100 and 106 ms from the request to the new encoder) and a key frame goes out.
@@ -1604,14 +1606,19 @@ impl VideoQoS {
             let checks = display.window_limited_checks;
             (limited, Some((display.window_frames.len(), blocked, waited, checks)))
         });
+        // An encoder that takes a bitrate only by being created again has no direct cut: the
+        // signal is handed to `restart_only_step`, which reads it within `WINDOW_SIGNAL_FRESH`.
+        let signal = self.note_window_signal(limited, delivered_kbps);
         // Once a second, while the window is in play: every input of the direct cut, so a field
         // log shows which one held it back.
         if let Some((frames, blocked, waited, checks)) =
             window.filter(|&(_, blocked, waited, _)| delivered_kbps.is_some() || blocked > 0 || waited > 0)
         {
             log::info!(
-                "[WIN-QOS] {video_service_name}: frames {frames} blocked {blocked} waited {waited} ms checks {checks} limited {limited} vbr {} delivered {:?} kbps nominal {} kbps draining {}",
+                "[WIN-QOS] {video_service_name}: frames {frames} blocked {blocked} waited {waited} ms checks {checks} limited {limited} vbr {} restart_only {} signal {} delivered {:?} kbps nominal {} kbps draining {}",
                 self.in_vbr_state(),
+                self.restart_only(),
+                signal,
                 delivered_kbps.map(|rate| rate as u32),
                 self.bitrate(),
                 self.capacity.draining(now),
@@ -1619,6 +1626,45 @@ impl VideoQoS {
         }
         self.cut_on_window(video_service_name, limited, delivered_kbps);
         self.keep_under_limits();
+    }
+
+    /// The window blocked and the ACKs carried `delivered_kbps` of the `nominal` asked: what the
+    /// path carries, as evidence of a confirmed cut.
+    fn window_evidence(&self, delivered_kbps: f32, nominal: u32) -> Evidence {
+        Evidence {
+            delivered_kbps: delivered_kbps as u32,
+            sent_kbps: nominal,
+            fell_short: true,
+            shrinking: false,
+            fell_short_at: None,
+            queue_stood: true,
+            nominal_kbps: nominal,
+            overshoot: self.overshoot(),
+            held_up: 1.0,
+            queue_ms: 0,
+            confirmed: true,
+            measured: (delivered_kbps as u64 * 125, Duration::from_secs(1)),
+        }
+    }
+
+    /// The window signal, the rule of `cut_on_window`: limited, and the ACKs carry less than
+    /// four fifths of the nominal. Kept for the restart-only path while it holds, dropped when
+    /// it does not. `true` when taken.
+    fn note_window_signal(&mut self, limited: bool, delivered_kbps: Option<f32>) -> bool {
+        let nominal = self.bitrate();
+        let signal = (limited && !self.in_vbr_state() && self.restart_only() && nominal > 0)
+            .then_some(delivered_kbps)
+            .flatten()
+            .filter(|rate| rate.is_finite() && *rate > 0.0 && *rate < nominal as f32 * 0.8);
+        let taken = signal.is_some();
+        self.window_signal = signal.map(|rate| (self.now(), rate));
+        taken
+    }
+
+    /// The fresh window signal: what the ACKs carried.
+    pub(super) fn fresh_window_signal(&self) -> Option<f32> {
+        let (at, rate) = self.window_signal?;
+        (self.now().saturating_duration_since(at) <= WINDOW_SIGNAL_FRESH).then_some(rate)
     }
 
     fn cut_on_window(
@@ -1650,20 +1696,7 @@ impl VideoQoS {
         if self.capacity.draining(now) {
             return;
         }
-        let evidence = Evidence {
-            delivered_kbps: delivered_kbps as u32,
-            sent_kbps: nominal,
-            fell_short: true,
-            shrinking: false,
-            fell_short_at: None,
-            queue_stood: true,
-            nominal_kbps: nominal,
-            overshoot: self.overshoot(),
-            held_up: 1.0,
-            queue_ms: 0,
-            confirmed: true,
-            measured: (delivered_kbps as u64 * 125, Duration::from_secs(1)),
-        };
+        let evidence = self.window_evidence(delivered_kbps, nominal);
         if !self.capacity.cut(&evidence, now) {
             return;
         }
@@ -1778,12 +1811,17 @@ impl VideoQoS {
             .last
             .map(|last| now.saturating_duration_since(last));
         let apart = since_restart.map_or(true, |since| since >= RESTARTS_APART);
-        let confirmed = self
-            .users
-            .values()
-            .any(|user| user.delay.needs_bitrate_reduction())
+        // The in-flight window holds the queue short, so the delay and the deliveries may never
+        // confirm what the ACKs say: the path carries less than is asked.
+        let window = self.fresh_window_signal();
+        let confirmed = window.is_some()
+            || self
+                .users
+                .values()
+                .any(|user| user.delay.needs_bitrate_reduction())
             || self.confirmed_by_deliveries();
-        if confirmed && apart && self.restart_down(most, now) {
+        let evidence = window.map(|rate| self.window_evidence(rate, self.bitrate()));
+        if confirmed && apart && self.restart_down(most, now, evidence) {
             return;
         }
         // The stream may run at more frames than the encoder was created for: it puts out more
@@ -1849,6 +1887,10 @@ impl VideoQoS {
             .users
             .values()
             .all(|user| user.delay.avg_delay() < DELAY_THRESHOLD_150MS);
+        // No way back up while the window holds the stream.
+        if self.displays.values().any(|display| display.window_blocked_period) {
+            return;
+        }
         if self.capacity.raised && apart && good {
             // The queue of the cut left faster than the path was taken to carry
             // (`Capacity::passed`): the encoder is created again for what it is known to carry
@@ -1924,14 +1966,14 @@ impl VideoQoS {
     /// deliveries say what the path carries and where the stream settles under it is lower than
     /// where it is by enough to be worth it, the encoder is created again for it, straight there.
     /// `true` when it is.
-    fn restart_down(&mut self, most: f32, now: Instant) -> bool {
-        let Some(evidence) = self.evidence() else {
+    fn restart_down(&mut self, most: f32, now: Instant, window: Option<Evidence>) -> bool {
+        let Some(evidence) = window.or_else(|| self.evidence()) else {
             return false;
         };
         // Looked at, and left as it was if nothing comes of it.
         let before = self.capacity.clone();
         if !self.capacity.cut(&evidence, now) {
-            return false;
+                return false;
         }
         // Where the encoder is, which is the ratio its bitrate belongs to.
         let from = self.bitrate_ratio;

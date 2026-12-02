@@ -1782,3 +1782,57 @@ fn ack_window_isolated_blocking_does_not_cut() {
     }
     assert_eq!(qos.ratio(), before);
 }
+
+/// The restart-only encoder of the field test: target 7.2 Mbps, 22 fps.
+fn restart_only_at_7_2_mbps() -> VideoQoS {
+    let mut qos = session(7200.0 / BASE_KBPS);
+    qos.set_support_changing_quality(DISPLAY, false);
+    qos.set_restartable(DISPLAY, true);
+    qos.set_encoder_hardware(DISPLAY, true, 60);
+    qos
+}
+
+/// A restart-only display (VAAPI) at 7.2 Mbps, as `alternating_second` drives it, with the
+/// once-a-second step of the controller after each second. Returns the seconds until a restart
+/// was asked for, and the ratio it asked for.
+fn restart_after_window(delivered_kbps: f32, blocked: impl Fn(u64) -> bool + Copy) -> Option<(f32, f32)> {
+    let mut qos = restart_only_at_7_2_mbps();
+    // The encoder has run for a while: no restart is held off for being created a moment ago.
+    qos.advance_ms(30_000);
+    let before = qos.ratio();
+    for second in 1..=5 {
+        alternating_second(&mut qos, 22, 40, blocked, delivered_kbps);
+        qos.update_display_data(DISPLAY, 22);
+        if qos.take_restart_request(DISPLAY) {
+            return Some((second as f32, qos.ratio() / before));
+        }
+    }
+    None
+}
+
+#[test]
+fn restart_only_encoder_is_restarted_lower_by_the_window_signal() {
+    // 22 fps, every other frame held up: the ACKs carry 3 of 7.2 Mbps.
+    let (seconds, ratio) = restart_after_window(3_000.0, |i| i % 2 == 0).expect("no restart");
+    eprintln!("SIM restart after {seconds} s, ratio x{ratio}");
+    assert!(seconds <= 3.0, "{seconds} s");
+    assert!(ratio < 0.7 && ratio > 0.2, "ratio factor {ratio}");
+}
+
+#[test]
+fn restart_only_encoder_is_not_restarted_when_the_acks_carry_the_target() {
+    assert_eq!(restart_after_window(7200.0 * 0.95, |i| i % 2 == 0), None);
+}
+
+#[test]
+fn restart_only_encoder_without_a_window_signal_is_as_before() {
+    // Never held up: nothing to say, with a fully good path.
+    assert_eq!(restart_after_window(3_000.0, |_| false), None);
+    // A signal that is stale is not taken: it expires after 1.5 s.
+    let mut qos = restart_only_at_7_2_mbps();
+    qos.window_signal = Some((qos.now(), 3_000.0));
+    qos.advance_ms(2000);
+    assert_eq!(qos.fresh_window_signal(), None);
+    qos.update_display_data(DISPLAY, 22);
+    assert!(!qos.take_restart_request(DISPLAY));
+}
