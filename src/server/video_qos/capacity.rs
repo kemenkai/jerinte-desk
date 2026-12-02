@@ -1597,7 +1597,26 @@ impl VideoQoS {
         }
         let now = self.now();
         let display = self.displays.get_mut(video_service_name);
-        let limited = display.map_or(false, |display| window_limited(display, now));
+        let (limited, window) = display.map_or((false, None), |display| {
+            let limited = window_limited(display, now);
+            let blocked = display.window_frames.iter().filter(|(_, b)| *b).count();
+            let waited: u64 = display.window_waits.iter().map(|(_, ms)| *ms).sum();
+            let checks = display.window_limited_checks;
+            (limited, Some((display.window_frames.len(), blocked, waited, checks)))
+        });
+        // Once a second, while the window is in play: every input of the direct cut, so a field
+        // log shows which one held it back.
+        if let Some((frames, blocked, waited, checks)) =
+            window.filter(|&(_, blocked, waited, _)| delivered_kbps.is_some() || blocked > 0 || waited > 0)
+        {
+            log::info!(
+                "[WIN-QOS] {video_service_name}: frames {frames} blocked {blocked} waited {waited} ms checks {checks} limited {limited} vbr {} delivered {:?} kbps nominal {} kbps draining {}",
+                self.in_vbr_state(),
+                delivered_kbps.map(|rate| rate as u32),
+                self.bitrate(),
+                self.capacity.draining(now),
+            );
+        }
         self.cut_on_window(video_service_name, limited, delivered_kbps);
         self.keep_under_limits();
     }
