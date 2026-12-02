@@ -741,7 +741,7 @@ mod tests {
 
     #[test]
     fn target_answers_truth_table() {
-        let hole = |class| wire::SymHole { class, window: 16, sockets: 3, tid: [0; 8], port: None };
+        let hole = |class| wire::SymHole { version: 1, class, window: 16, sockets: 3, tid: [0; 8], port: None };
         // (enabled, force_relay, proxy, my_cap) against a symmetric requester (needs a cone end)
         for on in [false, true] {
             for force in [false, true] {

@@ -1596,7 +1596,7 @@ impl RendezvousMediator {
             &hole,
             std::net::IpAddr::V4(controller),
             Default::default(),
-            sym_outgoing(host),
+            sym_outgoing(host, hole.version >= crate::sym_punch::wire::HOLE_VERSION_KEEP_OPEN, false),
             |answer| {
                 let mut msg_out = Message::new();
                 msg_out.set_punch_hole_sent(sym_answer_sent(&ph, relay_server, nat_type, &answer));
@@ -1671,7 +1671,7 @@ impl RendezvousMediator {
                 };
                 sym_answer_sent(&ph, relay_server.clone(), nat_type, &answer)
             },
-            sym_outgoing(host),
+            sym_outgoing(host, hole.version >= crate::sym_punch::wire::HOLE_VERSION_KEEP_OPEN, true),
         )
         .await?;
         let peer = served.peer;
@@ -2306,12 +2306,23 @@ fn take_sym_slot(source: std::net::IpAddr, now: Instant) -> Option<PunchSlot> {
 /// registration stream when it is registered over an encrypted one and heard from lately, else an
 /// encrypted connection of its own to the server, begun at once. Never the plain UDP channel: the
 /// answer names this end's mapping and the hints its ports.
-fn sym_outgoing(host: String) -> crate::sym_punch::registered::Outgoing {
-    crate::sym_punch::registered::Outgoing::new(async move {
-        let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
-        crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
-        Ok(socket)
-    })
+fn sym_outgoing(
+    host: String,
+    keeps_open: bool,
+    hints: bool,
+) -> crate::sym_punch::registered::Outgoing {
+    crate::sym_punch::registered::Outgoing::new(
+        move || {
+            let host = host.clone();
+            async move {
+                let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+                Ok(socket)
+            }
+        },
+        keeps_open,
+        hints,
+    )
 }
 
 /// The `PunchHoleSent` that answers `ph` with `answer`: the echoed `socket_addr` is the proof

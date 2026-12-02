@@ -206,7 +206,7 @@ where
             "sym punch: answering by {}",
             if out.is_registered() { "the registration stream" } else { "a connection of its own" }
         );
-        out.send(answer(answer_field)).await?;
+        out.send_answer(answer(answer_field)).await?;
         log::info!("sym punch: answer sent after {:?}", begun.elapsed());
         let mut params = Params::new(controller, tid, peer_class);
         // the engine gets what is left of the session, not the engine's own default
@@ -321,7 +321,7 @@ impl SWriter {
                 if !answered {
                     let mut msg = RendezvousMessage::new();
                     msg.set_punch_hole_sent(answer_for(h.port));
-                    if let Err(e) = conn.send(msg).await {
+                    if let Err(e) = conn.send_answer(msg).await {
                         log::debug!("sym punch: the answer could not be sent: {e}");
                         return;
                     }
@@ -344,7 +344,7 @@ impl SWriter {
                     .to_candidate(),
                     ..Default::default()
                 });
-                if conn.send(msg).await.is_err() {
+                if conn.send_hint(msg).await.is_err() {
                     return;
                 }
             }
@@ -612,7 +612,7 @@ mod tests {
     }
 
     fn hole(tid: u8) -> SymHole {
-        SymHole { class: wire::CLASS_EASY_INC, window: 16, sockets: 3, tid: [tid; 8], port: None }
+        SymHole { version: 1, class: wire::CLASS_EASY_INC, window: 16, sockets: 3, tid: [tid; 8], port: None }
     }
 
     fn never_stun() -> StunQuery {
@@ -631,7 +631,7 @@ mod tests {
             &hole(0x31),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             env,
-            Outgoing::with(std::future::pending::<ResultType<Stream>>(), false),
+            Outgoing::with(|| std::future::pending::<ResultType<Stream>>(), false, false, false),
             |_| RendezvousMessage::new(),
         )
         .await;
@@ -655,7 +655,7 @@ mod tests {
             &hole,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             env,
-            Outgoing::with(std::future::pending::<ResultType<Stream>>(), false),
+            Outgoing::with(|| std::future::pending::<ResultType<Stream>>(), false, false, false),
             |_| RendezvousMessage::new(),
         )
         .await;
@@ -682,7 +682,7 @@ mod tests {
             env,
             Bytes::new(),
             |port| PunchHoleSent { id: port.to_string(), ..Default::default() },
-            Outgoing::with(async { Err(anyhow!("no server")) }, false),
+            Outgoing::with(|| async { Err(anyhow!("no server")) }, false, false, true),
         )
         .await;
         assert!(r.is_err());

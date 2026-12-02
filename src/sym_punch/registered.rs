@@ -48,8 +48,21 @@ static GENERATION: AtomicU64 = AtomicU64::new(1);
 /// stream is gone), unless a newer registration has taken it.
 pub struct Registration(u64);
 
+/// When the loop last wrote a queued message on the stream.
+static LAST_WRITE: Mutex<Option<Instant>> = Mutex::new(None);
+/// A registration that ends within this of such a write is news: the message may be why.
+const SUSPICIOUS: Duration = Duration::from_secs(5);
+
 impl Drop for Registration {
     fn drop(&mut self) {
+        if let Some(at) = *LAST_WRITE.lock().unwrap() {
+            if at.elapsed() < SUSPICIOUS {
+                hbb_common::log::info!(
+                    "sym punch: the registration stream ended {:?} after a queued message was written on it",
+                    at.elapsed()
+                );
+            }
+        }
         let mut slot = SLOT.lock().unwrap();
         if slot.as_ref().map_or(false, |s| s.generation == self.0) {
             *slot = None;
@@ -94,82 +107,147 @@ pub fn try_send(msg: RendezvousMessage) -> bool {
 }
 
 type Connect = Pin<Box<dyn Future<Output = ResultType<Stream>> + Send>>;
+type Factory = Box<dyn Fn() -> Connect + Send + Sync>;
 
-enum Own {
-    /// Not made (the registration stream is used, `connect` kept for a failure of it).
-    Waiting(Connect),
-    /// Being made, since the session began.
+/// A connection of the session's own: not made, being made (since the session began), or up.
+enum Lane {
+    Idle,
     Making(JoinHandle<ResultType<Stream>>),
     Up(Stream),
-    /// Registered mode, nothing of our own.
-    None,
 }
 
-/// A session's way out. With the registration stream available it is that, and the connection
-/// of its own is made only if a message cannot go on it; without, the connection is begun at
-/// once, beside the session's other work, and ready by the time the first message is.
-pub struct Outgoing {
-    own: Own,
-    registered: bool,
-}
-
-impl Outgoing {
-    pub fn new(connect: impl Future<Output = ResultType<Stream>> + Send + 'static) -> Self {
-        Self::with(connect, available())
+impl Lane {
+    fn begin(&mut self, factory: &Factory) {
+        if matches!(self, Lane::Idle) {
+            *self = Lane::Making(tokio::spawn(factory()));
+        }
     }
 
-    /// `new` with the registration stream's availability given (for a test).
-    pub fn with(
-        connect: impl Future<Output = ResultType<Stream>> + Send + 'static,
-        registered: bool,
-    ) -> Self {
-        let own = if registered {
-            Own::Waiting(Box::pin(connect))
-        } else {
-            Own::Making(tokio::spawn(connect))
-        };
-        Self { own, registered }
-    }
-
-    /// Whether messages go by the registration stream now.
-    pub fn is_registered(&self) -> bool {
-        self.registered && !matches!(self.own, Own::Up(_) | Own::Making(_))
-    }
-
-    async fn stream(&mut self) -> ResultType<&mut Stream> {
-        match std::mem::replace(&mut self.own, Own::None) {
-            Own::Making(handle) => {
+    /// The stream, made now if it was not begun.
+    async fn stream(&mut self, factory: &Factory) -> ResultType<&mut Stream> {
+        match std::mem::replace(self, Lane::Idle) {
+            Lane::Making(handle) => {
                 let stream = handle
                     .await
                     .map_err(|e| anyhow!("the connection for the symmetric punch: {e}"))??;
-                self.own = Own::Up(stream);
+                *self = Lane::Up(stream);
             }
-            Own::Waiting(connect) => self.own = Own::Up(connect.await?),
-            other => self.own = other,
+            Lane::Idle => *self = Lane::Up(factory().await?),
+            up => *self = up,
         }
-        match &mut self.own {
-            Own::Up(stream) => Ok(stream),
+        match self {
+            Lane::Up(stream) => Ok(stream),
             _ => bail!("no connection for the symmetric punch"),
         }
     }
+}
 
-    /// Send `msg`: by the registration stream if that is the way and it takes it, else on the
-    /// connection of our own (made now if it was not).
-    pub async fn send(&mut self, msg: RendezvousMessage) -> ResultType<()> {
-        if self.is_registered() {
+/// A session's way out for its two kinds of message, which a server treats differently:
+///
+/// * the answer (`PunchHoleSent`) goes on the registration stream only if the server keeps that
+///   stream open after it (`keeps_open`, a server whose `PunchHole` field is version 2; an older
+///   one closes the connection an answer came on, a registration stream included); else on a
+///   connection of the session's own, begun at once beside the session's other work;
+/// * the hints of the S role (`IceCandidate`, which no server closes over) go on the registration
+///   stream whatever the server, else on the answer's connection if the server keeps it open
+///   after the answer, else on a second connection of their own: an older server has closed the
+///   answer's.
+///
+/// A message the registration stream does not take (no stream, stale, queue full) goes on a
+/// connection of the session's own, made then if it was not.
+pub struct Outgoing {
+    factory: Factory,
+    keeps_open: bool,
+    answer_registered: bool,
+    hints_registered: bool,
+    answer: Lane,
+    hints: Lane,
+}
+
+impl Outgoing {
+    /// `hints`: the session sends hints (the S role). `keeps_open`: the server's `PunchHole`
+    /// field was version 2 or later.
+    pub fn new<F>(
+        connect: impl Fn() -> F + Send + Sync + 'static,
+        keeps_open: bool,
+        hints: bool,
+    ) -> Self
+    where
+        F: Future<Output = ResultType<Stream>> + Send + 'static,
+    {
+        Self::with(connect, available(), keeps_open, hints)
+    }
+
+    /// `new` with the registration stream's availability given (for a test).
+    pub fn with<F>(
+        connect: impl Fn() -> F + Send + Sync + 'static,
+        registered: bool,
+        keeps_open: bool,
+        hints: bool,
+    ) -> Self
+    where
+        F: Future<Output = ResultType<Stream>> + Send + 'static,
+    {
+        let factory: Factory = Box::new(move || Box::pin(connect()));
+        let answer_registered = registered && keeps_open;
+        let hints_registered = registered && hints;
+        let mut answer = Lane::Idle;
+        let mut hints_lane = Lane::Idle;
+        if !answer_registered {
+            answer.begin(&factory);
+        }
+        // an older server has closed the answer's connection by the time the first hint is
+        // written: its hints need one of their own
+        if hints && !hints_registered && !keeps_open {
+            hints_lane.begin(&factory);
+        }
+        Self {
+            factory,
+            keeps_open,
+            answer_registered,
+            hints_registered,
+            answer,
+            hints: hints_lane,
+        }
+    }
+
+    /// Whether the answer goes by the registration stream.
+    pub fn is_registered(&self) -> bool {
+        self.answer_registered
+    }
+
+    pub async fn send_answer(&mut self, msg: RendezvousMessage) -> ResultType<()> {
+        if self.answer_registered {
             if try_send(msg.clone()) {
                 return Ok(());
             }
-            hbb_common::log::info!("sym punch: the registration stream took no message, a connection of its own");
+            self.answer_registered = false;
+            hbb_common::log::info!(
+                "sym punch: the registration stream took no answer, a connection of its own"
+            );
         }
-        self.stream().await?.send(&msg).await
+        self.answer.stream(&self.factory).await?.send(&msg).await
     }
 
-    /// Resolves when the connection of our own is closed by the other end or fails; pending for
-    /// as long as there is none.
+    pub async fn send_hint(&mut self, msg: RendezvousMessage) -> ResultType<()> {
+        if self.hints_registered {
+            if try_send(msg.clone()) {
+                return Ok(());
+            }
+            self.hints_registered = false;
+            hbb_common::log::info!(
+                "sym punch: the registration stream took no hint, a connection of its own"
+            );
+        }
+        let lane = if self.keeps_open { &mut self.answer } else { &mut self.hints };
+        lane.stream(&self.factory).await?.send(&msg).await
+    }
+
+    /// Resolves when the answer's connection is closed by the other end or fails; pending for
+    /// as long as there is none up.
     pub async fn closed(&mut self) {
-        match &mut self.own {
-            Own::Up(stream) => loop {
+        match &mut self.answer {
+            Lane::Up(stream) => loop {
                 match stream.next().await {
                     None | Some(Err(_)) => return,
                     // whatever the server writes on it is of no use here
@@ -183,15 +261,19 @@ impl Outgoing {
 
 impl Drop for Outgoing {
     fn drop(&mut self) {
-        if let Own::Making(handle) = &self.own {
-            handle.abort();
+        for lane in [&self.answer, &self.hints] {
+            if let Lane::Making(handle) = lane {
+                handle.abort();
+            }
         }
     }
 }
 
 /// What the registration loop does with a message from the queue: write it on the stream.
 pub async fn forward_queued(stream: &mut Stream, msg: RendezvousMessage) -> ResultType<()> {
-    stream.send(&msg).await
+    stream.send(&msg).await?;
+    *LAST_WRITE.lock().unwrap() = Some(Instant::now());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -249,61 +331,113 @@ mod tests {
         assert_eq!(id_of(&seen.recv().await.unwrap()), "queued");
     }
 
+    fn dialer(
+        addr: std::net::SocketAddr,
+        count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl Fn() -> std::pin::Pin<Box<dyn Future<Output = ResultType<Stream>> + Send>> + Send + Sync
+    {
+        move || {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(dial(addr))
+        }
+    }
+
+    fn counter() -> std::sync::Arc<std::sync::atomic::AtomicUsize> {
+        Default::default()
+    }
+
     #[tokio::test]
-    async fn a_registered_stream_takes_the_message_and_no_connection_is_made() {
+    async fn a_registered_stream_takes_the_answer_of_a_newer_server_and_no_connection_is_made() {
         let _turn = TEST_LOCK.lock().await;
         let (addr, mut seen) = listener().await;
         let (tx, mut queue) = mpsc::channel(QUEUE);
         let registration = install(tx);
         assert!(available());
-        let mut out = Outgoing::with(dial(addr), true);
+        let made = counter();
+        let mut out = Outgoing::with(dialer(addr, made.clone()), true, true, false);
         assert!(out.is_registered());
-        out.send(msg("answer")).await.unwrap();
-        // it is on the registration queue, which the loop writes; nothing reached the server by
-        // a connection of ours
+        out.send_answer(msg("answer")).await.unwrap();
         assert_eq!(id_of(&queue.recv().await.unwrap()), "answer");
         assert!(tokio::time::timeout(Duration::from_millis(200), seen.recv()).await.is_err());
-        assert!(out.is_registered());
+        assert_eq!(made.load(Ordering::SeqCst), 0);
         drop(registration);
         assert!(!available(), "the slot is free once the registration ends");
     }
 
     #[tokio::test]
-    async fn without_a_registration_stream_the_connection_is_begun_at_once() {
+    async fn an_older_server_gets_the_answer_on_a_connection_begun_at_once() {
         let _turn = TEST_LOCK.lock().await;
-        assert!(!available());
         let (addr, mut seen) = listener().await;
-        let began = std::sync::Arc::new(Mutex::new(None));
-        let b = began.clone();
-        let mut out = Outgoing::with(
-            async move {
-                *b.lock().unwrap() = Some(Instant::now());
-                dial(addr).await
-            },
-            false,
-        );
-        // begun before anything is sent
+        let (tx, mut queue) = mpsc::channel(QUEUE);
+        let registration = install(tx);
+        let made = counter();
+        // a registration stream is there, but the server closes a connection after an answer
+        let mut out = Outgoing::with(dialer(addr, made.clone()), true, false, false);
+        assert!(!out.is_registered());
         tokio::time::sleep(Duration::from_millis(100)).await;
-        assert!(began.lock().unwrap().is_some());
-        out.send(msg("own")).await.unwrap();
-        assert_eq!(id_of(&seen.recv().await.unwrap()), "own");
+        assert_eq!(made.load(Ordering::SeqCst), 1, "begun before anything is sent");
+        out.send_answer(msg("answer")).await.unwrap();
+        assert_eq!(id_of(&seen.recv().await.unwrap()), "answer");
+        assert!(queue.try_recv().is_err(), "nothing on the registration queue");
+        drop(registration);
     }
 
     #[tokio::test]
-    async fn a_full_or_closed_queue_falls_back_on_a_connection() {
+    async fn hints_follow_the_registration_stream_whatever_the_server() {
+        let _turn = TEST_LOCK.lock().await;
+        for keeps_open in [true, false] {
+            let (addr, mut seen) = listener().await;
+            let (tx, mut queue) = mpsc::channel(QUEUE);
+            let registration = install(tx);
+            let made = counter();
+            let mut out = Outgoing::with(dialer(addr, made.clone()), true, keeps_open, true);
+            out.send_hint(msg("hint")).await.unwrap();
+            assert_eq!(id_of(&queue.recv().await.unwrap()), "hint", "keeps_open={keeps_open}");
+            assert!(tokio::time::timeout(Duration::from_millis(100), seen.recv()).await.is_err());
+            drop(registration);
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_registration_stream_hints_share_the_answers_connection_only_on_a_newer_server() {
+        let _turn = TEST_LOCK.lock().await;
+        assert!(!available());
+        // newer: one connection carries the answer and the hints
+        let (addr, mut seen) = listener().await;
+        let made = counter();
+        let mut out = Outgoing::with(dialer(addr, made.clone()), false, true, true);
+        out.send_answer(msg("answer")).await.unwrap();
+        out.send_hint(msg("hint")).await.unwrap();
+        assert_eq!(id_of(&seen.recv().await.unwrap()), "answer");
+        assert_eq!(id_of(&seen.recv().await.unwrap()), "hint");
+        assert_eq!(made.load(Ordering::SeqCst), 1);
+        // older: the answer's connection is closed after the answer, the hints have their own,
+        // begun at once beside it
+        let (addr, mut seen) = listener().await;
+        let made = counter();
+        let mut out = Outgoing::with(dialer(addr, made.clone()), false, false, true);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(made.load(Ordering::SeqCst), 2, "two connections begun at once");
+        out.send_answer(msg("answer")).await.unwrap();
+        out.send_hint(msg("hint")).await.unwrap();
+        let mut got = vec![id_of(&seen.recv().await.unwrap()), id_of(&seen.recv().await.unwrap())];
+        got.sort();
+        assert_eq!(got, ["answer", "hint"]);
+        assert_eq!(made.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn a_full_queue_falls_back_on_a_connection() {
         let _turn = TEST_LOCK.lock().await;
         let (addr, mut seen) = listener().await;
-        // a queue of one, filled
         let (tx, queue) = mpsc::channel(1);
         let registration = install(tx);
         assert!(try_send(msg("fills")));
-        let mut out = Outgoing::with(dial(addr), true);
-        out.send(msg("overflow")).await.unwrap();
+        let made = counter();
+        let mut out = Outgoing::with(dialer(addr, made.clone()), true, true, false);
+        out.send_answer(msg("overflow")).await.unwrap();
         assert_eq!(id_of(&seen.recv().await.unwrap()), "overflow");
         assert!(!out.is_registered(), "now on the connection of its own");
-        // and the next ones stay there
-        out.send(msg("next")).await.unwrap();
-        assert_eq!(id_of(&seen.recv().await.unwrap()), "next");
         // a closed queue is no way out either
         drop(queue);
         assert!(!available());

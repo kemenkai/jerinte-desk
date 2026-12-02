@@ -21,6 +21,9 @@ use std::net::Ipv4Addr;
 use crate::{PUNCH_SYM, REGISTER_PK_SYM_CAP};
 
 pub const VERSION: u8 = 1;
+/// The `PunchHole` field's version of a server that keeps connections open as `SymHole::version`
+/// says. Requests and answers stay at `VERSION`.
+pub const HOLE_VERSION_KEEP_OPEN: u8 = 2;
 pub const CLASS_CONE: u8 = 1;
 pub const CLASS_EASY_INC: u8 = 2;
 pub const CLASS_EASY_DEC: u8 = 3;
@@ -172,6 +175,11 @@ impl SymRequest {
 /// (the address hbbs observed is in `socket_addr`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SymHole {
+    /// The field's version: 1, or 2 from a server that keeps a connection open after a
+    /// `PunchHoleSent` that holds a registration or carries a valid symmetric answer (so the
+    /// answer may leave on the registration stream, and the S role's hints follow an answer on
+    /// the same connection).
+    pub version: u8,
     pub class: u8,
     pub window: u8,
     pub sockets: u8,
@@ -182,7 +190,7 @@ pub struct SymHole {
 impl SymHole {
     /// Strict: hbbs only ever sends clamped values, so anything outside them is not its.
     pub fn parse(b: &[u8]) -> Option<Self> {
-        if (b.len() != 12 && b.len() != 14) || b[0] != VERSION || !valid_class(b[1]) {
+        if (b.len() != 12 && b.len() != 14) || !(VERSION..=HOLE_VERSION_KEEP_OPEN).contains(&b[0]) || !valid_class(b[1]) {
             return None;
         }
         if !(1..=MAX_WINDOW).contains(&b[2]) || !(1..=MAX_SOCKETS).contains(&b[3]) {
@@ -197,6 +205,7 @@ impl SymHole {
             None
         };
         Some(Self {
+            version: b[0],
             class: b[1],
             window: b[2],
             sockets: b[3],
@@ -206,7 +215,7 @@ impl SymHole {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut v = vec![VERSION, self.class, self.window, self.sockets];
+        let mut v = vec![self.version, self.class, self.window, self.sockets];
         v.extend_from_slice(&self.tid);
         if let Some(p) = self.port {
             v.extend_from_slice(&p.to_be_bytes());
@@ -406,7 +415,7 @@ mod tests {
         let h = SymHole::parse(&b).unwrap();
         assert_eq!(
             h,
-            SymHole { class: 2, window: 16, sockets: 3, tid: [1, 2, 3, 4, 5, 6, 7, 8], port: None }
+            SymHole { version: 1, class: 2, window: 16, sockets: 3, tid: [1, 2, 3, 4, 5, 6, 7, 8], port: None }
         );
         assert_eq!(h.encode(), b);
         assert_eq!(h.my_cap_needed(), CAP_CONE);
@@ -423,12 +432,22 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            SymHole { class: req.class, window: req.window, sockets: req.sockets, tid: req.tid, port: req.port }
+            SymHole { version: 1, class: req.class, window: req.window, sockets: req.sockets, tid: req.tid, port: req.port }
                 .encode(),
             b14
         );
         let cone = SymHole::parse(&[1, 1, 16, 3, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!(cone.my_cap_needed(), CAP_SYM);
+    }
+
+    #[test]
+    fn punch_hole_field_version_is_recorded() {
+        let mut b = vec![1, 2, 16, 3, 1, 2, 3, 4, 5, 6, 7, 8];
+        assert_eq!(SymHole::parse(&b).unwrap().version, 1);
+        b[0] = 2;
+        let h = SymHole::parse(&b).unwrap();
+        assert_eq!(h.version, HOLE_VERSION_KEEP_OPEN);
+        assert_eq!(h.encode(), b, "re-encoded as it came");
     }
 
     #[test]
@@ -439,7 +458,7 @@ mod tests {
             b.resize(len, 0);
             assert!(SymHole::parse(&b).is_none(), "len {len}");
         }
-        for (i, v) in [(0, 0), (0, 2), (1, 0), (1, 4), (2, 0), (2, 41), (3, 0), (3, 4)] {
+        for (i, v) in [(0, 0), (0, 3), (1, 0), (1, 4), (2, 0), (2, 41), (3, 0), (3, 4)] {
             let mut b = ok.clone();
             b[i] = v;
             assert!(SymHole::parse(&b).is_none(), "byte {i}={v}");

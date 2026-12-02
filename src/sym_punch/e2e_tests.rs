@@ -74,6 +74,11 @@ struct State {
     /// The candidates of the target's hints as the stand-in forwarded them.
     target_hint_texts: Vec<String>,
     direct_only_seen: bool,
+    /// A connection that held a registration was closed by the stand-in, as an older hbbs does
+    /// after a `PunchHoleSent` on it.
+    registration_dropped: bool,
+    /// Connections the stand-in closed after a `PunchHoleSent` on them.
+    answer_connections_closed: usize,
 }
 
 struct FakeHbbs {
@@ -90,6 +95,14 @@ fn field(fields: &hbb_common::protobuf::UnknownFields, number: u32) -> Option<Ve
 }
 
 async fn fake_hbbs(answer: Answer) -> FakeHbbs {
+    fake_hbbs_ver(answer, true).await
+}
+
+/// The stand-in server. `ver2` is the newer hbbs: its `PunchHole` field is version 2, and it keeps
+/// a connection open after a `PunchHoleSent` when that connection holds a registration or the
+/// answer is a valid symmetric one. The older one (`ver2` false) closes the connection after any
+/// `PunchHoleSent`, as hbbs's one-shot answer connections always were.
+async fn fake_hbbs_ver(answer: Answer, ver2: bool) -> FakeHbbs {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = Arc::new(Mutex::new(State::default()));
@@ -107,6 +120,7 @@ async fn fake_hbbs(answer: Answer) -> FakeHbbs {
                 Arc::clone(&shared),
                 holes_tx.clone(),
                 answer,
+                ver2,
             ));
         }
     });
@@ -119,7 +133,10 @@ async fn serve_conn(
     state: Arc<Mutex<State>>,
     holes: mpsc::UnboundedSender<PunchHole>,
     answer: Answer,
+    ver2: bool,
 ) {
+    // whether this connection is the device's registration
+    let mut registered = false;
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<RendezvousMessage>();
     loop {
         tokio::select! {
@@ -139,6 +156,7 @@ async fn serve_conn(
                         let socket_addr: Bytes = AddrMangle::encode(from).into();
                         let mut ph = PunchHole { socket_addr: socket_addr.clone(), ..Default::default() };
                         let rebuilt = SymHole {
+                            version: if ver2 { wire::HOLE_VERSION_KEEP_OPEN } else { wire::VERSION },
                             class: req_field.class,
                             window: req_field.window,
                             sockets: req_field.sockets,
@@ -154,16 +172,35 @@ async fn serve_conn(
                         drop(s);
                         let _ = holes.send(ph);
                     }
-                    Some(rendezvous_message::Union::PunchHoleSent(sent)) => {
+                    Some(rendezvous_message::Union::PunchHoleSent(sent)) => 'answer: {
+                        // the read loop of an older hbbs ends after any answer, closing the
+                        // connection; a newer one keeps a registration, and a valid answer's
+                        let valid = Some(&sent.socket_addr) == state.lock().unwrap().proof.as_ref()
+                            && SymAnswer::from_sent(&sent).is_some();
+                        let keep = ver2 && (registered || valid);
+                        if !keep {
+                            let mut s = state.lock().unwrap();
+                            s.answer_connections_closed += 1;
+                            s.registration_dropped |= registered;
+                            drop(s);
+                        }
                         let (requester, proof) = {
                             let s = state.lock().unwrap();
                             (s.requester.clone(), s.proof.clone())
                         };
                         // only an answer that quotes the request's address is believed
                         if Some(&sent.socket_addr) != proof.as_ref() {
-                            continue;
+                            if !keep {
+                                return;
+                            }
+                            break 'answer;
                         }
-                        let Some(declared) = SymAnswer::from_sent(&sent) else { continue };
+                        let Some(declared) = SymAnswer::from_sent(&sent) else {
+                            if !keep {
+                                return;
+                            }
+                            break 'answer;
+                        };
                         // and one that declares the IP it comes from
                         assert_eq!(std::net::IpAddr::V4(declared.ip), from.ip());
                         let mut resp = PunchHoleResponse {
@@ -193,7 +230,11 @@ async fn serve_conn(
                                 let _ = requester.send(out);
                             }
                         }
+                        if !keep {
+                            return;
+                        }
                     }
+                    Some(rendezvous_message::Union::RegisterPeer(_)) => registered = true,
                     Some(rendezvous_message::Union::IceCandidate(ice)) if ice.id.is_empty() => {
                         // the target's hint: it names no device, it quotes the forward's address
                         assert_eq!(ice.session_key, wire::HINT_SESSION_KEY);
@@ -227,7 +268,8 @@ async fn serve_conn(
                         let mut s = state.lock().unwrap();
                         s.hints_seen += 1;
                         // at most 8 per direction, and only the candidate goes on
-                        if s.hints_seen <= 8 && HINT_ROUTES.route(&ice.candidate) {
+                        // (the target's registration is where hints are delivered: gone once it is dropped)
+                        if s.hints_seen <= 8 && !s.registration_dropped && HINT_ROUTES.route(&ice.candidate) {
                             s.hints_routed += 1;
                         }
                     }
@@ -309,6 +351,11 @@ async fn run(answer: Answer, s_wrong_stun: &'static [usize]) -> Run {
     .await
 }
 
+async fn dial_hbbs(addr: SocketAddr) -> hbb_common::ResultType<Stream> {
+    CONNECT_STARTED.lock().unwrap().push(std::time::Instant::now());
+    Ok(Stream::Tcp(FramedStream::new(addr, None, 3000).await?))
+}
+
 /// `run` with the target's STUN taking `target_stun`, the leg's whole budget `overall` and the
 /// target's session `session`.
 async fn run_timed(
@@ -319,7 +366,20 @@ async fn run_timed(
     overall: Duration,
     session: Duration,
 ) -> Run {
-    let mut hbbs = fake_hbbs(answer).await;
+    run_timed_v(answer, s_stun, near, target_stun, overall, session, true).await
+}
+
+/// `run_timed` against the newer (`ver2`) or the older hbbs.
+async fn run_timed_v(
+    answer: Answer,
+    s_stun: StunQuery,
+    near: bool,
+    target_stun: Duration,
+    overall: Duration,
+    session: Duration,
+    ver2: bool,
+) -> Run {
+    let mut hbbs = fake_hbbs_ver(answer, ver2).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let declared = silent.local_addr().unwrap();
@@ -340,11 +400,8 @@ async fn run_timed(
             stun_budget: Duration::from_secs(3),
             ..Default::default()
         };
-        let connect = async move {
-            CONNECT_STARTED.lock().unwrap().push(std::time::Instant::now());
-            Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?))
-        };
-        let out = Outgoing::with(connect, false);
+        let keeps_open = hole.version >= wire::HOLE_VERSION_KEEP_OPEN;
+        let out = Outgoing::with(move || dial_hbbs(hbbs_addr), false, keeps_open, false);
         let served = target::serve(&hole, controller, env, out, |answer| {
             let sent = crate::rendezvous_mediator::sym_answer_sent(
                 &ph,
@@ -530,7 +587,11 @@ async fn run_reverse(answer: Answer, s_wrong_stun: &'static [usize]) -> RunRever
 }
 
 async fn run_reverse_with(answer: Answer, s_stun: StunQuery, near: bool) -> RunReverse {
-    let mut hbbs = fake_hbbs(answer).await;
+    run_reverse_v(answer, s_stun, near, true).await
+}
+
+async fn run_reverse_v(answer: Answer, s_stun: StunQuery, near: bool, ver2: bool) -> RunReverse {
+    let mut hbbs = fake_hbbs_ver(answer, ver2).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let declared = silent.local_addr().unwrap();
@@ -568,9 +629,12 @@ async fn run_reverse_with(answer: Answer, s_stun: StunQuery, near: bool) -> RunR
                     &answer,
                 )
             },
+            // hints too: an older server has closed the answer's connection by then
             Outgoing::with(
-                async move { Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?)) },
+                move || dial_hbbs(hbbs_addr),
                 false,
+                hole.version >= wire::HOLE_VERSION_KEEP_OPEN,
+                true,
             ),
         )
         .await;
@@ -847,27 +911,40 @@ async fn a_near_exit_is_hit_in_the_reverse_direction_too() {
     r.leg.expect("the cone controller is hit");
 }
 
-#[tokio::test]
-async fn the_answer_may_leave_on_the_registration_stream() {
-    // the target has a registration stream: its answer goes on that queue, which a stand-in for
-    // the registration loop writes to the server on the stream it holds; no connection of the
-    // answer's own is made, and the leg hits all the same
+/// One leg against a target that has a registration stream (a stand-in for the registration
+/// loop writes the queue on it, after registering as a device does). `old_behaviour` is the
+/// target as it was before the server's version told it: the answer on the registration stream
+/// whatever the server.
+struct RegRun {
+    leg: hbb_common::ResultType<leg::LegHit>,
+    served: hbb_common::ResultType<target::Served>,
+    state: Arc<Mutex<State>>,
+    own_connections: usize,
+}
+
+async fn run_with_registration(ver2: bool, old_behaviour: bool) -> RegRun {
     let _turn = super::registered::TEST_LOCK.lock().await;
     let (tx, mut queue) = tokio::sync::mpsc::channel(super::registered::QUEUE);
     let registration = super::registered::install(tx);
-    let mut hbbs = fake_hbbs(Answer::Vouch).await;
+    let mut hbbs = fake_hbbs_ver(Answer::Vouch, ver2).await;
     let hbbs_addr = hbbs.addr;
     let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let declared = silent.local_addr().unwrap();
-    // the registration loop: a stream to the server, the queue written on it
+    // the registration loop: the device's stream to the server, the queue written on it
     let loop_task = tokio::spawn(async move {
         let mut stream = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await.unwrap());
+        let mut register = RendezvousMessage::new();
+        register.set_register_peer(Default::default());
+        stream.send(&register).await.unwrap();
         while let Some(msg) = queue.recv().await {
-            super::registered::forward_queued(&mut stream, msg).await.unwrap();
+            if super::registered::forward_queued(&mut stream, msg).await.is_err() {
+                return;
+            }
         }
     });
     let own_connections = Arc::new(AtomicUsize::new(0));
     let counted = own_connections.clone();
+    let state = hbbs.state.clone();
     let target_task = tokio::spawn(async move {
         let ph = hbbs.holes.recv().await.expect("a forwarded request");
         let hole = SymHole::from_punch_hole(&ph).expect("the rebuilt field");
@@ -877,14 +954,18 @@ async fn the_answer_may_leave_on_the_registration_stream() {
             session: Duration::from_millis(2400),
             ..Default::default()
         };
+        // what the mediator does with the field's version
+        let keeps_open = old_behaviour || hole.version >= wire::HOLE_VERSION_KEEP_OPEN;
         let out = Outgoing::with(
-            async move {
+            move || {
                 counted.fetch_add(1, Ordering::SeqCst);
-                Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?))
+                dial_hbbs(hbbs_addr)
             },
             true,
+            keeps_open,
+            false,
         );
-        let served = target::serve(&hole, controller, env, out, |answer| {
+        target::serve(&hole, controller, env, out, |answer| {
             let sent = crate::rendezvous_mediator::sym_answer_sent(
                 &ph,
                 String::new(),
@@ -895,8 +976,7 @@ async fn the_answer_may_leave_on_the_registration_stream() {
             msg.set_punch_hole_sent(sent);
             msg
         })
-        .await;
-        (served, hbbs.state)
+        .await
     });
     let conn = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await.unwrap());
     let request = SymRequest::new(NatClass::EasyInc, 16, 3, Ipv4Addr::LOCALHOST, wire::new_tid(), None)
@@ -905,7 +985,7 @@ async fn the_answer_may_leave_on_the_registration_stream() {
     leg::mark_request(&mut punch, &request);
     let mut msg = RendezvousMessage::new();
     msg.set_punch_hole_request(punch);
-    let hit = leg::run(
+    let leg_result = leg::run(
         conn,
         msg,
         LegParams {
@@ -920,13 +1000,78 @@ async fn the_answer_may_leave_on_the_registration_stream() {
             progress: None,
         },
     )
-    .await
-    .expect("the leg hits on an answer that came by the registration stream");
-    assert_eq!(hit.round, 1);
-    let (served, _) = target_task.await.unwrap();
-    served.expect("the target is hit");
-    assert_eq!(own_connections.load(Ordering::SeqCst), 0, "no connection of the answer's own");
+    .await;
+    let served = target_task.await.unwrap();
+    let state_after = state;
     drop(registration);
     loop_task.abort();
     drop(silent);
+    RegRun {
+        leg: leg_result,
+        served,
+        state: state_after,
+        own_connections: own_connections.load(Ordering::SeqCst),
+    }
+}
+
+#[tokio::test]
+async fn a_newer_server_takes_the_answer_on_the_registration_stream_and_keeps_it() {
+    let r = run_with_registration(true, false).await;
+    assert_eq!(r.leg.expect("the leg hits").round, 1);
+    r.served.expect("the target is hit");
+    assert_eq!(r.own_connections, 0, "no connection of the answer's own");
+    assert!(!r.state.lock().unwrap().registration_dropped);
+}
+
+#[tokio::test]
+async fn an_older_server_gets_the_answer_on_a_connection_and_keeps_the_registration() {
+    // The older hbbs closes the connection any PunchHoleSent came on: the registration stream
+    // must not carry it, whatever the stream is for.
+    let r = run_with_registration(false, false).await;
+    assert_eq!(r.leg.expect("the leg hits").round, 1);
+    r.served.expect("the target is hit");
+    assert_eq!(r.own_connections, 1, "the answer's own connection");
+    let s = r.state.lock().unwrap();
+    assert!(!s.registration_dropped, "the registration stream is left alone");
+    assert_eq!(s.answer_connections_closed, 1, "the answer's connection is the one closed");
+}
+
+#[tokio::test]
+async fn an_answer_on_the_registration_stream_of_an_older_server_drops_the_registration() {
+    // what the target did before it knew the server's version (1ef716a78): the stand-in models
+    // the server's rule, so this is the failure the field run showed
+    let r = run_with_registration(false, true).await;
+    assert!(r.state.lock().unwrap().registration_dropped);
+    assert!(r.leg.is_err() || r.served.is_err(), "and the hints of the leg cannot be delivered");
+}
+
+#[tokio::test]
+async fn the_symmetric_target_hints_on_a_connection_the_older_server_has_not_closed() {
+    // S role against each server: the older one closes the answer's connection, so the hints
+    // cannot follow on it
+    for ver2 in [true, false] {
+        let r = run_reverse_v(Answer::Vouch, sequential_stun(&[]), false, ver2).await;
+        r.leg.unwrap_or_else(|e| panic!("ver2={ver2}: the cone controller is hit: {e}"));
+        r.served.unwrap_or_else(|e| panic!("ver2={ver2}: the symmetric target is hit: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn the_cone_target_works_against_both_servers() {
+    for ver2 in [true, false] {
+        let r = run_timed_v(
+            Answer::Vouch,
+            sequential_stun(&[]),
+            false,
+            Duration::ZERO,
+            Duration::from_millis(5000),
+            Duration::from_millis(2400),
+            ver2,
+        )
+        .await;
+        assert_eq!(r.leg.unwrap_or_else(|e| panic!("ver2={ver2}: {e}")).round, 1);
+        r.served.expect("the target is hit");
+        let closed = r.state.lock().unwrap().answer_connections_closed;
+        assert_eq!(closed, usize::from(!ver2), "ver2={ver2}");
+    }
 }
