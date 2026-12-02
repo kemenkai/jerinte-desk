@@ -58,6 +58,19 @@ def macos_tile(mark: Image.Image, size: int = 1024) -> Image.Image:
     return canvas
 
 
+def round_tile(mark: Image.Image, size: int, circle: bool) -> Image.Image:
+    """White launcher tile (rounded square, or circle) with the mark filling 74% of it."""
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    if circle:
+        draw.ellipse((0, 0, size - 1, size - 1), fill="white")
+    else:
+        draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=round(size * 0.22), fill="white")
+    art = fit(mark, round(size * 0.74))
+    canvas.alpha_composite(art, ((size - art.width) // 2, (size - art.height) // 2))
+    return canvas
+
+
 def template(mark: Image.Image, size: int) -> Image.Image:
     """Black silhouette keeping the mark's own transparency, for macOS template images."""
     black = Image.new("RGBA", mark.size, (0, 0, 0, 0))
@@ -136,6 +149,17 @@ def main() -> None:
     scalable = out / "res/scalable.svg"
     scalable.write_text(svg_with_png(bare.resize((512, 512), Image.LANCZOS)))
     print("wrote", scalable.relative_to(out))
+
+    # Android launcher: the adaptive icon keeps RustDesk's structure (white background colour,
+    # foreground and monochrome layers from ic_launcher_foreground.png: the mark unfilled so the
+    # themed monochrome icon keeps its holes), so only the PNGs are replaced. The foreground is a
+    # 108 dp layer whose centre 66 dp is always visible: the mark takes 56% of it. The legacy
+    # ic_launcher.png / ic_launcher_round.png are 48 dp. ic_stat_logo.png (status bar) is left alone.
+    for density, scale in (("mdpi", 1), ("hdpi", 1.5), ("xhdpi", 2), ("xxhdpi", 3), ("xxxhdpi", 4)):
+        res = f"flutter/android/app/src/main/res/mipmap-{density}"
+        save(f"{res}/ic_launcher_foreground.png", square(mark, round(108 * scale), 0.56))
+        save(f"{res}/ic_launcher.png", round_tile(filled, round(48 * scale), False))
+        save(f"{res}/ic_launcher_round.png", round_tile(filled, round(48 * scale), True))
 
     # Flutter assets. The tab / connection-manager icon comes from icon.svg (flutter_svg renders
     # data: URI images). No icon.png on purpose: when present the tray loads it instead of the

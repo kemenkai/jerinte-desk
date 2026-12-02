@@ -50,6 +50,12 @@ the one `custom.txt` carries once decoded:
   files, the IPC names, the service, the install folder, the files and the packages: a client
   renamed this way would be a new install beside the existing one, with its own config and so a
   new ID, instead of an upgrade that keeps it.
+- `android-application-id`: the applicationId of the Android APK (`apply.sh` patches
+  `flutter/android/app/build.gradle` and drops the key from the client's copy). `jerinte` and
+  `jerinte-customer` have their own ids so that they install beside the official RustDesk app;
+  `jerinte-rustdesk` keeps `com.carriez.flutter_hbb`. Only the id changes: the Java package, the
+  namespace and the JNI class names the Rust side calls stay as upstream's. The launcher icons
+  come from the overlay (`make_assets.py` writes the mipmaps).
 - `app-display-name`: the name users see (letters, digits and hyphens, at most 64, and not a name
   Windows reserves such as `Startup` or `CON`). Texts that name RustDesk name it instead, except
   "Powered by RustDesk" (hidden with the builtin option `hide-powered-by-me`), upstream's server
