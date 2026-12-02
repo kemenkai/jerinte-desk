@@ -746,14 +746,16 @@ mod tests {
         let (s, t, hints, t_addr) =
             run_pair(sequential_query(&[1], Duration::ZERO), e2e_config()).await;
         let hit = t.hit.expect("T reports the hit");
-        assert_eq!(s.round, 2);
+        // Round 2 hits, unless round 2's (random) port sits at a 64-block start: the block-start
+        // rule then opens round 3 at once and that one hits.
+        assert!(matches!(s.round, 2 | 3), "hit in round {}", s.round);
         assert_eq!(s.peer, t_addr);
         assert_eq!(hit.port(), s.socket.local_addr().unwrap().port());
         assert_eq!(hints[0].round, 1);
         assert_eq!(hints[0].port, 1000);
         assert_eq!(hints[1].round, 2);
         assert_eq!(hints[1].window, 32);
-        assert_eq!(t.hints_accepted, 2);
+        assert!(matches!(t.hints_accepted, 2 | 3));
     }
 
     #[tokio::test]
@@ -780,7 +782,8 @@ mod tests {
         };
         let (s, t, hints, _) = run_pair(query, config).await;
         assert!(t.hit.is_some());
-        assert_eq!(s.round, 2);
+        // As above: a block-start port in round 2 moves the hit to round 3.
+        assert!(matches!(s.round, 2 | 3), "hit in round {}", s.round);
         assert_eq!(hints[0].window, 32, "slow STUN widens the window");
     }
 
