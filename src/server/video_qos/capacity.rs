@@ -1616,10 +1616,10 @@ impl VideoQoS {
         // An encoder that takes a bitrate only by being created again has no direct cut: the
         // signal is handed to `restart_only_step`, which reads it within `WINDOW_SIGNAL_FRESH`.
         let signal = self.note_window_signal(limited, delivered_kbps);
-        // Once a second, while the window is in play: every input of the direct cut, so a field
-        // log shows which one held it back.
+        // Once a second, while the window holds frames back: every input of the direct cut, so a
+        // field log shows which one held it back. Quiet while nothing is held back.
         if let Some((frames, blocked, waited, checks)) =
-            window.filter(|&(_, blocked, waited, _)| delivered_kbps.is_some() || blocked > 0 || waited > 0)
+            window.filter(|&(_, blocked, waited, _)| blocked > 0 || waited > 0)
         {
             log::info!(
                 "[WIN-QOS] {video_service_name}: frames {frames} blocked {blocked} waited {waited} ms checks {checks} limited {limited} vbr {} restart_only {} signal {} delivered {:?} kbps nominal {} kbps draining {}",
