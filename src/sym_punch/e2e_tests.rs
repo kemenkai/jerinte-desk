@@ -18,6 +18,7 @@ use super::{
     classify::NatClass,
     leg::{self, ConeParams, LegParams},
     plan::detail,
+    registered::Outgoing,
     s_side::{StunQuery, SymPunchConfig},
     target::{self, SEnv, TargetEnv, HINT_ROUTES},
     wire::{self, SymAnswer, SymHole, SymRequest},
@@ -343,7 +344,8 @@ async fn run_timed(
             CONNECT_STARTED.lock().unwrap().push(std::time::Instant::now());
             Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?))
         };
-        let served = target::serve(&hole, controller, env, connect, |answer, mut conn| async move {
+        let out = Outgoing::with(connect, false);
+        let served = target::serve(&hole, controller, env, out, |answer| {
             let sent = crate::rendezvous_mediator::sym_answer_sent(
                 &ph,
                 String::new(),
@@ -352,8 +354,7 @@ async fn run_timed(
             );
             let mut msg = RendezvousMessage::new();
             msg.set_punch_hole_sent(sent);
-            conn.send(&msg).await?;
-            Ok(conn)
+            msg
         })
         .await;
         (served, hbbs.state)
@@ -567,7 +568,10 @@ async fn run_reverse_with(answer: Answer, s_stun: StunQuery, near: bool) -> RunR
                     &answer,
                 )
             },
-            async move { Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?)) },
+            Outgoing::with(
+                async move { Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?)) },
+                false,
+            ),
         )
         .await;
         (served, hbbs.state)
@@ -841,4 +845,88 @@ async fn the_target_opens_its_answer_connection_beside_its_stun_step() {
 async fn a_near_exit_is_hit_in_the_reverse_direction_too() {
     let r = run_reverse_with(Answer::Vouch, scattered_stun(3), true).await;
     r.leg.expect("the cone controller is hit");
+}
+
+#[tokio::test]
+async fn the_answer_may_leave_on_the_registration_stream() {
+    // the target has a registration stream: its answer goes on that queue, which a stand-in for
+    // the registration loop writes to the server on the stream it holds; no connection of the
+    // answer's own is made, and the leg hits all the same
+    let _turn = super::registered::TEST_LOCK.lock().await;
+    let (tx, mut queue) = tokio::sync::mpsc::channel(super::registered::QUEUE);
+    let registration = super::registered::install(tx);
+    let mut hbbs = fake_hbbs(Answer::Vouch).await;
+    let hbbs_addr = hbbs.addr;
+    let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let declared = silent.local_addr().unwrap();
+    // the registration loop: a stream to the server, the queue written on it
+    let loop_task = tokio::spawn(async move {
+        let mut stream = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await.unwrap());
+        while let Some(msg) = queue.recv().await {
+            super::registered::forward_queued(&mut stream, msg).await.unwrap();
+        }
+    });
+    let own_connections = Arc::new(AtomicUsize::new(0));
+    let counted = own_connections.clone();
+    let target_task = tokio::spawn(async move {
+        let ph = hbbs.holes.recv().await.expect("a forwarded request");
+        let hole = SymHole::from_punch_hole(&ph).expect("the rebuilt field");
+        let controller = AddrMangle::decode(&ph.socket_addr).ip();
+        let env = TargetEnv {
+            stun: Some(Arc::new(move |_, _| Box::pin(async move { Ok(declared) }))),
+            session: Duration::from_millis(2400),
+            ..Default::default()
+        };
+        let out = Outgoing::with(
+            async move {
+                counted.fetch_add(1, Ordering::SeqCst);
+                Ok(Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await?))
+            },
+            true,
+        );
+        let served = target::serve(&hole, controller, env, out, |answer| {
+            let sent = crate::rendezvous_mediator::sym_answer_sent(
+                &ph,
+                String::new(),
+                NatType::ASYMMETRIC,
+                &answer,
+            );
+            let mut msg = RendezvousMessage::new();
+            msg.set_punch_hole_sent(sent);
+            msg
+        })
+        .await;
+        (served, hbbs.state)
+    });
+    let conn = Stream::Tcp(FramedStream::new(hbbs_addr, None, 3000).await.unwrap());
+    let request = SymRequest::new(NatClass::EasyInc, 16, 3, Ipv4Addr::LOCALHOST, wire::new_tid(), None)
+        .unwrap();
+    let mut punch = PunchHoleRequest { id: "target".to_owned(), ..Default::default() };
+    leg::mark_request(&mut punch, &request);
+    let mut msg = RendezvousMessage::new();
+    msg.set_punch_hole_request(punch);
+    let hit = leg::run(
+        conn,
+        msg,
+        LegParams {
+            peer_id: "target".to_owned(),
+            request,
+            class: NatClass::EasyInc,
+            cfg: cfg(),
+            overall: Duration::from_millis(5000),
+            servers: Vec::new(),
+            stun: Some(sequential_stun(&[])),
+            near: false,
+            progress: None,
+        },
+    )
+    .await
+    .expect("the leg hits on an answer that came by the registration stream");
+    assert_eq!(hit.round, 1);
+    let (served, _) = target_task.await.unwrap();
+    served.expect("the target is hit");
+    assert_eq!(own_connections.load(Ordering::SeqCst), 0, "no connection of the answer's own");
+    drop(registration);
+    loop_task.abort();
+    drop(silent);
 }

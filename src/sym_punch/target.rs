@@ -14,6 +14,7 @@ use super::{
         self, default_stun_query, punch_s_side_with_stun, HintSender, RoundHint, StunQuery,
         SymPunchConfig,
     },
+    registered::Outgoing,
     stun,
     t_side::{self, Hint, Outcome, Params},
     wire::{self, SymAnswer, SymHole},
@@ -147,22 +148,20 @@ impl Default for TargetEnv {
 /// for). `Ok` only on a hit. All of it is within `env.session`: the STUN step within
 /// `env.stun_budget`, the engine with what is left.
 ///
-/// `connect` makes the connection the answer goes on (an encrypted one to the server: its TCP
-/// connect and key exchange cost round trips to a far server, seen as 0.7 s). It starts with the
-/// session, beside the STUN step, and `answer` gets it once STUN is done. The connection is held
-/// to the end of the session: closing it right after the write let a gateway in between drop the
-/// frame in one field run, and the controller never got its answer.
-pub async fn serve<C, F, Fut>(
+/// `out` is the way the answer leaves (see `registered::Outgoing`): the registration stream when
+/// there is one, else a connection of its own, begun with the session, beside the STUN step. It
+/// is held to the end of the session: closing a connection right after the write let a gateway in
+/// between drop the frame in one field run, and the controller never got its answer. `answer`
+/// builds the `PunchHoleSent` for the mapping that STUN found.
+pub async fn serve<F>(
     hole: &SymHole,
     controller: IpAddr,
     env: TargetEnv,
-    connect: C,
+    mut out: Outgoing,
     answer: F,
 ) -> ResultType<Served>
 where
-    C: Future<Output = ResultType<Stream>> + Send + 'static,
-    F: FnOnce(SymAnswer, Stream) -> Fut,
-    Fut: Future<Output = ResultType<Stream>>,
+    F: FnOnce(SymAnswer) -> RendezvousMessage,
 {
     let peer_class = wire::class_from_wire(hole.class)
         .filter(|c| matches!(c, NatClass::EasyInc | NatClass::EasyDec))
@@ -174,8 +173,6 @@ where
         "sym punch: request received (controller class {peer_class:?}, window {})",
         hole.window
     );
-    // aborted with the session, whichever way it ends
-    let mut connection = AbortOnDrop(tokio::spawn(connect));
     tokio::time::timeout_at(end, async move {
         let socket = Arc::new(UdpSocket::bind("0.0.0.0:0").await?);
         let servers = if env.servers.is_empty() {
@@ -205,11 +202,11 @@ where
         // The route first: the controller's first hint may be on its way before the answer is
         // out.
         let (hints, _route) = HINT_ROUTES.register(tid);
-        let stream = (&mut connection.0)
-            .await
-            .map_err(|e| anyhow!("sym punch: the answer's connection: {e}"))??;
-        log::info!("sym punch: answer connection ready after {:?}", begun.elapsed());
-        let mut held = answer(answer_field, stream).await?;
+        log::info!(
+            "sym punch: answering by {}",
+            if out.is_registered() { "the registration stream" } else { "a connection of its own" }
+        );
+        out.send(answer(answer_field)).await?;
         log::info!("sym punch: answer sent after {:?}", begun.elapsed());
         let mut params = Params::new(controller, tid, peer_class);
         // the engine gets what is left of the session, not the engine's own default
@@ -223,15 +220,12 @@ where
                     r = &mut engine => break r?,
                     // The answer's connection is only held; what comes on it, or its end, is
                     // news worth a line (a server that refuses an answer closes it).
-                    m = held.next(), if open => {
+                    _ = out.closed(), if open => {
                         open = false;
-                        match m {
-                            None | Some(Err(_)) => log::info!(
-                                "sym punch: the answer's connection was closed after {:?}",
-                                begun.elapsed()
-                            ),
-                            Some(Ok(_)) => log::debug!("sym punch: the server wrote on the answer's connection"),
-                        }
+                        log::info!(
+                            "sym punch: the answer's connection was closed after {:?}",
+                            begun.elapsed()
+                        );
                     }
                 }
             }
@@ -266,15 +260,6 @@ where
     })
     .await
     .map_err(|_| anyhow!("sym punch: session exceeded {session:?}"))?
-}
-
-/// A spawned task that ends with its owner.
-struct AbortOnDrop<T>(JoinHandle<T>);
-
-impl<T> Drop for AbortOnDrop<T> {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
 }
 
 /// What the S role of the target needs besides the request.
@@ -317,27 +302,27 @@ struct SWriter {
 }
 
 impl SWriter {
-    fn spawn<C, A>(connect: C, quote: Bytes, tid: wire::Tid, near: bool, answer_for: A) -> Self
+    fn spawn<A>(
+        mut conn: Outgoing,
+        quote: Bytes,
+        tid: wire::Tid,
+        near: bool,
+        answer_for: A,
+    ) -> Self
     where
-        C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
         A: Fn(u16) -> PunchHoleSent + Send + 'static,
     {
         let (tx, mut rx) = mpsc::unbounded_channel::<RoundHint>();
-        // The connection is made at once, while the engine opens its sockets and asks STUN.
+        // `conn`'s own connection, if it needs one, is being made already, while the engine opens
+        // its sockets and asks STUN.
         let task = tokio::spawn(async move {
-            let mut conn = match connect.await {
-                Ok(c) => c,
-                Err(e) => {
-                    log::debug!("sym punch: no connection for the answer: {e}");
-                    return;
-                }
-            };
             let mut answered = false;
             while let Some(h) = rx.recv().await {
                 if !answered {
                     let mut msg = RendezvousMessage::new();
                     msg.set_punch_hole_sent(answer_for(h.port));
-                    if conn.send(&msg).await.is_err() {
+                    if let Err(e) = conn.send(msg).await {
+                        log::debug!("sym punch: the answer could not be sent: {e}");
                         return;
                     }
                     answered = true;
@@ -359,7 +344,7 @@ impl SWriter {
                     .to_candidate(),
                     ..Default::default()
                 });
-                if conn.send(&msg).await.is_err() {
+                if conn.send(msg).await.is_err() {
                     return;
                 }
             }
@@ -378,7 +363,7 @@ impl Drop for SWriter {
 /// the IP the server vouched for and the port the request declared), publish each round's hint
 /// with `answer_for` (the answer, built from the first hint's port) over the connection
 /// `connect` makes, and `Ok` on a hit. `class` is this end's own (`EasyInc` / `EasyDec`).
-pub async fn serve_s<C, A>(
+pub async fn serve_s<A>(
     hole: &SymHole,
     controller: SocketAddr,
     class: NatClass,
@@ -386,13 +371,12 @@ pub async fn serve_s<C, A>(
     env: SEnv,
     quote: Bytes,
     answer_for: A,
-    connect: C,
+    out: Outgoing,
 ) -> ResultType<SServed>
 where
-    C: std::future::Future<Output = ResultType<Stream>> + Send + 'static,
     A: Fn(u16) -> PunchHoleSent + Send + 'static,
 {
-    let writer = SWriter::spawn(connect, quote, hole.tid, near, answer_for);
+    let writer = SWriter::spawn(out, quote, hole.tid, near, answer_for);
     let publish: HintSender = {
         let tx = writer.tx.clone();
         Arc::new(move |h: RoundHint| {
@@ -457,8 +441,12 @@ pub async fn learn_peer(
         match tokio::time::timeout_at(end, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from)))
                 if from.ip().to_canonical() == ip.to_canonical()
-                    && crate::common::is_punch_probe(&buf[..n]) =>
+                    && crate::common::punch_ack_for(&buf[..n]).is_some() =>
             {
+                // the probe is answered here, not left to the handshake that follows
+                if let Some(ack) = crate::common::punch_ack_for(&buf[..n]) {
+                    let _ = socket.send_to(&ack, from).await;
+                }
                 if from != hit {
                     log::info!("sym punch: the KCP traffic comes from another mapping than the hit's");
                 }
@@ -524,8 +512,9 @@ mod tests {
         let t_addr = t.local_addr().unwrap();
         let (s1, s2) = (
             UdpSocket::bind("127.0.0.1:0").await.unwrap(),
-            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
         );
+        let s2_sends = Arc::clone(&s2);
         let (a1, a2) = (s1.local_addr().unwrap(), s2.local_addr().unwrap());
         let ip = a1.ip();
         let mut probe = b"RDP?".to_vec();
@@ -535,10 +524,17 @@ mod tests {
             // session's handshake, from the other mapping
             s1.send_to(&Packet::Probe { round: 1, tid: 9 }.encode(), t_addr).await.unwrap();
             tokio::time::sleep(Duration::from_millis(60)).await;
-            s2.send_to(&probe, t_addr).await.unwrap();
+            s2_sends.send_to(&probe, t_addr).await.unwrap();
         });
         let got = learn_peer(&t, ip, a1, Duration::from_secs(2)).await;
         assert_eq!(got, a2, "the handshake's source, not the hit's");
+        // and it was answered at once
+        let mut buf = [0u8; 64];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(1), s2.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((&buf[..4], n, from), (&b"RDP!"[..], 12, t_addr));
         sender.await.unwrap();
         // nothing of the kind within the wait: the hit's address, after the wait
         let t0 = std::time::Instant::now();
@@ -635,8 +631,8 @@ mod tests {
             &hole(0x31),
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             env,
-            std::future::pending::<ResultType<Stream>>(),
-            |_, stream| async { Ok(stream) },
+            Outgoing::with(std::future::pending::<ResultType<Stream>>(), false),
+            |_| RendezvousMessage::new(),
         )
         .await;
         assert!(r.is_err());
@@ -659,8 +655,8 @@ mod tests {
             &hole,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             env,
-            std::future::pending::<ResultType<Stream>>(),
-            |_, stream| async { Ok(stream) },
+            Outgoing::with(std::future::pending::<ResultType<Stream>>(), false),
+            |_| RendezvousMessage::new(),
         )
         .await;
         assert!(r.is_err());
@@ -686,7 +682,7 @@ mod tests {
             env,
             Bytes::new(),
             |port| PunchHoleSent { id: port.to_string(), ..Default::default() },
-            async { Err(anyhow!("no server")) },
+            Outgoing::with(async { Err(anyhow!("no server")) }, false),
         )
         .await;
         assert!(r.is_err());

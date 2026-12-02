@@ -723,6 +723,12 @@ impl RendezvousMediator {
         let mut last_recv_msg = Instant::now();
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
+        // Fork: the symmetric punch's answer can leave on this stream (encrypted ones only: it
+        // names this end's mapping); its messages are queued here and written between the
+        // loop's own.
+        let (sym_tx, mut sym_rx) = mpsc::channel::<Message>(crate::sym_punch::registered::QUEUE);
+        let sym_stream = use_ws() || conn.is_secured();
+        let _sym_registration = sym_stream.then(|| crate::sym_punch::registered::install(sym_tx));
         loop {
             let mut update_latency = || {
                 let latency = last_register_sent
@@ -734,6 +740,7 @@ impl RendezvousMediator {
             select! {
                 res = conn.next() => {
                     last_recv_msg = Instant::now();
+                    crate::sym_punch::registered::heard();
                     let bytes = res.ok_or_else(|| anyhow::anyhow!("Rendezvous connection is reset by the peer"))??;
                     if bytes.is_empty() {
                         // After fixing frequent register_pk, for websocket, nginx need to set proxy_read_timeout to more than 60 seconds, eg: 120s
@@ -743,6 +750,9 @@ impl RendezvousMediator {
                     }
                     let msg = Message::parse_from_bytes(&bytes)?;
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
+                }
+                Some(msg) = sym_rx.recv(), if sym_stream => {
+                    crate::sym_punch::registered::forward_queued(&mut conn, msg).await?;
                 }
                 _ = timer.tick() => {
                     if SHOULD_EXIT.load(Ordering::SeqCst) {
@@ -1586,18 +1596,11 @@ impl RendezvousMediator {
             &hole,
             std::net::IpAddr::V4(controller),
             Default::default(),
-            // made beside the STUN step, an encrypted stream and never the plain UDP channel:
-            // the answer names this end's mapping
-            async move {
-                let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
-                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
-                Ok(socket)
-            },
-            |answer, mut socket| async move {
+            sym_outgoing(host),
+            |answer| {
                 let mut msg_out = Message::new();
                 msg_out.set_punch_hole_sent(sym_answer_sent(&ph, relay_server, nat_type, &answer));
-                socket.send(&msg_out).await?;
-                Ok(socket)
+                msg_out
             },
         )
         .await?;
@@ -1668,13 +1671,7 @@ impl RendezvousMediator {
                 };
                 sym_answer_sent(&ph, relay_server.clone(), nat_type, &answer)
             },
-            // an encrypted stream, never the plain UDP channel: the answer names this end's
-            // address, and the hints name its ports
-            async move {
-                let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
-                crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
-                Ok(socket)
-            },
+            sym_outgoing(host),
         )
         .await?;
         let peer = served.peer;
@@ -2303,6 +2300,18 @@ fn take_sym_slot(source: std::net::IpAddr, now: Instant) -> Option<PunchSlot> {
         .get_or_insert_with(Default::default)
         .admit(source, now);
     admitted.then_some(slot)
+}
+
+/// The way a symmetric punch's messages (the answer, the S role's hints) leave this end: the
+/// registration stream when it is registered over an encrypted one and heard from lately, else an
+/// encrypted connection of its own to the server, begun at once. Never the plain UDP channel: the
+/// answer names this end's mapping and the hints its ports.
+fn sym_outgoing(host: String) -> crate::sym_punch::registered::Outgoing {
+    crate::sym_punch::registered::Outgoing::new(async move {
+        let mut socket = connect_tcp(&*host, CONNECT_TIMEOUT).await?;
+        crate::secure_tcp_required(&mut socket, &crate::get_key(true).await).await?;
+        Ok(socket)
+    })
 }
 
 /// The `PunchHoleSent` that answers `ph` with `answer`: the echoed `socket_addr` is the proof

@@ -2433,7 +2433,7 @@ impl Client {
         )
         .await
         .map_err(|e| {
-            log::debug!("symmetric punch won but the connection failed: {e}");
+            log::info!("sym punch: the punch won, but its connection failed: {e}");
             anyhow!(detail::KCP_FAIL)
         })?;
         Ok((won, (feedback, rendezvous_server), true))

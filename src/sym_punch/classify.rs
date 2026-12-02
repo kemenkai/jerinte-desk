@@ -129,13 +129,20 @@ pub fn classify(samples: &[SocketAddr], extra_bind: &[SocketAddr]) -> Classifica
         return out;
     }
     let share = |lo: i32, hi: i32| steps.iter().filter(|d| (lo..=hi).contains(*d)).count() * 4 >= steps.len() * 3;
-    if share(1, STEP_MAX) {
+    // Steps all within a few ports are "near" whatever their signs: on a busy exit the order the
+    // mappings are handed out in is blurred by the other hosts, and a one-sided window set by
+    // the sign of the last few steps then misses (field: P moved by tens between rounds, and
+    // the same exit read as EasyInc, EasyDec or Hard from one measurement to the next). The
+    // price is that a two-sided window reaches only half as far to the side the ports really
+    // lie on (`W/2` below the measured port, not `W`). Larger steps keep a one-sided class, when
+    // they are consistently signed.
+    if steps.len() >= 2 && steps.iter().all(|d| d.abs() <= NEAR_STEP_MAX) {
+        out.class = NatClass::EasyInc;
+        out.near = true;
+    } else if share(1, STEP_MAX) {
         out.class = NatClass::EasyInc;
     } else if share(-STEP_MAX, -1) {
         out.class = NatClass::EasyDec;
-    } else if steps.len() >= 2 && steps.iter().all(|d| d.abs() <= NEAR_STEP_MAX) {
-        out.class = NatClass::EasyInc;
-        out.near = true;
     }
     out
 }
@@ -204,6 +211,17 @@ mod tests {
             assert_eq!(c.jumps.len(), jumps, "run {run} socket {no}");
             assert!(!c.ip_varies);
             assert_eq!(c.exit_ip, Some(EXIT_IP));
+            // within 8 ports a socket is near: its probes (a port or three below the STUN one,
+            // the usual gap) lie inside P-W/2..P+W/2-1; with a larger step it is one-sided
+            let ports = addrs(sock);
+            let max_step = ports
+                .windows(2)
+                .map(|w| i32::from(w[1].port()) - i32::from(w[0].port()))
+                .filter(|d| d.abs() <= JUMP_ABS)
+                .map(i32::abs)
+                .max()
+                .unwrap();
+            assert_eq!(c.near, max_step <= NEAR_STEP_MAX, "run {run} socket {no}: {max_step}");
         }
         assert_eq!(EXPECTED.len(), 20);
     }
@@ -232,8 +250,12 @@ mod tests {
 
     #[test]
     fn decreasing_is_easy_dec() {
+        // steps beyond a few ports, all downwards: a one-sided class
+        let c = classify(&on(&[5000, 4990, 4978, 4965, 4950]), &[]);
+        assert_eq!((c.class, c.near), (NatClass::EasyDec, false));
+        // within a few ports it is near, whichever way they go
         let c = classify(&on(&[5000, 4999, 4997, 4996, 4995]), &[]);
-        assert_eq!(c.class, NatClass::EasyDec);
+        assert_eq!((c.class, c.near), (NatClass::EasyInc, true));
     }
 
     #[test]
@@ -259,11 +281,14 @@ mod tests {
         let c = classify(&on(&[5000, 5002, 5001, 5003, 9000, 9002, 9001]), &[]);
         assert_eq!((c.class, c.near), (NatClass::EasyInc, true));
         // the easy classes stay what they were, and are not near
-        let c = classify(&on(&[5000, 5001, 5003, 5004, 5006]), &[]);
+        let c = classify(&on(&[5000, 5010, 5021, 5033, 5046]), &[]);
         assert_eq!((c.class, c.near), (NatClass::EasyInc, false));
+        // even steps of 1 are near: no sign to trust
+        let c = classify(&on(&[5000, 5001, 5002, 5003]), &[]);
+        assert_eq!((c.class, c.near), (NatClass::EasyInc, true));
     }
 
-    /// The controller's measurements of the second field run (steps between the ports of the
+    /// The controller's measurements of the second to fourth field runs (steps between the ports of the
     /// servers asked back to back from one socket, a busy server exit): all of them within a few
     /// ports, in no one direction; the exit it came from was hit by a prediction twice.
     const FIELD_STEPS: &[&[i32]] = &[
@@ -312,6 +337,46 @@ mod tests {
         &[-2, -1, -2],
         &[-1, 2, 3, 1, -2, -1],
         &[3, 1, 1, -7, -1],
+        &[-3, 1, 5, -1],
+        &[4, -3, 2, -1, 5],
+        &[5, -1, 3, -5, -1, 2],
+        &[-6, 1, 4, -1, -2, -3],
+        &[-2, -4, 5, -3, -1],
+        &[-2, 4, -3, 5, -7],
+        &[-4, 2, 4],
+        &[-1, -5, 2],
+        &[-3, 5, -4, 3, 3, -1],
+        &[-2, 1, -2, 6, -7],
+        &[4, -1, 3, -4, 3],
+        &[3, 1, -3, 1, 3, 1],
+        &[-6, 7, -5, 1],
+        &[-3, -2, -1, 7],
+        &[1, -2, -3, 1, 5],
+        &[-3, 1, 4, 1, -2],
+        &[-6, 5, 2, -5, 1, 1],
+        &[-3, -1, 2, 1, 2, 1],
+        &[4, -6, 4, -3, 6],
+        &[2, -6, 7, -4, 2, -3],
+        &[-1, -3, 1],
+        &[4, -1, -1, -3],
+        &[2, -7, 2, 1, 3],
+        &[4, -7, 6, -1],
+        &[3, -4, -1, 7, 2],
+        &[2, -4, 1, 5, -3],
+        &[1, 1, -3, 5, 1, -2],
+        &[6, 1, -6, 3, 1, -3],
+        &[7, -4, -1, -1, 5],
+        &[-3, 2, -4, 6],
+        &[-3, 6, -5, 6, -3],
+        &[3, -1, -3],
+        &[5, -4, 5, 1],
+        &[3, 2, -3, -3],
+        &[-2, -4, 5, -4, -2, 3],
+        &[-5, 3, -2, 3, -2, -3],
+        &[-7, 4, 1, -4, 2],
+        &[-7, 2, 3, -2, -2, 5],
+        &[5, -1, -3, -3, 4, -3],
+        &[2, 3, -1, -6, 1],
     ];
 
     #[test]
@@ -338,7 +403,7 @@ mod tests {
             }
         }
         assert_eq!(easy + near, FIELD_STEPS.len());
-        assert!(near > 30, "most of them are only near: {near} of {}", FIELD_STEPS.len());
+        assert_eq!((easy, near), (0, FIELD_STEPS.len()), "all of them are within a few ports: near");
     }
 
     #[test]

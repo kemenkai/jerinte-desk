@@ -3224,10 +3224,10 @@ fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     packet
 }
 
-/// Fork: whether `packet` is a UDP punch probe (the `punch_udp` handshake's, not the symmetric
-/// punch's own packets).
-pub fn is_punch_probe(packet: &[u8]) -> bool {
-    punch_tid(packet, &PUNCH_PROBE).is_some()
+/// Fork: the acknowledgement of `packet` if it is a UDP punch probe (the `punch_udp` handshake's,
+/// not the symmetric punch's own packets), else `None`.
+pub fn punch_ack_for(packet: &[u8]) -> Option<[u8; PUNCH_PACKET_LEN]> {
+    punch_tid(packet, &PUNCH_PROBE).map(|tid| punch_packet(&PUNCH_ACK, tid))
 }
 
 fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {

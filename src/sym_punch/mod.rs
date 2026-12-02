@@ -16,6 +16,7 @@ mod fixture;
 pub mod leg;
 pub mod packet;
 pub mod plan;
+pub mod registered;
 pub mod s_side;
 pub mod stun;
 pub mod t_side;
