@@ -517,22 +517,43 @@ impl Subscriber for ConnInner {
 
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
 
+const VIDEO_RATE_WINDOW: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Default)]
 struct VideoBytesAckState {
     bytes_received: u64,
     received_at_ms: u64,
     local_received_at: Option<Instant>,
+    local_received_at_ms: u64,
+    rate_anchor: Option<(Instant, u64)>,
+    delivered_kbps: Option<f32>,
     supported: bool,
 }
 
 impl VideoBytesAckState {
     fn record(&mut self, ack: &VideoBytesAck, now: Instant) {
-        if ack.video_bytes_received == 0 || ack.video_bytes_received < self.bytes_received {
+        if ack.video_bytes_received == 0 || ack.video_bytes_received <= self.bytes_received {
             return;
+        }
+        // Rate over at least VIDEO_RATE_WINDOW of local ACK arrivals (ACKs come every ~50 ms,
+        // too short for one sample), smoothed with the previous window.
+        match self.rate_anchor {
+            None => self.rate_anchor = Some((now, ack.video_bytes_received)),
+            Some((at, bytes)) => {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed >= VIDEO_RATE_WINDOW {
+                    let sample = (ack.video_bytes_received - bytes) as f32 * 8.0
+                        / elapsed.as_millis().max(1) as f32;
+                    self.delivered_kbps =
+                        Some(self.delivered_kbps.map_or(sample, |p| p * 0.5 + sample * 0.5));
+                    self.rate_anchor = Some((now, ack.video_bytes_received));
+                }
+            }
         }
         self.bytes_received = ack.video_bytes_received;
         self.received_at_ms = ack.received_at_ms;
         self.local_received_at = Some(now);
+        self.local_received_at_ms = hbb_common::get_time() as u64;
         self.supported = true;
     }
 
@@ -562,6 +583,21 @@ mod video_bytes_ack_tests {
         assert_eq!(state.bytes_received, 80);
         assert_eq!(state.received_at_ms, 123); // a stale ack is ignored entirely
         assert_eq!(state.in_flight_bytes(50), 0);
+    }
+
+    #[test]
+    fn delivered_rate_uses_ack_progress_and_smooths_samples() {
+        let first = Instant::now();
+        let mut state = VideoBytesAckState::default();
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = 10_000;
+        state.record(&ack, first);
+        ack.video_bytes_received = 20_000;
+        state.record(&ack, first + Duration::from_secs(1));
+        assert_eq!(state.delivered_kbps, Some(80.0));
+        ack.video_bytes_received = 25_000;
+        state.record(&ack, first + Duration::from_secs(2));
+        assert_eq!(state.delivered_kbps, Some(60.0));
     }
 
     #[test]
@@ -793,6 +829,8 @@ impl Connection {
             self.video_bytes_ack
                 .local_received_at
                 .map(|instant| instant.into_std()),
+            self.video_bytes_ack.delivered_kbps,
+            Some(self.video_bytes_ack.local_received_at_ms),
         );
     }
 

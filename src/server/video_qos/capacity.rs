@@ -1489,6 +1489,25 @@ impl VideoQoS {
         held_up: Duration,
         elapsed: Duration,
     ) {
+        self.update_display_rates_with_ack(
+            video_service_name,
+            sent_bytes,
+            sent_frames,
+            held_up,
+            elapsed,
+            None,
+        );
+    }
+
+    pub fn update_display_rates_with_ack(
+        &mut self,
+        video_service_name: &str,
+        sent_bytes: usize,
+        sent_frames: usize,
+        held_up: Duration,
+        elapsed: Duration,
+        delivered_kbps: Option<f32>,
+    ) {
         let secs = elapsed.as_secs_f32();
         if secs <= 0.0 {
             return;
@@ -1514,7 +1533,19 @@ impl VideoQoS {
         let Some(display) = self.displays.get_mut(video_service_name) else {
             return;
         };
+        let window_blocked = display.window_wait_ms >= WINDOW_WAIT_MEANINGFUL_MS;
+        display.window_blocked_period = window_blocked;
         display.window_wait_ms = 0;
+        let delivered_kbps = delivered_kbps.map(|sample| {
+            let smoothed = display
+                .delivered_kbps
+                .map_or(sample, |previous| previous * 0.5 + sample * 0.5);
+            display.delivered_kbps = Some(smoothed);
+            smoothed
+        });
+        if delivered_kbps.is_none() {
+            display.delivered_kbps = None;
+        }
         display.rates.push(
             (sent_bytes as f32 * 8.0 / 1000.0 / secs) as u32,
             held_up.as_secs_f32() / secs,
@@ -1523,14 +1554,80 @@ impl VideoQoS {
         );
         // With one encoder its nominal bitrate is the one stored; with more, whose it is is not
         // known here.
-        if alone && display.hardware {
+        if alone && display.hardware && !window_blocked {
             let fps = encoder_fps(display).unwrap_or(DEFAULT_ENCODER_FPS);
             match display.rates.last_smooth().filter(|_| steady) {
                 Some((sent, frames)) => self.capacity.learn_output(sent, frames, nominal, fps),
                 None => self.capacity.no_word_of_output(),
             }
         }
+        let blocked_for = display.window_blocked_for;
+        self.cut_on_window(video_service_name, blocked_for, delivered_kbps);
         self.keep_under_limits();
+    }
+
+    fn cut_on_window(
+        &mut self,
+        _video_service_name: &str,
+        blocked_for: Duration,
+        delivered_kbps: Option<f32>,
+    ) {
+        if blocked_for < WINDOW_DIRECT_CUT_AFTER || !self.in_vbr_state() {
+            return;
+        }
+        let Some(delivered_kbps) = delivered_kbps.filter(|rate| rate.is_finite() && *rate > 0.0)
+        else {
+            return;
+        };
+        let nominal = self.bitrate();
+        if nominal == 0 || delivered_kbps >= nominal as f32 * 0.8 {
+            return;
+        }
+        // The 200 ms in-flight allowance absorbs an isolated SCTP retransmit. Random 3% loss
+        // therefore does not reach this path unless it also keeps the window blocked and leaves
+        // the cumulative ACK rate below 80% for the same sustained interval.
+        let (from, least, most) = (
+            self.ratio,
+            self.min_ratio(),
+            (self.max_ratio() * MAX_BR_MULTIPLE).max(self.min_ratio()),
+        );
+        let now = self.now();
+        if self.capacity.draining(now) {
+            return;
+        }
+        let evidence = Evidence {
+            delivered_kbps: delivered_kbps as u32,
+            sent_kbps: nominal,
+            fell_short: true,
+            shrinking: false,
+            fell_short_at: None,
+            queue_stood: true,
+            nominal_kbps: nominal,
+            overshoot: self.overshoot(),
+            held_up: 1.0,
+            queue_ms: 0,
+            confirmed: true,
+            measured: (delivered_kbps as u64 * 125, Duration::from_secs(1)),
+        };
+        if !self.capacity.cut(&evidence, now) {
+            return;
+        }
+        let Some(allowed) = self.capacity.allowed_kbps(now) else {
+            return;
+        };
+        let to = ratio_for_kbps(self.bitrate_ratio, nominal, evidence.overshoot, allowed)
+            .min(from)
+            .max(from * DEEPEST_CUT)
+            .max(least)
+            .clamp(least, most);
+        if to >= from {
+            return;
+        }
+        self.capacity.end_start();
+        self.ratio = to;
+        self.note_ratio_change(from, most, true);
+        self.reset_send_counters();
+        self.adjust_ratio_instant = now;
     }
 
     /// A video loop's second is over and the ratio is what the next one runs at.

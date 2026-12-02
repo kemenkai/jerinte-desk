@@ -68,6 +68,8 @@ const HISTORY_DELAY_LEN: usize = 2;
 const ADJUST_RATIO_INTERVAL: usize = 3; // Adjust quality ratio every 3 seconds
 const DYNAMIC_SCREEN_THRESHOLD: usize = 2; // Allow increase quality ratio if encode more than 2 times in one second
 const DELAY_THRESHOLD_150MS: u32 = 150; // 150ms is the threshold for good network condition
+const WINDOW_WAIT_MEANINGFUL_MS: u64 = 100;
+const WINDOW_DIRECT_CUT_AFTER: Duration = Duration::from_millis(600);
 const RESTORE_GUARD_SAMPLES: u8 = 5; // A restored level that congests this soon is lowered
 
 #[derive(Default, Debug, Clone)]
@@ -294,6 +296,10 @@ struct DisplayData {
     rates: capacity::Rates, // fork: what its video loop encoded and waited, second by second
     window_wait_ms: u64,
     window_blocked: bool,
+    window_blocked_period: bool,
+    window_blocked_for: Duration,
+    window_blocked_at: Option<Instant>,
+    delivered_kbps: Option<f32>,
     restartable: bool,      // fork: its encoder may be created again for another bitrate
     restart: bool,          // fork: and is to be, for the ratio its video loop now reads
     hardware: bool,         // fork: its encoder is a hardware one, sized for a frame rate
@@ -693,7 +699,13 @@ impl VideoQoS {
         self.adjust_fps();
         let abr_enabled = self.in_vbr_state();
         if abr_enabled {
-            self.climb_from_start(send_counter);
+            if !self
+                .displays
+                .values()
+                .any(|display| display.window_blocked_period)
+            {
+                self.climb_from_start(send_counter);
+            }
             if self.since(self.adjust_ratio_instant).as_secs() >= ADJUST_RATIO_INTERVAL as u64 {
                 let dynamic_screen = self
                     .displays
@@ -718,8 +730,19 @@ impl VideoQoS {
     }
 
     pub fn record_window_frame(&mut self, name: &str, blocked: bool) {
+        let now = self.now();
         if let Some(display) = self.displays.get_mut(name) {
             display.window_blocked = blocked;
+            if blocked {
+                if let Some(previous) = display.window_blocked_at.replace(now) {
+                    display.window_blocked_for = display
+                        .window_blocked_for
+                        .saturating_add(now.saturating_duration_since(previous));
+                }
+            } else {
+                display.window_blocked_at = None;
+                display.window_blocked_for = Duration::ZERO;
+            }
         }
     }
 
@@ -810,6 +833,15 @@ impl VideoQoS {
             .values()
             .filter_map(|u| u.delay.ratio_reduction())
             .reduce(f32::min);
+        if reduction.is_none()
+            && self
+                .displays
+                .values()
+                .any(|display| display.window_blocked_period)
+        {
+            self.reset_send_counters();
+            return;
+        }
         if reduction.is_none() && max_delay >= DELAY_THRESHOLD_150MS {
             // Elevated but unconfirmed: no change, and no cooldown either, so a
             // confirmation on the next reply is acted on at once.

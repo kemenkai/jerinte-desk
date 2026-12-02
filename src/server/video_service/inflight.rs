@@ -2,7 +2,7 @@ use super::VideoSource;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     thread,
@@ -14,11 +14,14 @@ pub const QUEUE_ALLOWANCE: Duration = Duration::from_millis(200);
 const MIN_RTT: u32 = 20;
 const MAX_WAIT: Duration = Duration::from_millis(50);
 const POLL_INTERVAL: Duration = Duration::from_millis(1);
+const ACK_RATE_MAX_AGE: Duration = Duration::from_secs(1);
 
 type Subscription = (VideoSource, usize);
 
 pub(in crate::server) struct ConnectionState {
     bytes: AtomicU64,
+    delivered_kbps: AtomicU32,
+    last_ack_ms: AtomicU64,
     supported: AtomicBool,
     closed: AtomicBool,
     subscriptions: Mutex<HashSet<Subscription>>,
@@ -29,6 +32,8 @@ impl ConnectionState {
     fn new() -> Self {
         Self {
             bytes: AtomicU64::new(0),
+            delivered_kbps: AtomicU32::new(0),
+            last_ack_ms: AtomicU64::new(0),
             supported: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             subscriptions: Mutex::new(HashSet::new()),
@@ -60,6 +65,11 @@ impl ConnectionState {
 
     pub(in crate::server) fn supported(&self) -> bool {
         self.supported.load(Ordering::Acquire)
+    }
+
+    fn delivered_kbps(&self) -> Option<f32> {
+        let rate = f32::from_bits(self.delivered_kbps.load(Ordering::Acquire));
+        (rate.is_finite() && rate > 0.0).then_some(rate)
     }
 
     pub(in crate::server) fn last_ack(&self) -> Option<Instant> {
@@ -128,7 +138,14 @@ pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
     }
 }
 
-pub(in crate::server) fn publish(id: i32, bytes: u64, supported: bool, last_ack: Option<Instant>) {
+pub(in crate::server) fn publish(
+    id: i32,
+    bytes: u64,
+    supported: bool,
+    last_ack: Option<Instant>,
+    delivered_kbps: Option<f32>,
+    last_ack_ms: Option<u64>,
+) {
     let state = REGISTRY.lock().unwrap().connections.get(&id).cloned();
     let Some(state) = state else {
         return;
@@ -137,8 +154,36 @@ pub(in crate::server) fn publish(id: i32, bytes: u64, supported: bool, last_ack:
         return;
     }
     state.bytes.store(bytes, Ordering::Release);
+    state.delivered_kbps.store(
+        delivered_kbps
+            .filter(|rate| rate.is_finite() && *rate > 0.0)
+            .unwrap_or_default()
+            .to_bits(),
+        Ordering::Release,
+    );
+    state
+        .last_ack_ms
+        .store(last_ack_ms.unwrap_or_default(), Ordering::Release);
     state.supported.store(supported, Ordering::Release);
     *state.last_ack.lock().unwrap() = last_ack;
+}
+
+pub(super) fn slowest_delivered_kbps(source: VideoSource, display: usize) -> Option<f32> {
+    let now_ms = hbb_common::get_time() as u64;
+    let registry = REGISTRY.lock().unwrap();
+    let states = registry
+        .subscriptions
+        .get(&(source, display))?
+        .values()
+        .filter(|state| !state.closed.load(Ordering::Acquire) && state.supported())
+        .map(|state| {
+            (now_ms.saturating_sub(state.last_ack_ms.load(Ordering::Acquire))
+                <= ACK_RATE_MAX_AGE.as_millis() as u64)
+                .then(|| state.delivered_kbps())
+                .flatten()
+        })
+        .collect::<Option<Vec<_>>>()?;
+    states.into_iter().reduce(f32::min)
 }
 
 pub(in crate::server) fn remove_connection(id: i32) {
@@ -251,8 +296,8 @@ mod tests {
         subscribe_service("monitor100", monitor);
         subscribe_service("monitor101", monitor);
         subscribe_service("camera100", camera);
-        publish(monitor, 12, true, None);
-        publish(camera, 34, true, None);
+        publish(monitor, 12, true, None, None, None);
+        publish(camera, 34, true, None, None, None);
         assert_eq!(subscriber_ids(VideoSource::Monitor, 100), vec![monitor]);
         assert_eq!(subscriber_ids(VideoSource::Monitor, 101), vec![monitor]);
         assert_eq!(subscriber_ids(VideoSource::Camera, 100), vec![camera]);
@@ -270,7 +315,7 @@ mod tests {
         unsubscribe_service("monitor100", monitor);
         unsubscribe_service("monitor101", monitor);
         assert!(!REGISTRY.lock().unwrap().connections.contains_key(&monitor));
-        publish(monitor, 99, true, None);
+        publish(monitor, 99, true, None, None, None);
         assert_eq!(state.bytes(), 12);
         remove_connection(camera);
     }
@@ -279,7 +324,7 @@ mod tests {
     fn wait_times_out_and_unsubscribe_releases_cached_state() {
         let connection = id();
         subscribe_service("monitor102", connection);
-        publish(connection, 1_000_000, true, None);
+        publish(connection, 1_000_000, true, None, None, None);
         let (elapsed, blocked) = wait(VideoSource::Monitor, 102, Some(1.0), Some(20));
         assert!(blocked);
         assert!(elapsed >= MAX_WAIT);
@@ -294,16 +339,16 @@ mod tests {
     fn wait_ends_early_when_ack_drains_and_ignores_unsupported_peers() {
         let connection = id();
         subscribe_service("camera103", connection);
-        publish(connection, 1_000_000, false, None);
+        publish(connection, 1_000_000, false, None, None, None);
         let (elapsed, blocked) = wait(VideoSource::Camera, 103, Some(1.0), Some(20));
         assert!(!blocked && elapsed == Duration::ZERO);
-        publish(connection, 1_000_000, true, None);
+        publish(connection, 1_000_000, true, None, None, None);
         // The same display index of the other source is not affected.
         let (_, blocked) = wait(VideoSource::Monitor, 103, Some(1.0), Some(20));
         assert!(!blocked);
         let drain = thread::spawn(move || {
             thread::sleep(Duration::from_millis(10));
-            publish(connection, 0, true, None);
+            publish(connection, 0, true, None, None, None);
         });
         let (elapsed, blocked) = wait(VideoSource::Camera, 103, Some(1.0), Some(20));
         drain.join().unwrap();

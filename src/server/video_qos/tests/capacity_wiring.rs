@@ -67,6 +67,96 @@ fn settle(qos: &mut VideoQoS) {
     }
 }
 
+fn window_second(qos: &mut VideoQoS, wait_ms: u64, delivered_kbps: Option<f32>) {
+    qos.advance_ms(1000);
+    sync(qos);
+    qos.record_window_wait(DISPLAY, Duration::from_millis(wait_ms));
+    if wait_ms >= 100 {
+        qos.record_window_frame(DISPLAY, true);
+        qos.advance_ms(700);
+        qos.record_window_frame(DISPLAY, true);
+    }
+    qos.update_display_rates_with_ack(
+        DISPLAY,
+        800_000,
+        60,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        delivered_kbps,
+    );
+    sync(qos);
+}
+
+#[test]
+fn ack_window_cuts_a_narrowed_path_in_one_second() {
+    let mut qos = session(6.4);
+    let before = qos.ratio();
+    window_second(&mut qos, 120, Some(3_000.0));
+    assert!(qos.ratio() < before, "ratio {} was not cut", qos.ratio());
+    assert!(qos.ratio() >= qos.min_ratio());
+    assert!(qos.ratio() < before * 0.8);
+}
+
+#[test]
+fn high_rate_with_random_loss_does_not_cut_without_window_blocking() {
+    let mut qos = session(6.4);
+    let before = qos.ratio();
+    for _ in 0..5 {
+        window_second(&mut qos, 0, Some(49_000.0));
+    }
+    assert_eq!(qos.ratio(), before);
+    assert!(!qos.capacity.has_ceiling());
+}
+
+#[test]
+fn random_loss_blocking_the_window_but_delivering_the_target_does_not_cut() {
+    // 3% loss: SCTP retransmits stall the window now and then, yet the ACKs still advance
+    // at about the target rate, so the delivered-rate condition keeps the direct cut off.
+    let mut qos = session(6.4);
+    let before = qos.ratio();
+    let target = qos.bitrate() as f32;
+    for _ in 0..5 {
+        window_second(&mut qos, 120, Some(target * 0.95));
+    }
+    assert_eq!(qos.ratio(), before);
+    assert!(!qos.capacity.has_ceiling());
+}
+
+#[test]
+fn window_blocking_does_not_raise_the_rate() {
+    let mut qos = session(6.4);
+    let before = qos.ratio();
+    for _ in 0..3 {
+        window_second(&mut qos, 120, Some(50_000.0));
+        qos.update_display_data(DISPLAY, 60);
+    }
+    assert!(qos.ratio() <= before);
+}
+
+#[test]
+fn window_blocking_holds_startup_rate_and_missing_ack_keeps_legacy_path() {
+    let mut qos = super::smoke::session(60, Quality::Balanced);
+    qos.abr_config = true;
+    qos.new_display(DISPLAY.to_owned());
+    qos.user_image_quality(1, 300 << 8);
+    qos.set_support_changing_quality(DISPLAY, true);
+    sync(&mut qos);
+    assert!(qos.capacity.starting());
+    let before = qos.ratio();
+    for _ in 0..3 {
+        window_second(&mut qos, 120, None);
+        qos.update_display_data(DISPLAY, 60);
+    }
+    assert_eq!(qos.ratio(), before);
+    assert!(!qos.capacity.has_ceiling());
+
+    let mut old_peer = session(6.4);
+    let before = old_peer.ratio();
+    old_peer.update_display_rates(DISPLAY, 800_000, 60, Duration::ZERO, Duration::from_secs(1));
+    assert_eq!(old_peer.ratio(), before);
+    assert!(!old_peer.capacity.has_ceiling());
+}
+
 #[test]
 fn a_full_path_is_left_in_one_step_and_the_viewer_is_told() {
     let mut qos = session(3.5);

@@ -957,6 +957,8 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut second_instant,
             &mut held_up,
             &sp.name(),
+            vs.source,
+            display_idx,
         )?;
         // Fork: whether this round has a new picture, for whether a pace says the screen changes.
         let captured_before = send_counter;
@@ -1788,6 +1790,8 @@ fn check_qos(
     second_instant: &mut Instant,
     held_up: &mut Duration,
     name: &str,
+    source: VideoSource,
+    display: usize,
 ) -> ResultType<()> {
     let mut video_qos = VIDEO_QOS.lock().unwrap();
     *spf = video_qos.spf();
@@ -1845,12 +1849,14 @@ fn check_qos(
                 }
             }
         }
-        video_qos.update_display_rates(
+        let delivered_kbps = inflight::slowest_delivered_kbps(source, display);
+        video_qos.update_display_rates_with_ack(
             &name,
             SENT_BYTES.with(|bytes| bytes.replace(0)),
             SENT_FRAMES.with(|frames| frames.replace(0)),
             std::mem::take(held_up),
             elapsed,
+            delivered_kbps,
         );
         let frames = VideoQoS::frames_or_paced(*send_counter, std::mem::take(paced));
         video_qos.update_display_data(&name, frames);
