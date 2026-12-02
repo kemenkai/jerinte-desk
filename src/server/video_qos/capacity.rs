@@ -1187,6 +1187,33 @@ impl VideoQoS {
         self.pace_kbps
     }
 
+    pub fn inflight_window_inputs(
+        &self,
+        name: &str,
+        encoder_target_kbps: u32,
+        conn_ids: &[i32],
+    ) -> (Option<f32>, Option<u32>) {
+        if !self.displays.contains_key(name) {
+            return (None, None);
+        }
+        let displays = self.displays.len().max(1) as f32;
+        let limit = match (self.relay_kbps(), self.capacity.allowed_kbps(self.now())) {
+            (Some(relay), Some(path)) => Some(relay.min(path / displays)),
+            (relay, path) => relay.or(path.map(|path| path / displays)),
+        };
+        let target = (encoder_target_kbps > 0).then_some(encoder_target_kbps as f32);
+        let rate = match (limit, target) {
+            (Some(limit), Some(target)) => Some(limit.min(target)),
+            (limit, target) => limit.or(target),
+        };
+        let rtt = conn_ids
+            .iter()
+            .filter_map(|id| self.users.get(id))
+            .filter_map(|user| user.delay.rtt_calculator.get_rtt())
+            .max();
+        (rate, rtt)
+    }
+
     /// The frames a video loop says it encoded in a second, for whether the screen changes: a
     /// loop that was paced had a picture to send, however few frames that came to.
     pub fn frames_or_paced(send_counter: usize, paced: bool) -> usize {
@@ -1487,6 +1514,7 @@ impl VideoQoS {
         let Some(display) = self.displays.get_mut(video_service_name) else {
             return;
         };
+        display.window_wait_ms = 0;
         display.rates.push(
             (sent_bytes as f32 * 8.0 / 1000.0 / secs) as u32,
             held_up.as_secs_f32() / secs,
@@ -1833,6 +1861,113 @@ impl VideoQoS {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inflight_inputs_use_display_limits_and_local_target_without_changing_qos() {
+        let mut qos = VideoQoS::default();
+        qos.test_now = Some(Instant::now());
+        qos.new_display("one".into());
+        qos.new_display("two".into());
+        qos.users.insert(1, UserData::default());
+        qos.user_relayed(1, true);
+        qos.store_bitrate(123);
+        qos.displays.get_mut("one").unwrap().rates.push(1, 0.0, 1);
+        assert_eq!(
+            qos.inflight_window_inputs("one", 6_000, &[]),
+            (Some(6_000.0), None)
+        );
+        assert_eq!(qos.inflight_window_inputs("one", 0, &[]), (None, None));
+        assert!(qos.capacity.cut(&evidence(8_000, 20_000, 0.0), qos.now()));
+        qos.pace_kbps = Some(9_100.0);
+        qos.ratio_cap = Some(0.7);
+        let ratio = qos.ratio;
+        assert_eq!(
+            qos.inflight_window_inputs("one", 6_000, &[]).0,
+            Some(2_000.0)
+        );
+        assert_eq!(
+            qos.inflight_window_inputs("one", 1_000, &[]).0,
+            Some(1_000.0)
+        );
+        assert_eq!(qos.inflight_window_inputs("one", 0, &[]).0, Some(2_000.0));
+        qos.relay_cap_kbps = 3_000;
+        assert_eq!(
+            qos.inflight_window_inputs("one", 6_000, &[]).0,
+            Some(1_500.0)
+        );
+        qos.relay_cap_kbps = 6_000;
+        assert_eq!(
+            qos.inflight_window_inputs("one", 6_000, &[]).0,
+            Some(2_000.0)
+        );
+        assert_eq!(qos.capacity.allowed_kbps(qos.now()), Some(4_000.0));
+        assert_eq!(qos.pace_kbps, Some(9_100.0));
+        assert_eq!(qos.ratio_cap, Some(0.7));
+        assert_eq!(qos.ratio, ratio);
+        qos.capacity.forget_ceiling();
+        assert_eq!(
+            qos.inflight_window_inputs("one", 6_000, &[]).0,
+            Some(3_000.0)
+        );
+        assert_eq!(
+            qos.inflight_window_inputs("one", 1_000, &[]).0,
+            Some(1_000.0)
+        );
+        assert_eq!(
+            qos.inflight_window_inputs("missing", 6_000, &[]),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn inflight_rtt_is_the_largest_subscribed_baseline_without_a_floor() {
+        let mut qos = VideoQoS::default();
+        qos.new_display("one".into());
+        for (id, rtt) in [(1, 5), (2, 90), (3, 500)] {
+            let mut user = UserData::default();
+            user.delay.rtt_calculator.update(rtt);
+            qos.users.insert(id, user);
+        }
+        qos.users.insert(4, UserData::default());
+        qos.users
+            .get_mut(&1)
+            .unwrap()
+            .delay
+            .rtt_calculator
+            .update(800);
+        assert_eq!(
+            qos.inflight_window_inputs("one", 0, &[1, 2, 4, 99]).1,
+            Some(90)
+        );
+        assert_eq!(qos.inflight_window_inputs("one", 0, &[1]).1, Some(5));
+        assert_eq!(qos.inflight_window_inputs("one", 0, &[4, 99]).1, None);
+        assert_eq!(qos.inflight_window_inputs("one", 0, &[]).1, None);
+    }
+
+    #[test]
+    fn window_wait_accumulates_until_rates_update_and_keeps_last_frame_state() {
+        let mut qos = VideoQoS::default();
+        qos.new_display("one".into());
+        qos.new_display("two".into());
+        qos.record_window_wait("missing", Duration::from_millis(50));
+        assert_eq!(qos.window_wait("missing"), None);
+        assert_eq!(qos.window_wait("one"), Some((0, false)));
+        qos.record_window_wait("one", Duration::from_millis(20));
+        qos.record_window_wait("one", Duration::from_millis(30));
+        assert_eq!(qos.window_wait("one"), Some((50, false)));
+        qos.record_window_wait("one", Duration::from_millis(10));
+        qos.record_window_wait("two", Duration::from_millis(7));
+        qos.record_window_frame("one", true);
+        qos.update_display_rates("one", 0, 0, Duration::ZERO, Duration::ZERO);
+        assert_eq!(qos.window_wait("one"), Some((60, true)));
+        qos.update_display_rates("one", 0, 0, Duration::ZERO, Duration::from_secs(1));
+        assert_eq!(qos.window_wait("one"), Some((0, true)));
+        assert_eq!(qos.window_wait("two"), Some((7, false)));
+        qos.record_window_wait("one", Duration::from_millis(3));
+        assert_eq!(qos.window_wait("one"), Some((3, true)));
+        qos.record_window_frame("one", false);
+        assert_eq!(qos.window_wait("one"), Some((3, false)));
+    }
 
     fn evidence(delivered_kbps: u32, sent_kbps: u32, held_up: f32) -> Evidence {
         Evidence {

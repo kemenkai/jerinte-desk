@@ -785,6 +785,17 @@ impl Connection {
         self.video_bytes_ack.in_flight_bytes(self.video_bytes_sent)
     }
 
+    fn publish_video_in_flight(&self) {
+        video_service::inflight::publish(
+            self.inner.id(),
+            self.video_in_flight_bytes(),
+            self.video_bytes_ack.supported,
+            self.video_bytes_ack
+                .local_received_at
+                .map(|instant| instant.into_std()),
+        );
+    }
+
     pub async fn start(
         addr: SocketAddr,
         stream: super::Stream,
@@ -1375,6 +1386,7 @@ impl Connection {
                         Some(message::Union::VideoFrame(_))
                     ) {
                         conn.video_bytes_sent += value.compute_size();
+                        conn.publish_video_in_flight();
                     }
                 },
                 Some((instant, value)) = rx.recv() => {
@@ -4307,6 +4319,7 @@ impl Connection {
                     }
                     Some(misc::Union::VideoBytesAck(ack)) => {
                         self.video_bytes_ack.record(&ack, Instant::now());
+                        self.publish_video_in_flight();
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
                         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5713,6 +5726,7 @@ impl Connection {
             return;
         }
         self.closed = true;
+        video_service::inflight::remove_connection(self.inner.id());
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
         //
@@ -7242,6 +7256,7 @@ impl Default for PortableState {
 
 impl Drop for Connection {
     fn drop(&mut self) {
+        video_service::inflight::remove_connection(self.inner.id());
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             self.release_pressed_modifiers();

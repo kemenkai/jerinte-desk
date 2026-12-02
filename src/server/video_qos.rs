@@ -292,6 +292,8 @@ struct DisplayData {
     send_counter: usize, // Number of times encode during period
     support_changing_quality: bool,
     rates: capacity::Rates, // fork: what its video loop encoded and waited, second by second
+    window_wait_ms: u64,
+    window_blocked: bool,
     restartable: bool,      // fork: its encoder may be created again for another bitrate
     restart: bool,          // fork: and is to be, for the ratio its video loop now reads
     hardware: bool,         // fork: its encoder is a hardware one, sized for a frame rate
@@ -705,6 +707,26 @@ impl VideoQoS {
             self.follow_target();
         }
         self.second_ends(); // fork: the ratio the display's next second runs at
+    }
+
+    pub fn record_window_wait(&mut self, name: &str, waited: Duration) {
+        if let Some(display) = self.displays.get_mut(name) {
+            display.window_wait_ms = display
+                .window_wait_ms
+                .saturating_add(waited.as_millis().min(u64::MAX as u128) as u64);
+        }
+    }
+
+    pub fn record_window_frame(&mut self, name: &str, blocked: bool) {
+        if let Some(display) = self.displays.get_mut(name) {
+            display.window_blocked = blocked;
+        }
+    }
+
+    pub fn window_wait(&self, name: &str) -> Option<(u64, bool)> {
+        self.displays
+            .get(name)
+            .map(|display| (display.window_wait_ms, display.window_blocked))
     }
 
     #[inline]

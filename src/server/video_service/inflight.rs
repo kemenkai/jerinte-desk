@@ -1,0 +1,314 @@
+use super::VideoSource;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+// Generous on purpose: leave room for 3% random loss and SCTP retransmission.
+pub const QUEUE_ALLOWANCE: Duration = Duration::from_millis(200);
+const MIN_RTT: u32 = 20;
+const MAX_WAIT: Duration = Duration::from_millis(50);
+const POLL_INTERVAL: Duration = Duration::from_millis(1);
+
+type Subscription = (VideoSource, usize);
+
+pub(in crate::server) struct ConnectionState {
+    bytes: AtomicU64,
+    supported: AtomicBool,
+    closed: AtomicBool,
+    subscriptions: Mutex<HashSet<Subscription>>,
+    pub(in crate::server) last_ack: Mutex<Option<Instant>>,
+}
+
+impl ConnectionState {
+    fn new() -> Self {
+        Self {
+            bytes: AtomicU64::new(0),
+            supported: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+            subscriptions: Mutex::new(HashSet::new()),
+            last_ack: Mutex::new(None),
+        }
+    }
+
+    fn subscribe(&self, key: Subscription) {
+        self.closed.store(false, Ordering::Release);
+        self.subscriptions.lock().unwrap().insert(key);
+    }
+
+    fn unsubscribe(&self, key: Subscription) {
+        self.subscriptions.lock().unwrap().remove(&key);
+    }
+
+    fn is_active(&self, key: Subscription) -> bool {
+        !self.closed.load(Ordering::Acquire) && self.subscriptions.lock().unwrap().contains(&key)
+    }
+
+    fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.subscriptions.lock().unwrap().clear();
+    }
+
+    pub(in crate::server) fn bytes(&self) -> u64 {
+        self.bytes.load(Ordering::Acquire)
+    }
+
+    pub(in crate::server) fn supported(&self) -> bool {
+        self.supported.load(Ordering::Acquire)
+    }
+
+    pub(in crate::server) fn last_ack(&self) -> Option<Instant> {
+        *self.last_ack.lock().unwrap()
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    connections: HashMap<i32, Arc<ConnectionState>>,
+    subscriptions: HashMap<Subscription, HashMap<i32, Arc<ConnectionState>>>,
+}
+
+lazy_static::lazy_static! {
+    static ref REGISTRY: Mutex<Registry> = Mutex::new(Registry::default());
+}
+
+fn parse_service(name: &str) -> Option<Subscription> {
+    [
+        ("monitor", VideoSource::Monitor),
+        ("camera", VideoSource::Camera),
+    ]
+    .into_iter()
+    .find_map(|(prefix, source)| {
+        name.strip_prefix(prefix)
+            .and_then(|display| display.parse().ok())
+            .map(|display| (source, display))
+    })
+}
+
+pub(in crate::server) fn subscribe_service(name: &str, id: i32) {
+    let Some(key) = parse_service(name) else {
+        return;
+    };
+    let mut registry = REGISTRY.lock().unwrap();
+    let state = registry
+        .connections
+        .entry(id)
+        .or_insert_with(|| Arc::new(ConnectionState::new()))
+        .clone();
+    state.subscribe(key);
+    registry
+        .subscriptions
+        .entry(key)
+        .or_default()
+        .insert(id, state);
+}
+
+pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
+    let Some(key) = parse_service(name) else {
+        return;
+    };
+    let mut guard = REGISTRY.lock().unwrap();
+    let registry = &mut *guard;
+    if let Some(subscribers) = registry.subscriptions.get_mut(&key) {
+        if let Some(state) = subscribers.remove(&id) {
+            state.unsubscribe(key);
+            if state.subscriptions.lock().unwrap().is_empty() {
+                registry.connections.remove(&id);
+                state.close();
+            }
+        }
+        if subscribers.is_empty() {
+            registry.subscriptions.remove(&key);
+        }
+    }
+}
+
+pub(in crate::server) fn publish(id: i32, bytes: u64, supported: bool, last_ack: Option<Instant>) {
+    let state = REGISTRY.lock().unwrap().connections.get(&id).cloned();
+    let Some(state) = state else {
+        return;
+    };
+    if state.closed.load(Ordering::Acquire) {
+        return;
+    }
+    state.bytes.store(bytes, Ordering::Release);
+    state.supported.store(supported, Ordering::Release);
+    *state.last_ack.lock().unwrap() = last_ack;
+}
+
+pub(in crate::server) fn remove_connection(id: i32) {
+    let mut registry = REGISTRY.lock().unwrap();
+    let Some(state) = registry.connections.remove(&id) else {
+        return;
+    };
+    for subscribers in registry.subscriptions.values_mut() {
+        subscribers.remove(&id);
+    }
+    registry
+        .subscriptions
+        .retain(|_, subscribers| !subscribers.is_empty());
+    state.close();
+}
+
+pub(super) fn subscriber_ids(source: VideoSource, display: usize) -> Vec<i32> {
+    let key = (source, display);
+    let registry = REGISTRY.lock().unwrap();
+    registry
+        .subscriptions
+        .get(&key)
+        .into_iter()
+        .flat_map(|subscribers| subscribers.iter())
+        .filter_map(|(id, state)| state.is_active(key).then_some(*id))
+        .collect()
+}
+
+pub(super) fn window_bytes(rate_kbps: Option<f32>, rtt_ms: Option<u32>) -> Option<u64> {
+    let rate_kbps = rate_kbps.filter(|rate| rate.is_finite() && *rate > 0.0)?;
+    let rtt_ms = rtt_ms.unwrap_or(MIN_RTT).max(MIN_RTT);
+    let queue_ms = rtt_ms.saturating_add(QUEUE_ALLOWANCE.as_millis() as u32);
+    Some((rate_kbps * queue_ms as f32 / 8.0) as u64)
+}
+
+fn blocked(bytes: u64, supported: bool, window: u64) -> bool {
+    supported && bytes > window
+}
+
+pub(super) fn wait(
+    source: VideoSource,
+    display: usize,
+    rate_kbps: Option<f32>,
+    rtt_ms: Option<u32>,
+) -> (Duration, bool) {
+    let Some(window) = window_bytes(rate_kbps, rtt_ms) else {
+        return (Duration::ZERO, false);
+    };
+    let key = (source, display);
+    let states = {
+        let registry = REGISTRY.lock().unwrap();
+        registry
+            .subscriptions
+            .get(&key)
+            .map(|subscribers| subscribers.values().cloned().collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let is_blocked = || {
+        states.iter().any(|state| {
+            state.is_active(key)
+                && blocked(
+                    state.bytes.load(Ordering::Acquire),
+                    state.supported.load(Ordering::Acquire),
+                    window,
+                )
+        })
+    };
+    if !is_blocked() {
+        return (Duration::ZERO, false);
+    }
+    let started = Instant::now();
+    while started.elapsed() < MAX_WAIT && is_blocked() {
+        let remaining = MAX_WAIT.saturating_sub(started.elapsed());
+        thread::sleep(POLL_INTERVAL.min(remaining));
+    }
+    (started.elapsed().min(MAX_WAIT), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static NEXT_ID: AtomicI32 = AtomicI32::new(10_000);
+
+    fn id() -> i32 {
+        NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn window_size_uses_floor_and_allowance() {
+        assert_eq!(window_bytes(Some(8_000.0), Some(10)), Some(220_000));
+        assert_eq!(window_bytes(Some(8_000.0), None), Some(220_000));
+        assert_eq!(window_bytes(Some(0.0), Some(50)), None);
+        assert_eq!(window_bytes(None, Some(50)), None);
+        assert_eq!(window_bytes(Some(f32::NAN), Some(50)), None);
+    }
+
+    #[test]
+    fn gate_ignores_unsupported_and_allows_at_window() {
+        assert!(!blocked(1_001, false, 1_000));
+        assert!(!blocked(1_000, true, 1_000));
+        assert!(blocked(1_001, true, 1_000));
+    }
+
+    #[test]
+    fn registry_is_keyed_by_source_and_display_and_removes_last_subscription() {
+        let monitor = id();
+        let camera = id();
+        subscribe_service("monitor100", monitor);
+        subscribe_service("monitor101", monitor);
+        subscribe_service("camera100", camera);
+        publish(monitor, 12, true, None);
+        publish(camera, 34, true, None);
+        assert_eq!(subscriber_ids(VideoSource::Monitor, 100), vec![monitor]);
+        assert_eq!(subscriber_ids(VideoSource::Monitor, 101), vec![monitor]);
+        assert_eq!(subscriber_ids(VideoSource::Camera, 100), vec![camera]);
+        unsubscribe_service("monitor100", monitor);
+        assert!(subscriber_ids(VideoSource::Monitor, 100).is_empty());
+        subscribe_service("monitor100", monitor);
+        let state = REGISTRY
+            .lock()
+            .unwrap()
+            .connections
+            .get(&monitor)
+            .cloned()
+            .unwrap();
+        assert_eq!(state.bytes(), 12);
+        unsubscribe_service("monitor100", monitor);
+        unsubscribe_service("monitor101", monitor);
+        assert!(!REGISTRY.lock().unwrap().connections.contains_key(&monitor));
+        publish(monitor, 99, true, None);
+        assert_eq!(state.bytes(), 12);
+        remove_connection(camera);
+    }
+
+    #[test]
+    fn wait_times_out_and_unsubscribe_releases_cached_state() {
+        let connection = id();
+        subscribe_service("monitor102", connection);
+        publish(connection, 1_000_000, true, None);
+        let (elapsed, blocked) = wait(VideoSource::Monitor, 102, Some(1.0), Some(20));
+        assert!(blocked);
+        assert!(elapsed >= MAX_WAIT);
+        unsubscribe_service("monitor102", connection);
+        let (elapsed, blocked) = wait(VideoSource::Monitor, 102, Some(1.0), Some(20));
+        assert!(!blocked);
+        assert_eq!(elapsed, Duration::ZERO);
+        remove_connection(connection);
+    }
+
+    #[test]
+    fn wait_ends_early_when_ack_drains_and_ignores_unsupported_peers() {
+        let connection = id();
+        subscribe_service("camera103", connection);
+        publish(connection, 1_000_000, false, None);
+        let (elapsed, blocked) = wait(VideoSource::Camera, 103, Some(1.0), Some(20));
+        assert!(!blocked && elapsed == Duration::ZERO);
+        publish(connection, 1_000_000, true, None);
+        // The same display index of the other source is not affected.
+        let (_, blocked) = wait(VideoSource::Monitor, 103, Some(1.0), Some(20));
+        assert!(!blocked);
+        let drain = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(10));
+            publish(connection, 0, true, None);
+        });
+        let (elapsed, blocked) = wait(VideoSource::Camera, 103, Some(1.0), Some(20));
+        drain.join().unwrap();
+        assert!(blocked);
+        assert!(elapsed < MAX_WAIT);
+        remove_connection(connection);
+    }
+}

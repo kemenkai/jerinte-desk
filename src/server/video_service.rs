@@ -64,6 +64,7 @@ use std::{
 
 pub const OPTION_REFRESH: &'static str = "refresh";
 
+pub(super) mod inflight;
 mod static_refresh;
 
 #[cfg(windows)]
@@ -716,6 +717,31 @@ fn frame_interval(spf: Duration, hardware: bool) -> Duration {
     }
 }
 
+fn wait_for_inflight(
+    source: VideoSource,
+    display: usize,
+    sp: &GenericService,
+    bitrate: u32,
+) -> bool {
+    let (waited, blocked) =
+        if Config::get_option(base::config::keys::OPTION_VIDEO_INFLIGHT_WINDOW) == "N" {
+            (Duration::ZERO, false)
+        } else {
+            let conn_ids = inflight::subscriber_ids(source, display);
+            let (rate, rtt) =
+                VIDEO_QOS
+                    .lock()
+                    .unwrap()
+                    .inflight_window_inputs(&sp.name(), bitrate, &conn_ids);
+            inflight::wait(source, display, rate, rtt)
+        };
+    VIDEO_QOS
+        .lock()
+        .unwrap()
+        .record_window_wait(&sp.name(), waited);
+    blocked
+}
+
 fn run(vs: VideoService) -> ResultType<()> {
     let mut _raii = Raii::new(vs.idx, vs.sp.name());
     // A new encoder: what the last one took and left unread says nothing of it.
@@ -1002,6 +1028,10 @@ fn run(vs: VideoService) -> ResultType<()> {
 
         frame_controller.reset();
 
+        // One gate per loop pass: it precedes every encode of this pass (new frame, repeat frame
+        // and static refresh), so a pass never waits twice.
+        let window_blocked = wait_for_inflight(vs.source, display_idx, &sp, encoder.bitrate());
+        let now = if window_blocked { Instant::now() } else { now };
         let time = now - start;
         let ms = (time.as_secs() * 1000 + time.subsec_millis() as u64) as i64;
         let res = match c.frame(spf) {
@@ -1057,6 +1087,7 @@ fn run(vs: VideoService) -> ResultType<()> {
 
                     let frame = frame.to(encoder.yuvfmt(), &mut yuv, &mut mid_data)?;
                     static_refresh.on_frame(&frame);
+                    let encoded_before = SENT_FRAMES.with(|frames| frames.get());
                     let result = handle_one_frame(
                         display_idx,
                         &sp,
@@ -1070,6 +1101,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                         capture_width,
                         capture_height,
                     )?;
+                    if SENT_FRAMES.with(|frames| frames.get()) > encoded_before {
+                        VIDEO_QOS
+                            .lock()
+                            .unwrap()
+                            .record_window_frame(&sp.name(), window_blocked);
+                    }
                     static_refresh.on_frame_encoded(&result);
                     frame_controller.set_send(now, result.send_conn_ids);
                     send_counter += 1;
@@ -1123,6 +1160,7 @@ fn run(vs: VideoService) -> ResultType<()> {
                     // yun.len() > 0 means the frame is not texture.
                     if repeat_encode_counter < repeat_encode_max {
                         repeat_encode_counter += 1;
+                        let encoded_before = SENT_FRAMES.with(|frames| frames.get());
                         let send_conn_ids = handle_one_frame(
                             display_idx,
                             &sp,
@@ -1137,11 +1175,18 @@ fn run(vs: VideoService) -> ResultType<()> {
                             capture_height,
                         )?
                         .send_conn_ids;
+                        if SENT_FRAMES.with(|frames| frames.get()) > encoded_before {
+                            VIDEO_QOS
+                                .lock()
+                                .unwrap()
+                                .record_window_frame(&sp.name(), window_blocked);
+                        }
                         static_refresh.on_encoded(!send_conn_ids.is_empty());
                         frame_controller.set_send(now, send_conn_ids);
                         send_counter += 1;
                     }
                 }
+                let encoded_before = SENT_FRAMES.with(|frames| frames.get());
                 static_refresh.try_encode(
                     &yuv,
                     spf,
@@ -1151,6 +1196,12 @@ fn run(vs: VideoService) -> ResultType<()> {
                     &mut encoder,
                     &mut frame_controller,
                 )?;
+                if SENT_FRAMES.with(|frames| frames.get()) > encoded_before {
+                    VIDEO_QOS
+                        .lock()
+                        .unwrap()
+                        .record_window_frame(&sp.name(), window_blocked);
+                }
             }
             Err(err) => {
                 #[cfg(windows)]
