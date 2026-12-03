@@ -450,6 +450,8 @@ pub struct Connection {
     multipath: Option<crate::session::registry::Registration>,
     /// Paths that joined the session after its bind; see `session::registry`.
     attach_rx: Option<mpsc::UnboundedReceiver<crate::session::registry::AttachedPath>>,
+    /// Where the mux reports a switch or a fall-back (the loop holds the receiving end).
+    mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
     /// The first frame, already read by `create_tcp_connection` to tell a login from an attach;
     /// handled before anything else is read from the stream.
     prefetched: Option<bytes::BytesMut>,
@@ -933,6 +935,7 @@ impl Connection {
         let (tx_from_authed, mut rx_from_authed) = mpsc::unbounded_channel::<ipc::Data>();
         let mut hbbs_rx = crate::hbbs_http::sync::signal_receiver();
         let (tx_post_seq, rx_post_seq) = mpsc::unbounded_channel();
+        let (mux_events_tx, mut mux_events) = mpsc::unbounded_channel();
         tokio::spawn(async move {
             Self::post_seq_loop(rx_post_seq).await;
         });
@@ -1003,6 +1006,7 @@ impl Connection {
             lr: Default::default(),
             multipath: None,
             attach_rx: None,
+            mux_events_tx,
             prefetched,
             login_scope: None,
             peer_argb: 0u32,
@@ -1420,6 +1424,9 @@ impl Connection {
                         _ => {}
                     }
                 },
+                Some(ev) = mux_events.recv() => {
+                    conn.on_mux_event(ev, &mut rx_video);
+                }
                 Some(path) = next_attached(&mut conn.attach_rx) => {
                     // A further path of this session: it joins the mux, no second connection.
                     let initial = if conn.relayed {
@@ -1427,7 +1434,7 @@ impl Connection {
                     } else {
                         crate::session::path::PathKind::Tcp
                     };
-                    conn.stream.ensure_multipath(Role::Server, initial);
+                    conn.stream.ensure_multipath(Role::Server, initial, conn.mux_events_tx.clone());
                     if conn.stream.add_path(path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
                         log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
                     }
@@ -5137,6 +5144,24 @@ impl Connection {
             true
         };
         ((failure, time), res)
+    }
+
+    /// The session's sending direction moved to another path (a switch committed, or the path
+    /// that carried it broke): the video queued for the old path is stale, so it is dropped, and
+    /// every display is made to produce a key frame, which is what the new path starts with.
+    /// `VideoBytesAck` is untouched: it is one cumulative counter for the whole session.
+    fn on_mux_event(
+        &mut self,
+        ev: crate::session::mux::MuxEvent,
+        rx_video: &mut mpsc::UnboundedReceiver<(Instant, Arc<Message>)>,
+    ) {
+        use crate::session::{mux::Role, path::Direction};
+        if !ev.moves(Role::Server, Direction::ServerToClient) {
+            return;
+        }
+        let dropped = crate::session::mux::drain_stale(rx_video);
+        log::info!("#{} sending path changed: {dropped} stale video frames dropped, key frames asked", self.inner.id());
+        self.refresh_video_display(None);
     }
 
     fn refresh_video_display(&self, display: Option<usize>) {

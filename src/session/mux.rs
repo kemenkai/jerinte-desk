@@ -308,6 +308,27 @@ pub enum MuxEvent {
     FellBack { dir: Direction, to: PathId },
 }
 
+impl MuxEvent {
+    /// Whether `dir` (as seen by the side that has `role`) is on another path because of this.
+    pub fn moves(&self, role: Role, dir: Direction) -> bool {
+        match *self {
+            MuxEvent::OutSwitched { .. } => dir == role.out_dir(),
+            MuxEvent::InSwitched { .. } => dir == role.in_dir(),
+            MuxEvent::FellBack { dir: d, .. } => d == dir,
+        }
+    }
+}
+
+/// Drops what is queued in `rx` and reports how much it was: the video queued for the path a
+/// direction has just left.
+pub fn drain_stale<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> usize {
+    let mut n = 0;
+    while rx.try_recv().is_ok() {
+        n += 1;
+    }
+    n
+}
+
 pub(super) type Inbound = Result<BytesMut, io::Error>;
 
 /// State the actor shares with the handle.
@@ -323,7 +344,6 @@ pub struct SessionMux {
     out_tx: mpsc::Sender<Outbound>,
     ctl_tx: mpsc::UnboundedSender<Ctl>,
     inbound: mpsc::Receiver<Inbound>,
-    events: mpsc::UnboundedReceiver<MuxEvent>,
     shared: Arc<Shared>,
     task: Option<JoinHandle<()>>,
 }
@@ -339,15 +359,27 @@ impl Drop for SessionMux {
 
 impl SessionMux {
     /// A mux over the path the session logged in over, which becomes `INITIAL_PATH` (of `kind`).
-    pub fn new(role: Role, kind: PathKind, first: impl PathIo) -> Self {
-        Self::with_timing(role, kind, first, actor::Timing::default())
+    /// `events` is where the mux reports what the session may react to; the session keeps the
+    /// receiving end (it exists before the mux does, and a select over it must not borrow the mux).
+    pub fn new(
+        role: Role,
+        kind: PathKind,
+        first: impl PathIo,
+        events: mpsc::UnboundedSender<MuxEvent>,
+    ) -> Self {
+        Self::with_timing(role, kind, first, events, actor::Timing::default())
     }
 
-    pub fn with_timing(role: Role, kind: PathKind, first: impl PathIo, timing: actor::Timing) -> Self {
+    pub fn with_timing(
+        role: Role,
+        kind: PathKind,
+        first: impl PathIo,
+        ev_tx: mpsc::UnboundedSender<MuxEvent>,
+        timing: actor::Timing,
+    ) -> Self {
         let (out_tx, out_rx) = mpsc::channel(SESSION_QUEUE);
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound) = mpsc::channel(SESSION_QUEUE);
-        let (ev_tx, events) = mpsc::unbounded_channel();
         let shared = Arc::new(Shared::default());
         let task = tokio::spawn(actor::run(actor::Parts {
             role,
@@ -359,7 +391,7 @@ impl SessionMux {
             shared: shared.clone(),
             timing,
         }));
-        Self { out_tx, ctl_tx, inbound, events, shared, task: Some(task) }
+        Self { out_tx, ctl_tx, inbound, shared, task: Some(task) }
     }
 
     /// A mux with nothing behind it: every send fails and nothing comes in. Only a stand-in while
@@ -368,8 +400,7 @@ impl SessionMux {
         let (out_tx, _) = mpsc::channel(1);
         let (ctl_tx, _) = mpsc::unbounded_channel();
         let (_, inbound) = mpsc::channel(1);
-        let (_, events) = mpsc::unbounded_channel();
-        Self { out_tx, ctl_tx, inbound, events, shared: Default::default(), task: None }
+        Self { out_tx, ctl_tx, inbound, shared: Default::default(), task: None }
     }
 
     pub fn path_count(&self) -> usize {
@@ -402,11 +433,6 @@ impl SessionMux {
     /// The next message from the session's inbound path; `None` when no path is left.
     pub async fn next(&mut self) -> Option<Inbound> {
         self.inbound.recv().await
-    }
-
-    /// The next thing worth reacting to (a switch committed, a fall-back).
-    pub async fn next_event(&mut self) -> Option<MuxEvent> {
-        self.events.recv().await
     }
 
     pub fn set_knob(&self, k: Knob) {
@@ -456,7 +482,12 @@ impl SessionIo {
     /// Turns a `Single` session into a `Multipath` one over the same stream, which becomes
     /// `INITIAL_PATH` (of `initial`). Only a session that really gets a second path pays for the
     /// mux. Does nothing to a session that is one already.
-    pub fn ensure_multipath(&mut self, role: Role, initial: PathKind) {
+    pub fn ensure_multipath(
+        &mut self,
+        role: Role,
+        initial: PathKind,
+        events: mpsc::UnboundedSender<MuxEvent>,
+    ) {
         if !matches!(self, SessionIo::Single(_)) {
             return;
         }
@@ -464,7 +495,7 @@ impl SessionIo {
         // of the enum, with a throwaway in its place that is replaced at once.
         let placeholder = SessionIo::Multipath(SessionMux::closed());
         if let SessionIo::Single(first) = std::mem::replace(self, placeholder) {
-            *self = SessionIo::Multipath(SessionMux::new(role, initial, first));
+            *self = SessionIo::Multipath(SessionMux::new(role, initial, first, events));
         }
     }
 
@@ -527,14 +558,6 @@ impl SessionIo {
     /// Runs the file-transfer read jobs, which write to the session themselves (`base::fs`).
     pub async fn handle_read_jobs(&mut self, jobs: &mut Vec<base::fs::TransferJob>) -> ResultType<String> {
         base::fs::handle_read_jobs(jobs, self).await
-    }
-
-    /// The next mux event; never on a `Single` session.
-    pub async fn next_event(&mut self) -> Option<MuxEvent> {
-        match self {
-            SessionIo::Single(_) => std::future::pending().await,
-            SessionIo::Multipath(m) => m.next_event().await,
-        }
     }
 
     #[inline]

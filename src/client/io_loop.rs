@@ -134,6 +134,9 @@ pub struct Remote<T: InvokeUiSession> {
     primary_kind: PathKind,
     attached_tx: mpsc::UnboundedSender<AttachedLeg>,
     attached_rx: mpsc::UnboundedReceiver<AttachedLeg>,
+    /// Where the mux reports a switch or a fall-back.
+    mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
+    mux_events_rx: Option<mpsc::UnboundedReceiver<crate::session::mux::MuxEvent>>,
 }
 
 /// A leg that passed the attach handshake, on its way to the session's mux.
@@ -177,6 +180,7 @@ impl<T: InvokeUiSession> Remote<T> {
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
         let (attached_tx, attached_rx) = mpsc::unbounded_channel();
+        let (mux_events_tx, mux_events_rx) = mpsc::unbounded_channel();
         Self {
             handler,
             audio_sender: crate::client::start_audio_thread(),
@@ -218,6 +222,8 @@ impl<T: InvokeUiSession> Remote<T> {
             primary_kind: PathKind::Relay,
             attached_tx,
             attached_rx,
+            mux_events_tx,
+            mux_events_rx: Some(mux_events_rx),
         }
     }
 
@@ -394,6 +400,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 let mut webrtc_suspect_since: Option<Instant> = None;
                 let mut last_rx_progress = peer.rx_progress();
                 let mut peer_gone = false;
+                let mut mux_events = self.mux_events_rx.take().unwrap_or_else(|| mpsc::unbounded_channel().1);
 
                 loop {
                     tokio::select! {
@@ -404,8 +411,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 None => self.legs = None,
                             }
                         }
+                        Some(ev) = mux_events.recv() => {
+                            self.on_mux_event(ev, &mut peer).await;
+                        }
                         Some(a) = self.attached_rx.recv() => {
-                            peer.ensure_multipath(Role::Client, self.primary_kind);
+                            peer.ensure_multipath(Role::Client, self.primary_kind, self.mux_events_tx.clone());
                             if peer.add_path(a.id, a.kind, a.io, None) {
                                 log::info!("[CONN-MP] path {} attached", a.id.0);
                             }
@@ -1897,23 +1907,36 @@ impl<T: InvokeUiSession> Remote<T> {
         ) {
             VideoBytesAckAction::Nothing => self.video_bytes_ack_deadline = None,
             VideoBytesAckAction::ArmAt(at) => self.video_bytes_ack_deadline = Some(at),
-            VideoBytesAckAction::SendNow => {
-                let mut ack = VideoBytesAck::new();
-                ack.video_bytes_received = self.video_bytes_received;
-                ack.received_at_ms = hbb_common::get_time() as u64;
-                let mut misc = Misc::new();
-                misc.set_video_bytes_ack(ack);
-                let mut msg = Message::new();
-                msg.set_misc(misc);
-                if let Err(err) = peer.send(&msg).await {
-                    log::debug!("Failed to send video bytes ACK: {err}");
-                    self.video_bytes_ack_deadline = Some(now + VIDEO_BYTES_ACK_INTERVAL);
-                } else {
-                    self.video_bytes_ack_sent = self.video_bytes_received;
-                    self.last_video_bytes_ack = Some(now);
-                    self.video_bytes_ack_deadline = None;
-                }
-            }
+            VideoBytesAckAction::SendNow => self.send_video_bytes_ack(peer, now).await,
+        }
+    }
+
+    async fn send_video_bytes_ack(&mut self, peer: &mut SessionIo, now: Instant) {
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = self.video_bytes_received;
+        ack.received_at_ms = hbb_common::get_time() as u64;
+        let mut misc = Misc::new();
+        misc.set_video_bytes_ack(ack);
+        let mut msg = Message::new();
+        msg.set_misc(misc);
+        if let Err(err) = peer.send(&msg).await {
+            log::debug!("Failed to send video bytes ACK: {err}");
+            self.video_bytes_ack_deadline = Some(now + VIDEO_BYTES_ACK_INTERVAL);
+        } else {
+            self.video_bytes_ack_sent = self.video_bytes_received;
+            self.last_video_bytes_ack = Some(now);
+            self.video_bytes_ack_deadline = None;
+        }
+    }
+
+    /// The video now arrives on another path: the cumulative ACK (one counter for the session,
+    /// never reset) goes out at once, so the sender's in-flight figure does not wait on an ACK
+    /// that was lost with the old path.
+    async fn on_mux_event(&mut self, ev: crate::session::mux::MuxEvent, peer: &mut SessionIo) {
+        use crate::session::{mux::Role, path::Direction};
+        let moved = ev.moves(Role::Client, Direction::ServerToClient);
+        if moved && self.video_bytes_received > 0 {
+            self.send_video_bytes_ack(peer, Instant::now()).await;
         }
     }
 

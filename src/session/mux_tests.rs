@@ -103,14 +103,19 @@ fn fast() -> Timing {
 struct Duo {
     c: SessionMux,
     s: SessionMux,
+    ec: mpsc::UnboundedReceiver<MuxEvent>,
+    es: mpsc::UnboundedReceiver<MuxEvent>,
     relay_logs: (Arc<Log>, Arc<Log>),
 }
 
 fn duo(t: Timing) -> Duo {
     let ((ca, la), (sa, lb)) = pair();
+    let ((etc, ec), (ets, es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
     Duo {
-        c: SessionMux::with_timing(Role::Client, PathKind::Relay, ca, t),
-        s: SessionMux::with_timing(Role::Server, PathKind::Relay, sa, t),
+        c: SessionMux::with_timing(Role::Client, PathKind::Relay, ca, etc, t),
+        s: SessionMux::with_timing(Role::Server, PathKind::Relay, sa, ets, t),
+        ec,
+        es,
         relay_logs: (la, lb),
     }
 }
@@ -134,8 +139,8 @@ async fn recv_n(m: &mut SessionMux, n: usize) -> Vec<String> {
     v
 }
 
-async fn event(m: &mut SessionMux) -> MuxEvent {
-    timeout(Duration::from_secs(5), m.next_event()).await.expect("event in time").unwrap()
+async fn event(m: &mut mpsc::UnboundedReceiver<MuxEvent>) -> MuxEvent {
+    timeout(Duration::from_secs(5), m.recv()).await.expect("event in time").unwrap()
 }
 
 #[test]
@@ -176,8 +181,8 @@ async fn both_directions_switch_without_loss_duplication_or_reordering() {
     let mut seen = Vec::new();
     for _ in 0..200 {
         tokio::select! {
-            Some(e) = d.c.next_event() => seen.push(("c", e)),
-            Some(e) = d.s.next_event() => seen.push(("s", e)),
+            Some(e) = d.ec.recv() => seen.push(("c", e)),
+            Some(e) = d.es.recv() => seen.push(("s", e)),
             _ = sleep(Duration::from_millis(20)) => break,
         }
     }
@@ -195,7 +200,7 @@ async fn video_like_burst_after_commit_goes_on_the_new_path_only() {
     let mut d = duo(fast());
     let (lc, _ls) = add_direct(&d);
     loop {
-        if matches!(event(&mut d.c).await, MuxEvent::OutSwitched { to: PathId(2), .. }) {
+        if matches!(event(&mut d.ec).await, MuxEvent::OutSwitched { to: PathId(2), .. }) {
             break;
         }
     }
@@ -239,7 +244,7 @@ async fn the_old_relay_is_closed_after_the_grace_period() {
     // Both directions move on both sides, then the grace runs out.
     let mut n = 0;
     while n < 2 {
-        let e = event(&mut d.c).await;
+        let e = event(&mut d.ec).await;
         if matches!(e, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. }) {
             n += 1;
         }
@@ -265,7 +270,7 @@ async fn a_new_path_that_dies_in_the_grace_period_sends_the_session_back_to_the_
     d.s.add_path(PathId(2), PathKind::Tcp, sa, None);
     let mut n = 0;
     while n < 2 {
-        if matches!(event(&mut d.c).await, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. }) {
+        if matches!(event(&mut d.ec).await, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. }) {
             n += 1;
         }
     }
@@ -274,7 +279,7 @@ async fn a_new_path_that_dies_in_the_grace_period_sends_the_session_back_to_the_
     d.c.close_path_for_test(PathId(2));
     let mut fell = false;
     for _ in 0..4 {
-        if matches!(event(&mut d.c).await, MuxEvent::FellBack { to: PathId(1), .. }) {
+        if matches!(event(&mut d.ec).await, MuxEvent::FellBack { to: PathId(1), .. }) {
             fell = true;
             break;
         }
@@ -321,7 +326,7 @@ async fn rx_progress_comes_from_the_inbound_path() {
 #[tokio::test]
 async fn a_path_id_in_use_is_refused_and_the_last_path_ending_ends_the_stream() {
     let ((a, _), (b, _)) = pair();
-    let mut m = SessionMux::new(Role::Client, PathKind::Relay, a);
+    let mut m = SessionMux::new(Role::Client, PathKind::Relay, a, mpsc::unbounded_channel().0);
     let ((x, _), _y) = pair();
     assert!(m.add_path(INITIAL_PATH, PathKind::Tcp, x, None)); // sent; the actor refuses it
     sleep(Duration::from_millis(30)).await;
@@ -336,7 +341,7 @@ async fn a_path_id_in_use_is_refused_and_the_last_path_ending_ends_the_stream() 
 #[tokio::test]
 async fn a_failing_last_path_surfaces_as_an_error() {
     let ((a, la), (mut b, _)) = pair();
-    let mut m = SessionMux::new(Role::Server, PathKind::Relay, a);
+    let mut m = SessionMux::new(Role::Server, PathKind::Relay, a, mpsc::unbounded_channel().0);
     la.swallow_control.store(false, Ordering::SeqCst);
     // Make the peer's receiving side go away: writes then fail.
     b.rx.close();
@@ -354,7 +359,7 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     let (accepted, addr) = listener.accept().await.unwrap();
     let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
     assert!(io.single_mut().is_some());
-    io.ensure_multipath(Role::Server, PathKind::Tcp);
+    io.ensure_multipath(Role::Server, PathKind::Tcp, mpsc::unbounded_channel().0);
     let ((extra, _), _x) = pair();
     assert!(io.add_path(PathId(2), PathKind::Tcp, extra, None));
     assert!(io.single_mut().is_none());
@@ -436,4 +441,49 @@ async fn a_file_read_job_runs_through_the_mux() {
     }
     assert_eq!(data, b"hello over the mux");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn which_events_move_the_video_direction() {
+    use super::path::Direction::*;
+    let out = MuxEvent::OutSwitched { to: PathId(2), kind: PathKind::Tcp };
+    let inn = MuxEvent::InSwitched { to: PathId(2), kind: PathKind::Tcp };
+    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1) };
+    // The server sends the video: its own switch and the fall-back of S2C move it.
+    assert!(out.moves(Role::Server, ServerToClient));
+    assert!(!inn.moves(Role::Server, ServerToClient));
+    assert!(fell(ServerToClient).moves(Role::Server, ServerToClient));
+    assert!(!fell(ClientToServer).moves(Role::Server, ServerToClient));
+    // The client receives it: the peer's marker moves it.
+    assert!(inn.moves(Role::Client, ServerToClient));
+    assert!(!out.moves(Role::Client, ServerToClient));
+}
+
+// What the server does when its sending path changes: the queued video is dropped (and key frames
+// are asked through the existing refresh path), so what follows on the new path starts fresh.
+#[tokio::test]
+async fn stale_video_is_dropped_when_the_sending_path_changes() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    for i in 0..5 {
+        tx.send(i).unwrap();
+    }
+    assert_eq!(drain_stale(&mut rx), 5);
+    tx.send(99).unwrap(); // the first frame after the change
+    assert_eq!(rx.recv().await, Some(99));
+}
+
+#[tokio::test]
+async fn the_server_event_for_the_video_direction_arrives_after_the_commit() {
+    let mut d = duo(fast());
+    let _ = add_direct(&d);
+    // The server's sending direction (the video) moved: this is what makes it drop and refresh.
+    loop {
+        let e = event(&mut d.es).await;
+        if e.moves(Role::Server, super::path::Direction::ServerToClient) {
+            break;
+        }
+    }
+    // Everything sent after it is on the new path, in order.
+    d.s.send_bytes(Bytes::from("key-frame")).await.unwrap();
+    assert_eq!(recv_n(&mut d.c, 1).await, ["key-frame"]);
 }
