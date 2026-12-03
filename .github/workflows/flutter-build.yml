@@ -1566,7 +1566,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: ${{ fromJSON(inputs.variant == '' && '[{"arch":"aarch64","target":"aarch64-linux-android","os":"ubuntu-24.04","reltype":"release","suffix":""},{"arch":"armv7","target":"armv7-linux-androideabi","os":"ubuntu-24.04","reltype":"release","suffix":""},{"arch":"x86_64","target":"x86_64-linux-android","os":"ubuntu-24.04","reltype":"release","suffix":""}]' || '[{"arch":"aarch64","target":"aarch64-linux-android","os":"ubuntu-24.04","reltype":"release","suffix":""}]') }}
+        job:
+          - {
+              arch: aarch64,
+              target: aarch64-linux-android,
+              os: ubuntu-24.04,
+              reltype: release,
+              suffix: "",
+            }
+          - {
+              arch: armv7,
+              target: armv7-linux-androideabi,
+              os: ubuntu-24.04,
+              reltype: release,
+              suffix: "",
+            }
+          - {
+              arch: x86_64,
+              target: x86_64-linux-android,
+              os: ubuntu-24.04,
+              reltype: release,
+              suffix: "",
+            }
     steps:
       - name: Free Disk Space (Ubuntu)
         uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # v1.3.1
@@ -1757,7 +1778,8 @@ jobs:
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          # Keep variant APKs installable with the debug key when no release key is configured.
+          # Debug key by default, so builds without a release key (forks) stay installable.
+          # With ANDROID_SIGNING_KEY set, the sign step below re-signs this APK with the release key.
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
