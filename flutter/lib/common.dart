@@ -50,7 +50,14 @@ import 'package:flutter_hbb/utils/http_service.dart' as http;
 final globalKey = GlobalKey<NavigatorState>();
 final navigationBarKey = GlobalKey();
 
+/// Tests run on a desktop platform; they set this to exercise the mobile tablet layout.
+@visibleForTesting
+bool? debugTabletPlatformOverride;
+
+/// The mobile app on a tablet-sized screen (shortest side >= 600 logical px). Never on a desktop,
+/// whose windows are that large too: the peer views and cards are shared with the desktop UI.
 bool isTabletLayout(BuildContext context) =>
+    (debugTabletPlatformOverride ?? isMobile) &&
     MediaQuery.sizeOf(context).shortestSide >= 600;
 
 final isAndroid = isAndroid_;
