@@ -96,12 +96,35 @@ class ChatPage extends StatelessWidget implements PageShape {
             return Stack(
               children: [
                 LayoutBuilder(builder: (context, constraints) {
+                  final messages =
+                      chatModel.messages[chatModel.currentKey]?.chatMessages ??
+                          [];
+                  if (type == ChatPageType.mobileMain &&
+                      chatModel.messages.isEmpty) {
+                    return Center(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.chat_bubble_outline,
+                            size: 40,
+                            color: Theme.of(context).disabledColor,
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            translate('Empty'),
+                            style: TextStyle(
+                              color: Theme.of(context).disabledColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    );
+                  }
                   final chat = DashChat(
                     onSend: chatModel.send,
                     currentUser: chatModel.me,
-                    messages: chatModel
-                            .messages[chatModel.currentKey]?.chatMessages ??
-                        [],
+                    messages: messages,
                     readOnly: readOnly,
                     inputOptions: InputOptions(
                       focusNode: chatModel.inputNode,
