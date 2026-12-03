@@ -1128,7 +1128,13 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         ? Container(
             width: double.infinity,
             height: double.infinity,
-            color: Theme.of(context).scaffoldBackgroundColor,
+            color: Theme.of(context).brightness == Brightness.dark
+                ? (isAndroid
+                    ? const Color.fromRGBO(27, 27, 27, 1)
+                    : Colors.black)
+                : (isAndroid
+                    ? const Color.fromRGBO(240, 240, 240, 1)
+                    : const Color.fromRGBO(242, 242, 247, 1)),
             child: Align(
               alignment: Alignment.topCenter,
               child: ConstrainedBox(
