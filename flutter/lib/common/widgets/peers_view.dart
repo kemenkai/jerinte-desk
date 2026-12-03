@@ -234,6 +234,7 @@ class _PeersViewState extends State<_PeersView>
       return FutureBuilder<List<Peer>>(
         builder: (context, snapshot) {
           if (snapshot.hasData) {
+            final tabletLayout = isTabletLayout(context);
             var peers = snapshot.data!;
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
@@ -249,10 +250,12 @@ class _PeersViewState extends State<_PeersView>
               // No need to listen the currentTab change event.
               // Because the currentTab change event will trigger the peers change event,
               // and the peers change event will trigger _buildPeersView().
-              return !isPortrait
-                  ? Obx(() => peerCardUiType.value == PeerUiType.list
+              return !isPortrait || tabletLayout
+                  ? Obx(() => !tabletLayout &&
+                          peerCardUiType.value == PeerUiType.list
                       ? Container(height: 45, child: visibilityChild)
-                      : peerCardUiType.value == PeerUiType.grid
+                      : (tabletLayout ||
+                              peerCardUiType.value == PeerUiType.grid)
                           ? SizedBox(
                               width: 220, height: 140, child: visibilityChild)
                           : SizedBox(
@@ -263,7 +266,8 @@ class _PeersViewState extends State<_PeersView>
             // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
             // Continious rebuilds of `ListView.builder` will cause memory leak.
             // Simple demo can reproduce this issue.
-            final Widget child = Obx(() => stateGlobal.isPortrait.isTrue
+            final Widget child = Obx(() =>
+                stateGlobal.isPortrait.isTrue && !tabletLayout
                 ? ListView.builder(
                     itemCount: peers.length,
                     itemBuilder: (BuildContext context, int index) {
@@ -271,7 +275,7 @@ class _PeersViewState extends State<_PeersView>
                           top: index == 0 ? 0 : space / 2, bottom: space / 2);
                     },
                   )
-                : peerCardUiType.value == PeerUiType.list
+                : !tabletLayout && peerCardUiType.value == PeerUiType.list
                     ? ListView.builder(
                         controller: _scrollController,
                         itemCount: peers.length,

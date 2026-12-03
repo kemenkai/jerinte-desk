@@ -207,17 +207,22 @@ class _ServerPageState extends State<ServerPage> {
             builder: (context, serverModel, child) => SingleChildScrollView(
                   controller: gFFI.serverModel.controller,
                   child: Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.start,
-                      children: [
-                        buildPresetPasswordWarningMobile(),
-                        gFFI.serverModel.isStart
-                            ? ServerInfo()
-                            : ServiceNotRunningNotification(),
-                        const ConnectionManager(),
-                        const PermissionChecker(),
-                        SizedBox.fromSize(size: const Size(0, 15.0)),
-                      ],
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxWidth: isTabletLayout(context) ? 720 : double.infinity,
+                      ),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.start,
+                        children: [
+                          buildPresetPasswordWarningMobile(),
+                          gFFI.serverModel.isStart
+                              ? ServerInfo()
+                              : ServiceNotRunningNotification(),
+                          const ConnectionManager(),
+                          const PermissionChecker(),
+                          SizedBox.fromSize(size: const Size(0, 15.0)),
+                        ],
+                      ),
                     ),
                   ),
                 )));
@@ -748,8 +753,11 @@ class ConnectionManager extends StatelessWidget {
                                         MessageKey(client.peerId, client.id));
                                     final bar = navigationBarKey.currentWidget;
                                     if (bar != null) {
-                                      bar as BottomNavigationBar;
-                                      bar.onTap!(1);
+                                      if (bar is BottomNavigationBar) {
+                                        bar.onTap!(1);
+                                      } else if (bar is NavigationRail) {
+                                        bar.onDestinationSelected!(1);
+                                      }
                                     }
                                   },
                                   icon: unreadTopRightBuilder(
