@@ -8,6 +8,8 @@
 //! - `state`: the session's path table and per-direction switch state machine
 //! - `order`: bounded queue and the ordering buffer that holds new-path messages until the
 //!   switch marker arrives
+//! - `attach`: requests of further paths (a stub until the attach task)
+//! - `first_frame`: the first frame of a new connection: login or attach
 //! - `bind`: the bind handshake decisions of both sides
 //! - `registry`: the controlled side's table of bound sessions (what an attach looks up)
 //! - `mux`: the runtime interface (`SessionIo`) the connection code talks through
@@ -16,8 +18,10 @@
 
 #![allow(dead_code)] // not wired into the connection code until phase 1
 
+pub mod attach;
 pub mod auth;
 pub mod bind;
+pub mod first_frame;
 pub mod mux;
 pub mod negotiate;
 pub mod order;

@@ -279,6 +279,20 @@ pub async fn create_tcp_connection(
         }
     }
 
+    // The first frame tells a login from an attach request of a further path. A login goes on
+    // unchanged (the frame is handed to the connection); an attach is none, and gets no
+    // `Connection`.
+    let first = tokio::select! {
+        first = dispatch_first_frame(&mut stream, FIRST_FRAME_TIMEOUT) => first?,
+        _ = unauthorized.evicted() => {
+            bail!("evicted to make room for a newer unauthenticated connection");
+        }
+    };
+    let first = match first {
+        Dispatch::Login(bytes) => bytes,
+        Dispatch::Handled => return Ok(()),
+    };
+
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
@@ -298,9 +312,33 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
+        Some(first),
     )
     .await;
     Ok(())
+}
+
+/// What became of a new connection's first frame.
+enum Dispatch {
+    /// An ordinary frame (a login for old and new clients alike), unchanged, for the connection.
+    Login(bytes::BytesMut),
+    /// An attach request: answered here, no connection is made.
+    Handled,
+}
+
+/// Reads the first frame and routes it; see `session::first_frame`.
+async fn dispatch_first_frame(stream: &mut Stream, wait: Duration) -> ResultType<Dispatch> {
+    use crate::session::{attach, first_frame::{read_first_frame, FirstFrame}};
+    match read_first_frame(stream, wait).await {
+        FirstFrame::Ordinary(bytes) => Ok(Dispatch::Login(bytes)),
+        FirstFrame::Attach(init) => {
+            attach::handle_init(stream, &init).await?;
+            Ok(Dispatch::Handled)
+        }
+        FirstFrame::Closed => bail!("closed before the first frame"),
+        FirstFrame::Failed(e) => bail!("first frame failed: {}", e),
+        FirstFrame::TimedOut => bail!("no first frame within {:?}", wait),
+    }
 }
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
@@ -1195,5 +1233,75 @@ mod accept_tests {
         assert!(took >= std::time::Duration::from_millis(90), "{:?}", took);
         assert!(took < std::time::Duration::from_secs(2), "{:?}", took);
         assert_eq!(places.load(Ordering::SeqCst), 0, "slot back on timeout");
+    }
+}
+
+#[cfg(test)]
+mod first_frame_tests {
+    use super::{dispatch_first_frame, Dispatch, Stream};
+    use crate::session::{auth::SessionId, wire};
+    use base::message_proto::{LoginRequest, Message, MpRefusal};
+    use hbb_common::protobuf::Message as _;
+    use std::time::Duration;
+
+    /// A loopback pair: the end the server reads (`served`) and the peer's end.
+    async fn pair() -> (Stream, Stream) {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+        let (accepted, addr) = listener.accept().await.unwrap();
+        (Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)), peer)
+    }
+
+    fn login() -> Message {
+        let mut lr = LoginRequest::new();
+        lr.username = "target".into();
+        lr.my_id = "me".into();
+        let mut m = Message::new();
+        m.set_login_request(lr);
+        m
+    }
+
+    #[tokio::test]
+    async fn ordinary_first_frame_reaches_the_login_handling_unchanged() {
+        let (mut served, mut peer) = pair().await;
+        let msg = login();
+        peer.send(&msg).await.unwrap();
+        match dispatch_first_frame(&mut served, Duration::from_secs(2)).await.unwrap() {
+            Dispatch::Login(bytes) => assert_eq!(&bytes[..], &msg.write_to_bytes().unwrap()[..]),
+            Dispatch::Handled => panic!("a login is not an attach"),
+        }
+        // A frame behind it is still on the stream for the connection to read.
+        peer.send(&msg).await.unwrap();
+        assert!(served.next().await.is_some());
+    }
+
+    #[tokio::test]
+    async fn attach_init_is_answered_and_starts_no_connection() {
+        let (mut served, mut peer) = pair().await;
+        peer.send(&wire::attach_init(&SessionId::random(), 1)).await.unwrap();
+        // `Handled` is the only way out that does not hand a frame to `Connection::start`.
+        assert!(matches!(
+            dispatch_first_frame(&mut served, Duration::from_secs(2)).await.unwrap(),
+            Dispatch::Handled
+        ));
+        let reply = peer.next().await.unwrap().unwrap();
+        let reply = Message::parse_from_bytes(&reply).unwrap();
+        let ack = crate::session::wire::multipath(&reply).unwrap().attach_ack();
+        assert!(!ack.accepted);
+        assert_eq!(ack.reason.enum_value(), Ok(MpRefusal::MpRefusalUnsupported));
+    }
+
+    #[tokio::test]
+    async fn silent_peer_times_out_and_closed_peer_is_an_error() {
+        let (mut served, _peer) = pair().await;
+        let t = std::time::Instant::now();
+        assert!(dispatch_first_frame(&mut served, Duration::from_millis(100)).await.is_err());
+        assert!(t.elapsed() >= Duration::from_millis(90));
+        assert!(t.elapsed() < Duration::from_secs(2));
+
+        let (mut served, peer) = pair().await;
+        drop(peer);
+        assert!(dispatch_first_frame(&mut served, Duration::from_secs(2)).await.is_err());
     }
 }

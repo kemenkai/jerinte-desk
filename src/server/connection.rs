@@ -88,6 +88,8 @@ const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
 /// comes back. A connection that says nothing at all goes at the 30 s idle timeout already.
 const LOGIN_GRACE: Duration = Duration::from_secs(180);
+/// How long a new connection may take to send its first frame (a login, or an attach request).
+pub const FIRST_FRAME_TIMEOUT: Duration = LOGIN_GRACE;
 /// Connections between accept and authorization, across every transport: the resource bound.
 /// At this many a further arrival is refused and the oldest is told to go, one at a time.
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
@@ -175,6 +177,18 @@ async fn unauthorized_evicted(unauthorized: &Option<UnauthorizedID>) {
         Some(u) => u.evicted().await,
         None => std::future::pending().await,
     }
+}
+
+/// The next frame: the one read ahead, if still there, else the stream's.
+async fn next_or_prefetched(
+    stream: &mut SessionIo,
+    prefetched: &mut Option<bytes::BytesMut>,
+) -> Option<Result<bytes::BytesMut, std::io::Error>> {
+    // `take` and the return happen in one poll, so dropping this future loses nothing.
+    if let Some(first) = prefetched.take() {
+        return Some(Ok(first));
+    }
+    stream.next().await
 }
 
 /// Resolves at the login deadline of a connection started at `started`; never once it has
@@ -424,6 +438,9 @@ pub struct Connection {
     /// Set once the client bound this session to multipath; dropping it (with the connection)
     /// unregisters the session. The registry keeps the proof key only, never the secret.
     multipath: Option<crate::session::registry::Registration>,
+    /// The first frame, already read by `create_tcp_connection` to tell a login from an attach;
+    /// handled before anything else is read from the stream.
+    prefetched: Option<bytes::BytesMut>,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
     login_scope: Option<[u8; 32]>,
@@ -875,6 +892,7 @@ impl Connection {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
+        prefetched: Option<bytes::BytesMut>,
     ) {
         let super::ConnectionMeta {
             control_permissions,
@@ -972,6 +990,7 @@ impl Connection {
             controlled_context,
             lr: Default::default(),
             multipath: None,
+            prefetched,
             login_scope: None,
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -1388,7 +1407,7 @@ impl Connection {
                         _ => {}
                     }
                 },
-                res = conn.stream.next() => {
+                res = next_or_prefetched(&mut conn.stream, &mut conn.prefetched) => {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -8795,5 +8814,29 @@ mod probe_tests {
             probe(later, 10, 3).delivery_since(Some(&probe(t0, 0, 9))),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod prefetched_tests {
+    use super::{next_or_prefetched, SessionIo};
+    use hbb_common::Stream;
+
+    #[tokio::test]
+    async fn the_frame_read_ahead_comes_first_then_the_stream() {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+        let (accepted, addr) = listener.accept().await.unwrap();
+        let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
+
+        peer.send_raw(b"from-the-wire".to_vec()).await.unwrap();
+        let mut ahead = Some(bytes::BytesMut::from(&b"read-ahead"[..]));
+        assert_eq!(&next_or_prefetched(&mut io, &mut ahead).await.unwrap().unwrap()[..], b"read-ahead");
+        assert!(ahead.is_none());
+        assert_eq!(&next_or_prefetched(&mut io, &mut ahead).await.unwrap().unwrap()[..], b"from-the-wire");
+        // Nothing ahead: the stream's end is the end.
+        drop(peer);
+        assert!(next_or_prefetched(&mut io, &mut ahead).await.is_none());
     }
 }
