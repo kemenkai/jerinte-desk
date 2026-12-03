@@ -9,6 +9,7 @@
 //! - `order`: bounded queue and the ordering buffer that holds new-path messages until the
 //!   switch marker arrives
 //! - `bind`: the bind handshake decisions of both sides
+//! - `registry`: the controlled side's table of bound sessions (what an attach looks up)
 //! - `mux`: the runtime interface (`SessionIo`) the connection code talks through
 //! - `negotiate`: capability negotiation
 //! - `wire`: builders for the protobuf messages
@@ -21,5 +22,6 @@ pub mod mux;
 pub mod negotiate;
 pub mod order;
 pub mod path;
+pub mod registry;
 pub mod state;
 pub mod wire;

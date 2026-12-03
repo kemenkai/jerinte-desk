@@ -421,8 +421,9 @@ pub struct Connection {
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
     lr: LoginRequest,
-    /// Set once the client bound this session to multipath; the proof key only, never the secret.
-    multipath: Option<crate::session::bind::ServerBind>,
+    /// Set once the client bound this session to multipath; dropping it (with the connection)
+    /// unregisters the session. The registry keeps the proof key only, never the secret.
+    multipath: Option<crate::session::registry::Registration>,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
     login_scope: Option<[u8; 32]>,
@@ -3298,7 +3299,7 @@ impl Connection {
     /// Multipath control messages on an established connection. Only the bind is taken here;
     /// attach messages arrive as the first frame of a new connection, never on this one.
     async fn on_multipath(&mut self, mp: base::message_proto::MultipathMessage) {
-        use crate::session::{bind, negotiate};
+        use crate::session::{bind, negotiate, registry};
         use base::message_proto::multipath_message::Union;
         let Some(Union::Bind(b)) = mp.union else {
             hbb_common::throttled_log!(
@@ -3317,12 +3318,25 @@ impl Connection {
             self.lr.multipath_version,
             self.multipath.is_some(),
             &b,
-        );
-        let ack = bind::server_ack(&b, &outcome);
+        )
+        .and_then(|bound| {
+            let version = bound.version;
+            registry::global()
+                .register(
+                    bound,
+                    self.lr.my_id.clone(),
+                    self.inner.id(),
+                    bind::MAX_PATHS,
+                    Default::default(),
+                )
+                .map(|reg| (reg, version))
+                .map_err(|_| bind::BindError::SessionIdInUse)
+        });
+        let ack = bind::server_ack(&b, outcome.is_ok());
         match outcome {
-            Ok(bound) => {
-                log::info!("[CONN-MP] bound, version {}", bound.version);
-                self.multipath = Some(bound);
+            Ok((reg, version)) => {
+                log::info!("[CONN-MP] bound, version {version}");
+                self.multipath = Some(reg);
             }
             Err(e) => log::warn!("[CONN-MP] bind refused: {e:?}"),
         }

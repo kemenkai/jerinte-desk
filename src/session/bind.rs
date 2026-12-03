@@ -22,6 +22,8 @@ pub enum BindError {
     NotNegotiated,
     /// The session is bound already; a second bind is never honoured.
     AlreadyBound,
+    /// A live session already has this id.
+    SessionIdInUse,
     BadSessionId,
     BadSecret,
     /// The bind names a version other than the negotiated one.
@@ -58,13 +60,10 @@ pub fn server_accept(
     Ok(ServerBind { session_id, version, key: secret.proof_key() })
 }
 
-/// The ack to send for the outcome of `server_accept`.
-pub fn server_ack(bind: &MpBind, outcome: &Result<ServerBind, BindError>) -> base::message_proto::Message {
+/// The ack to send once the bind was accepted (or not).
+pub fn server_ack(bind: &MpBind, accepted: bool) -> base::message_proto::Message {
     let id = SessionId::from_slice(&bind.session_id).unwrap_or(SessionId([0; 16]));
-    match outcome {
-        Ok(_) => super::wire::bind_ack(&id, true, MAX_PATHS),
-        Err(_) => super::wire::bind_ack(&id, false, 0),
-    }
+    super::wire::bind_ack(&id, accepted, if accepted { MAX_PATHS } else { 0 })
 }
 
 /// The controlling side's state of one bind: made when `Features` showed the peer agrees, kept for
@@ -155,7 +154,7 @@ mod tests {
             "ProofKey(<redacted>)",
             "the key never prints"
         );
-        let ack = server_ack(&b, &outcome);
+        let ack = server_ack(&b, outcome.is_ok());
         let ack = super::super::wire::multipath(&ack).unwrap().bind_ack().clone();
         assert_eq!(client.on_ack(&ack), Ok(true));
         assert!(client.is_bound());
@@ -169,7 +168,7 @@ mod tests {
         assert!(server_accept(1, 1, false, &b).is_ok());
         assert_eq!(server_accept(1, 1, true, &b).unwrap_err(), BindError::AlreadyBound);
         // The refusal goes out as an unaccepted ack.
-        let nack = server_ack(&b, &Err(BindError::AlreadyBound));
+        let nack = server_ack(&b, false);
         let ack = super::super::wire::multipath(&nack).unwrap().bind_ack().clone();
         assert!(!ack.accepted);
     }
