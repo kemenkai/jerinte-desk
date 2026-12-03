@@ -17,12 +17,13 @@ use tokio::{
 
 use crate::message_proto::*;
 // https://doc.rust-lang.org/std/os/windows/fs/trait.MetadataExt.html
+use crate::msg_sink::MsgSink;
 use hbb_common::{
     anyhow::anyhow,
     bail,
     compress::{compress, decompress},
     config::Config,
-    get_version_number, ResultType, Stream,
+    get_version_number, ResultType,
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
@@ -996,7 +997,7 @@ impl TransferJob {
         Ok((last_modified, meta.len()))
     }
 
-    async fn init_data_stream(&mut self, stream: &mut hbb_common::Stream) -> ResultType<()> {
+    async fn init_data_stream(&mut self, stream: &mut dyn MsgSink) -> ResultType<()> {
         if self.open_data_stream().await? {
             return Ok(());
         }
@@ -1122,7 +1123,7 @@ impl TransferJob {
     }
 
     // Only for generic job and file stream
-    async fn send_current_digest(&mut self, stream: &mut Stream) -> ResultType<()> {
+    async fn send_current_digest(&mut self, stream: &mut dyn MsgSink) -> ResultType<()> {
         let (last_modified, file_size) = self.get_current_digest().await?;
         let mut msg = Message::new();
         let mut resp = FileResponse::new();
@@ -1135,7 +1136,7 @@ impl TransferJob {
             ..Default::default()
         });
         msg.set_file_response(resp);
-        stream.send(&msg).await?;
+        stream.send_msg(&msg).await?;
         log::info!(
             "id: {}, file_num: {}, digest message is sent. waiting for confirm. msg: {:?}",
             self.id,
@@ -1458,14 +1459,14 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
     jobs.iter().find(|x| x.id() == id)
 }
 
-async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
+async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut dyn MsgSink) -> ResultType<()> {
     for job in jobs.iter_mut() {
         if job.is_last_job {
             continue;
         }
         if let Err(err) = job.init_data_stream(stream).await {
             stream
-                .send(&new_error(job.id(), err, job.file_num()))
+                .send_msg(&new_error(job.id(), err, job.file_num()))
                 .await?;
         }
     }
@@ -1474,7 +1475,7 @@ async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream)
 
 pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
-    stream: &mut hbb_common::Stream,
+    stream: &mut dyn MsgSink,
 ) -> ResultType<String> {
     init_jobs(jobs, stream).await?;
 
@@ -1487,11 +1488,11 @@ pub async fn handle_read_jobs(
         match job.read().await {
             Err(err) => {
                 stream
-                    .send(&new_error(job.id(), err, job.file_num()))
+                    .send_msg(&new_error(job.id(), err, job.file_num()))
                     .await?;
             }
             Ok(Some(block)) => {
-                stream.send(&new_block(block)).await?;
+                stream.send_msg(&new_block(block)).await?;
             }
             Ok(None) => {
                 if job.job_completed() {
@@ -1501,10 +1502,10 @@ pub async fn handle_read_jobs(
                         Some(err) => {
                             job_log = serialize_transfer_job(job, false, false, &err);
                             stream
-                                .send(&new_error(job.id(), err, job.file_num()))
+                                .send_msg(&new_error(job.id(), err, job.file_num()))
                                 .await?
                         }
-                        None => stream.send(&new_done(job.id(), job.file_num())).await?,
+                        None => stream.send_msg(&new_done(job.id(), job.file_num())).await?,
                     }
                 } else {
                     // waiting confirmation.

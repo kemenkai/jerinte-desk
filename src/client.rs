@@ -254,6 +254,7 @@ pub type Leg = (
     bool,
 );
 use crate::session::legs::{leg_set, LegSet, LegTee};
+use base::msg_sink::MsgSink;
 
 type WebrtcProgressProbe<'a> = Box<dyn Fn() -> (bool, bool) + Send + Sync + 'a>;
 
@@ -5589,11 +5590,11 @@ async fn do_sync_cpu_usage() {
 ///
 /// * `t` - The latency test message.
 /// * `peer` - The peer.
-pub async fn handle_test_delay(t: TestDelay, peer: &mut Stream) {
+pub async fn handle_test_delay(t: TestDelay, peer: &mut dyn MsgSink) {
     if !t.from_client {
         let mut msg_out = Message::new();
         msg_out.set_test_delay(t);
-        allow_err!(peer.send(&msg_out).await);
+        allow_err!(peer.send_msg(&msg_out).await);
     }
 }
 
@@ -5975,7 +5976,7 @@ pub async fn handle_hash(
     hash: Hash,
     interface: &impl Interface,
     trust: &mut crate::trusted_devices::client::Session,
-    peer: &mut Stream,
+    peer: &mut dyn MsgSink,
 ) -> bool {
     lc.write().unwrap().hash = hash.clone();
     // Take care of password application order
@@ -6014,7 +6015,7 @@ pub async fn handle_hash(
             );
             let mut msg = Message::new();
             msg.set_misc(misc);
-            allow_err!(peer.send(&msg).await);
+            allow_err!(peer.send_msg(&msg).await);
             return false;
         }
     }
@@ -6165,14 +6166,14 @@ async fn send_login(
     os_password: String,
     password: Vec<u8>,
     trust: &mut crate::trusted_devices::client::Session,
-    peer: &mut Stream,
+    peer: &mut dyn MsgSink,
 ) -> ResultType<()> {
     let msg_out = lc
         .read()
         .unwrap()
         .create_login_msg(os_username, os_password, password);
     let msg_out = trust.login(msg_out).await?;
-    peer.send(&msg_out).await
+    peer.send_msg(&msg_out).await
 }
 
 /// Handle login request made from ui.
@@ -6192,7 +6193,7 @@ pub async fn handle_login_from_ui(
     password: String,
     remember: bool,
     trust: &mut crate::trusted_devices::client::Session,
-    peer: &mut Stream,
+    peer: &mut dyn MsgSink,
 ) -> ResultType<()> {
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
@@ -6231,7 +6232,7 @@ pub async fn handle_login_from_ui(
 
 async fn send_switch_login_request(
     lc: Arc<RwLock<LoginConfigHandler>>,
-    peer: &mut Stream,
+    peer: &mut dyn MsgSink,
     uuid: Uuid,
 ) {
     let mut msg_out = Message::new();
@@ -6246,7 +6247,7 @@ async fn send_switch_login_request(
         ),
         ..Default::default()
     });
-    allow_err!(peer.send(&msg_out).await);
+    allow_err!(peer.send_msg(&msg_out).await);
 }
 
 /// Interface for client to send data and commands.
@@ -6266,7 +6267,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         pass: &str,
         hash: Hash,
         trust: &mut crate::trusted_devices::client::Session,
-        peer: &mut Stream,
+        peer: &mut dyn MsgSink,
     ) -> bool;
     async fn handle_login_from_ui(
         &self,
@@ -6275,9 +6276,9 @@ pub trait Interface: Send + Clone + 'static + Sized {
         password: String,
         remember: bool,
         trust: &mut crate::trusted_devices::client::Session,
-        peer: &mut Stream,
+        peer: &mut dyn MsgSink,
     );
-    async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
+    async fn handle_test_delay(&self, t: TestDelay, peer: &mut dyn MsgSink);
 
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>>;
 

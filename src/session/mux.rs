@@ -446,6 +446,12 @@ impl From<Stream> for SessionIo {
     }
 }
 
+impl base::msg_sink::MsgSink for SessionIo {
+    fn send_msg<'a>(&'a mut self, msg: &'a base::message_proto::Message) -> BoxFuture<'a, ResultType<()>> {
+        Box::pin(self.send(msg))
+    }
+}
+
 impl SessionIo {
     /// Turns a `Single` session into a `Multipath` one over the same stream, which becomes
     /// `INITIAL_PATH` (of `initial`). Only a session that really gets a second path pays for the
@@ -520,10 +526,7 @@ impl SessionIo {
 
     /// Runs the file-transfer read jobs, which write to the session themselves (`base::fs`).
     pub async fn handle_read_jobs(&mut self, jobs: &mut Vec<base::fs::TransferJob>) -> ResultType<String> {
-        match self {
-            SessionIo::Single(s) => base::fs::handle_read_jobs(jobs, s).await,
-            SessionIo::Multipath(_) => Err(anyhow!("file jobs over the mux are not wired yet")),
-        }
+        base::fs::handle_read_jobs(jobs, self).await
     }
 
     /// The next mux event; never on a `Single` session.

@@ -657,7 +657,7 @@ mod login_tests {
         }
         fn handle_peer_info(&self, _pi: PeerInfo) {}
         fn set_multiple_windows_session(&self, _sessions: Vec<WindowsSession>) {}
-        async fn handle_hash(&self, pass: &str, hash: Hash, trust: &mut crate::trusted_devices::client::Session, peer: &mut Stream) -> bool {
+        async fn handle_hash(&self, pass: &str, hash: Hash, trust: &mut crate::trusted_devices::client::Session, peer: &mut dyn base::msg_sink::MsgSink) -> bool {
             sleep(self.pause).await;
             crate::client::handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
         }
@@ -668,7 +668,7 @@ mod login_tests {
             password: String,
             remember: bool,
             trust: &mut crate::trusted_devices::client::Session,
-            peer: &mut Stream,
+            peer: &mut dyn base::msg_sink::MsgSink,
         ) {
             crate::client::handle_login_from_ui(
                 self.lc.clone(),
@@ -681,7 +681,7 @@ mod login_tests {
             )
             .await.unwrap();
         }
-        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
+        async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut dyn base::msg_sink::MsgSink) {}
         fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
             self.lc.clone()
         }

@@ -2143,7 +2143,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         }
     }
 
-    async fn handle_hash(&self, pass: &str, hash: Hash, trust: &mut crate::trusted_devices::client::Session, peer: &mut Stream) -> bool {
+    async fn handle_hash(&self, pass: &str, hash: Hash, trust: &mut crate::trusted_devices::client::Session, peer: &mut dyn base::msg_sink::MsgSink) -> bool {
         handle_hash(self.lc.clone(), pass, hash, self, trust, peer).await
     }
 
@@ -2154,7 +2154,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         password: String,
         remember: bool,
         trust: &mut crate::trusted_devices::client::Session,
-        peer: &mut Stream,
+        peer: &mut dyn base::msg_sink::MsgSink,
     ) {
         if let Err(error) = handle_login_from_ui(
             self.lc.clone(),
@@ -2170,7 +2170,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         }
     }
 
-    async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
+    async fn handle_test_delay(&self, t: TestDelay, peer: &mut dyn base::msg_sink::MsgSink) {
         if !t.from_client {
             // The echo tells the controlled side when its probe arrived here: taken first, before
             // anything that could take time.

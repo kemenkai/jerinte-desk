@@ -364,3 +364,76 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     io.send_raw(b"back".to_vec()).await.unwrap();
     assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"back");
 }
+
+// ---- what the session code does through a `SessionIo::Multipath` ----
+
+use base::message_proto::{message, Message, TestDelay};
+use hbb_common::protobuf::Message as _;
+
+async fn next_msg(m: &mut SessionMux) -> Message {
+    let b = timeout(Duration::from_secs(5), m.next()).await.unwrap().unwrap().unwrap();
+    Message::parse_from_bytes(&b).unwrap()
+}
+
+#[tokio::test]
+async fn test_delay_round_trips_over_the_mux_before_and_after_the_switch() {
+    let d = duo(fast());
+    let (mut cio, mut s) = (SessionIo::Multipath(d.c), d.s);
+    for after_switch in [false, true] {
+        if after_switch {
+            let ((ca, _), (sa, _)) = pair();
+            if let SessionIo::Multipath(c) = &cio {
+                c.add_path(PathId(2), PathKind::Tcp, ca, None);
+            }
+            s.add_path(PathId(2), PathKind::Tcp, sa, None);
+            sleep(Duration::from_millis(100)).await; // the switch commits
+        }
+        // The controlled side sent a probe; the client's reply path is the Interface's.
+        let probe = TestDelay { time: 42, from_client: false, ..Default::default() };
+        crate::client::handle_test_delay(probe, &mut cio).await;
+        let got = next_msg(&mut s).await;
+        match got.union {
+            Some(message::Union::TestDelay(t)) => assert_eq!(t.time, 42),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_file_read_job_runs_through_the_mux() {
+    use base::fs::{DataSource, JobType, TransferJob};
+    let dir = std::env::temp_dir().join(format!("mp-fs-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.bin");
+    std::fs::write(&file, b"hello over the mux").unwrap();
+    let d = duo(fast());
+    let (mut cio, mut s) = (SessionIo::Multipath(d.c), d.s);
+    let mut jobs = vec![TransferJob::new_read(
+        1,
+        JobType::Generic,
+        String::new(),
+        DataSource::FilePath(file.clone()),
+        0,
+        false,
+        false,
+        false,
+    )
+    .unwrap()];
+    let mut data = Vec::new();
+    for _ in 0..20 {
+        cio.handle_read_jobs(&mut jobs).await.unwrap();
+        while let Ok(Some(Ok(b))) = timeout(Duration::from_millis(50), s.next()).await {
+            let m = Message::parse_from_bytes(&b).unwrap();
+            if let Some(message::Union::FileResponse(r)) = m.union {
+                if let Some(base::message_proto::file_response::Union::Block(b)) = r.union {
+                    data.extend_from_slice(&b.data);
+                }
+            }
+        }
+        if !data.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(data, b"hello over the mux");
+    let _ = std::fs::remove_dir_all(&dir);
+}

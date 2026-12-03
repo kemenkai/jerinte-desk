@@ -900,19 +900,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
-                // Login happens before any bind, so the session is still on the plain stream.
-                if let Some(stream) = peer.single_mut() {
-                    self.handler
-                        .handle_login_from_ui(
-                            os_username,
-                            os_password,
-                            password,
-                            remember,
-                            &mut self.trusted_device,
-                            stream,
-                        )
-                        .await;
-                }
+                self.handler
+                    .handle_login_from_ui(
+                        os_username,
+                        os_password,
+                        password,
+                        remember,
+                        &mut self.trusted_device,
+                        peer,
+                    )
+                    .await;
             }
             #[cfg(all(target_os = "windows", not(feature = "flutter")))]
             Data::ToggleClipboardFile => {
@@ -1958,20 +1955,17 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
-                    // The hash is part of the login, answered on the plain stream.
-                    if let Some(stream) = peer.single_mut() {
-                        if !self
-                            .handler
-                            .handle_hash(
-                                &self.handler.password.clone(),
-                                hash,
-                                &mut self.trusted_device,
-                                stream,
-                            )
-                            .await
-                        {
-                            return false;
-                        }
+                    if !self
+                        .handler
+                        .handle_hash(
+                            &self.handler.password.clone(),
+                            hash,
+                            &mut self.trusted_device,
+                            peer,
+                        )
+                        .await
+                    {
+                        return false;
                     }
                 }
                 Some(message::Union::LoginResponse(lr)) => match self
@@ -2719,11 +2713,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
-                    // TODO(multipath): `Interface` takes a `Stream`; the echo is not answered
-                    // once the session runs over the mux.
-                    if let Some(stream) = peer.single_mut() {
-                        self.handler.handle_test_delay(t, stream).await;
-                    }
+                    self.handler.handle_test_delay(t, peer).await;
                 }
                 Some(message::Union::AudioFrame(frame)) => {
                     if !self.handler.lc.read().unwrap().disable_audio.v {
