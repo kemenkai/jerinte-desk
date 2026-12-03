@@ -10,6 +10,7 @@
 //!   switch marker arrives
 //! - `attach`: requests of further paths (a stub until the attach task)
 //! - `first_frame`: the first frame of a new connection: login or attach
+//! - `legs`: connection legs that keep running after the race (client)
 //! - `bind`: the bind handshake decisions of both sides
 //! - `registry`: the controlled side's table of bound sessions (what an attach looks up)
 //! - `mux`: the runtime interface (`SessionIo`) the connection code talks through
@@ -22,6 +23,7 @@ pub mod attach;
 pub mod auth;
 pub mod bind;
 pub mod first_frame;
+pub mod legs;
 pub mod mux;
 pub mod negotiate;
 pub mod order;

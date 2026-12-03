@@ -62,7 +62,7 @@ use hbb_common::{
     },
     Stream,
 };
-use crate::session::{bind::ClientBind, mux::SessionIo};
+use crate::session::{bind::ClientBind, legs::LegSet, mux::SessionIo};
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
@@ -119,6 +119,9 @@ pub struct Remote<T: InvokeUiSession> {
     channel_monitor: crate::channel_monitor::SessionMonitor,
     /// Set when this round sent an `MpBind` over its first path; absent = single stream.
     multipath: Option<ClientBind>,
+    /// Legs of this round that kept running after the race (multipath only); dropping them
+    /// cancels what still runs.
+    legs: Option<LegSet<client::Leg>>,
 }
 
 #[derive(Default)]
@@ -182,6 +185,7 @@ impl<T: InvokeUiSession> Remote<T> {
             trusted_device: Default::default(),
             channel_monitor: Default::default(),
             multipath: None,
+            legs: None,
         }
     }
 
@@ -231,16 +235,21 @@ impl<T: InvokeUiSession> Remote<T> {
         };
 
         let connect_started = std::time::Instant::now();
-        match Client::start(
+        // With the local option on (a remote-desktop session only), the legs that do not win
+        // the race keep running, for a later attach; see `session::legs`.
+        let multipath = crate::session::negotiate::login_version(conn_type == ConnType::DEFAULT_CONN) != 0;
+        match Client::start_with_legs(
             &self.handler.get_id(),
             key,
             token,
             conn_type,
             self.handler.clone(),
+            multipath,
         )
         .await
         {
-            Ok(((peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok((((peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server)), legs)) => {
+                self.legs = legs;
                 let mut peer = SessionIo::from(peer);
                 self.handler
                     .connection_round_state
@@ -495,6 +504,8 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
+                // The session is over: no leg may go on.
+                self.cancel_legs("session closed");
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
@@ -2791,19 +2802,31 @@ impl<T: InvokeUiSession> Remote<T> {
     /// After login: when both sides advertised multipath, binds the session over this first,
     /// authenticated and encrypted path. Otherwise nothing is sent and the session stays single.
     async fn bind_multipath(&mut self, peer_version: u32, peer: &mut SessionIo) {
-        if self.multipath.is_some() || !peer.is_secured() {
+        if self.multipath.is_some() {
             return;
         }
         let local = crate::session::negotiate::login_version(self.handler.is_default());
-        let Some(bind) = ClientBind::start(local, peer_version) else {
+        let bind = if peer.is_secured() { ClientBind::start(local, peer_version) } else { None };
+        let Some(bind) = bind else {
+            // The peer cannot (or this side will not) run multipath: nothing will attach.
+            self.cancel_legs("no multipath with this peer");
             return;
         };
         if let Err(e) = peer.send(&bind.message()).await {
             log::warn!("[CONN-MP] bind not sent: {e}");
+            self.cancel_legs("bind not sent");
             return;
         }
         log::info!("[CONN-MP] bind sent, version {}", bind.version);
         self.multipath = Some(bind);
+    }
+
+    /// Stops the legs still running and forgets the ones that finished late.
+    fn cancel_legs(&mut self, why: &str) {
+        if let Some(mut legs) = self.legs.take() {
+            log::info!("[CONN-MP] legs cancelled: {why}");
+            legs.cancel();
+        }
     }
 
     fn on_bind_ack(&mut self, ack: &base::message_proto::MpBindAck) {
@@ -2816,6 +2839,7 @@ impl<T: InvokeUiSession> Remote<T> {
             Ok(false) => {
                 log::info!("[CONN-MP] bind declined, staying on one path");
                 self.multipath = None;
+                self.cancel_legs("bind declined");
             }
             Err(e) => log::warn!("[CONN-MP] bind ack refused: {e:?}"),
         }
@@ -3526,6 +3550,18 @@ mod tests {
             arrives(&mut far).await,
             "a clipboard after the login was held back"
         );
+    }
+
+    #[tokio::test]
+    async fn a_peer_without_multipath_gets_the_background_legs_cancelled() {
+        let (mut remote, mut peer, mut far) = remote_and_peer().await;
+        let (set, _tee) = crate::session::legs::leg_set::<client::Leg>();
+        remote.legs = Some(set);
+        // The peer's Features say 0: no bind is sent and the legs go.
+        remote.bind_multipath(0, &mut peer).await;
+        assert!(remote.legs.is_none());
+        assert!(remote.multipath.is_none());
+        assert!(!arrives(&mut far).await, "no bind was sent");
     }
 
     #[tokio::test]

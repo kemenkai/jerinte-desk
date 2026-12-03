@@ -246,6 +246,15 @@ fn webrtc_ice_monitor_state(state: &str) -> crate::channel_monitor::ChannelState
 
 const WEBRTC_EARLY_RELEASE_MS: u64 = 1000;
 const WEBRTC_WINDOW_EXTENSION_MS: u64 = 800;
+/// What a connection leg yields: the stream and how it was made, the rendezvous feedback, and
+/// whether the direct-failure bookkeeping applies.
+pub type Leg = (
+    (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
+    (i32, String),
+    bool,
+);
+use crate::session::legs::{leg_set, LegSet, LegTee};
+
 type WebrtcProgressProbe<'a> = Box<dyn Fn() -> (bool, bool) + Send + Sync + 'a>;
 
 fn webrtc_progress_probe(stream: WebRTCStream) -> WebrtcProgressProbe<'static> {
@@ -830,10 +839,39 @@ impl Client {
         ),
         (i32, String),
     )> {
+        Self::start_with_legs(peer, key, token, conn_type, interface, false)
+            .await
+            .map(|(res, _)| res)
+    }
+
+    /// Like `start`; with `multipath` the legs that did not win the race keep running and their
+    /// later successes come through the returned set (see `session::legs`).
+    pub async fn start_with_legs(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        multipath: bool,
+    ) -> ResultType<(
+        (
+            (
+                Stream,
+                bool,
+                Option<Vec<u8>>,
+                Option<KcpStream>,
+                &'static str,
+            ),
+            (i32, String),
+        ),
+        Option<LegSet<Leg>>,
+    )> {
         debug_assert!(peer == interface.get_id());
         interface.update_direct(None);
         interface.update_received(false);
-        match Self::_start(peer, key, token, conn_type, interface.clone()).await {
+        let (set, tee) = leg_set::<Leg>();
+        let tee = multipath.then_some(tee);
+        match Self::_start(peer, key, token, conn_type, interface.clone(), tee).await {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
@@ -853,7 +891,7 @@ impl Client {
                         interface.get_lch().write().unwrap().set_direct_failure(n);
                     }
                 }
-                Ok((x.0, x.1))
+                Ok(((x.0, x.1), multipath.then_some(set)))
             }
         }
     }
@@ -865,17 +903,8 @@ impl Client {
         token: &str,
         conn_type: ConnType,
         interface: impl Interface,
-    ) -> ResultType<(
-        (
-            Stream,
-            bool,
-            Option<Vec<u8>>,
-            Option<KcpStream>,
-            &'static str,
-        ),
-        (i32, String),
-        bool,
-    )> {
+        tee: Option<LegTee<Leg>>,
+    ) -> ResultType<Leg> {
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
@@ -1118,13 +1147,20 @@ impl Client {
         if !leg_started {
             return fut.await;
         }
-        let preferred_fut = Self::tag_leg(if has_webrtc_offerer { "webrtc" } else { "main" }, fut);
+        // With multipath the legs run as tasks that outlive the race (`session::legs`); the race
+        // sees their results as ever.
+        let spawn_leg = |f: BoxFuture<'static, ResultType<Leg>>| match &tee {
+            Some(tee) => tee.tee(f),
+            None => f,
+        };
+        let preferred_fut =
+            spawn_leg(Self::tag_leg(if has_webrtc_offerer { "webrtc" } else { "main" }, fut));
         // The TCP leg never carries an offer: its WebRTC argument must stay `None`.
         // TCP punching closes the rendezvous socket before binding a new connection to the same
         // local address; a WebRTC ICE bridge would retain that socket and break the port reuse.
         // The preferred request retains its own socket for WebRTC signaling.
         let tcp_fut = plan.tcp_leg.then(|| {
-            Self::tag_leg(
+            spawn_leg(Self::tag_leg(
                 "tcp",
                 Self::_start_inner(
                     peer.to_owned(),
@@ -1141,12 +1177,16 @@ impl Client {
                     contained,
                     false,
                 ),
-            )
+            ))
         });
-        let udp_fut = udp_leg_state.map(move |(setup, stop)| {
+        let udp_fut = udp_leg_state.map(|(setup, stop)| {
             let (peer, key, token) = (peer.to_owned(), key.to_owned(), token.to_owned());
             let lch = interface.get_lch();
-            Self::tag_leg(
+            let interface = interface.clone();
+            let rendezvous_server = rendezvous_server.clone();
+            let servers = servers.clone();
+            let udp_nat_key = udp_nat_key.clone();
+            spawn_leg(Self::tag_leg(
                 "udp",
                 async move {
                     let leg = async {
@@ -1215,19 +1255,27 @@ impl Client {
                     }
                     res
                 },
-            )
+            ))
         });
-        // the symmetric leg runs as a task of its own: the race waits for it through a handle, and
-        // a relay that wins the race meanwhile is held for it (`hold_relay_for_sym`)
-        let sym_task = sym_leg.map(SymTask::spawn);
-        let sym_leg = sym_task.clone().map(|task| {
-            async move {
-                task.wait()
-                    .await
-                    .unwrap_or_else(|| Err(anyhow!("the symmetric leg's result was taken")))
-            }
-            .boxed()
-        });
+        // Without multipath the symmetric leg runs as a task of its own: the race waits for it
+        // through a handle, and a relay that wins the race meanwhile is held for it
+        // (`hold_relay_for_sym`). With multipath the relay is NOT held (the hold is decided here,
+        // before login, so it follows the local option alone): the leg is one more tee'd leg,
+        // and its later win comes through the session's leg set to be attached.
+        let (sym_task, sym_leg) = if tee.is_some() {
+            (None, sym_leg.map(spawn_leg))
+        } else {
+            let sym_task = sym_leg.map(SymTask::spawn);
+            let sym_leg = sym_task.clone().map(|task| {
+                async move {
+                    task.wait()
+                        .await
+                        .unwrap_or_else(|| Err(anyhow!("the symmetric leg's result was taken")))
+                }
+                .boxed()
+            });
+            (sym_task, sym_leg)
+        };
         let udp_fut = match (udp_fut, sym_leg) {
             (Some(udp), Some(sym)) => {
                 Some(async move { select_ok(vec![udp, sym]).await.map(|c| c.0) }.boxed())
@@ -7950,5 +7998,76 @@ mod kx_tests {
         assert!(strict_lan_result(Some(FakePeer::WrongMessage), true, false)
             .await
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod multipath_race_tests {
+    use super::race_legs;
+    use crate::session::legs::leg_set;
+    use hbb_common::{futures::FutureExt, tokio::time::sleep};
+    use std::time::Duration;
+
+    fn ok_after(ms: u64, v: &'static str) -> hbb_common::futures::future::BoxFuture<'static, hbb_common::ResultType<&'static str>> {
+        async move {
+            sleep(Duration::from_millis(ms)).await;
+            Ok(v)
+        }
+        .boxed()
+    }
+
+    // The race still returns the first success; what lost the race and then succeeds is
+    // delivered through the session's set, and a failure is not.
+    #[tokio::test]
+    async fn relay_first_then_direct_later_is_delivered_to_the_session() {
+        let (mut set, tee) = leg_set();
+        let got = race_legs(
+            tee.tee(ok_after(10, "relay")),
+            false,
+            Some(tee.tee(ok_after(80, "tcp"))),
+            Some(tee.tee(ok_after(60, "udp"))),
+            60_000,
+            |_| false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "relay");
+        drop(tee);
+        let mut later = vec![set.next().await.unwrap(), set.next().await.unwrap()];
+        later.sort();
+        assert_eq!(later, ["tcp", "udp"]);
+        assert!(set.next().await.is_none());
+    }
+
+    // Without the tee (the option off) the losers are dropped with the race, as before.
+    #[tokio::test]
+    async fn without_tee_the_losing_legs_are_cancelled() {
+        let got = race_legs(ok_after(10, "relay"), false, Some(ok_after(5_000, "tcp")), None, 60_000, |_| false, None)
+            .await
+            .unwrap();
+        assert_eq!(got, "relay");
+    }
+
+    #[tokio::test]
+    async fn closing_the_session_cancels_the_legs_still_running() {
+        let (set, tee) = leg_set();
+        let got = race_legs(
+            tee.tee(ok_after(5, "relay")),
+            false,
+            Some(tee.tee(ok_after(200, "tcp"))),
+            None,
+            60_000,
+            |_| false,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, "relay");
+        drop(tee);
+        drop(set);
+        // Nothing to observe but the absence of a panic and a leak: the abort itself is checked
+        // in `session::legs`.
+        sleep(Duration::from_millis(10)).await;
     }
 }
