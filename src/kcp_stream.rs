@@ -14,10 +14,57 @@ use kcp_sys::{
 };
 use std::{net::SocketAddr, sync::Arc};
 
+/// Drives a KCP session's UDP I/O: the session ends with the last handle to it. The `Stream` it
+/// made holds one too, so a stream handed on (a path that joins a session) keeps its session
+/// alive without whoever made it.
 pub struct KcpStream {
+    inner: Arc<KcpInner>,
+}
+
+struct KcpInner {
     endpoint: KcpEndpoint,
     conn_id: ConnId,
-    stop_sender: Option<oneshot::Sender<()>>,
+    stop_sender: std::sync::Mutex<Option<oneshot::Sender<()>>>,
+}
+
+/// The KCP byte stream together with a handle that keeps its session running.
+struct Owned {
+    stream: stream::KcpStream,
+    _session: Arc<KcpInner>,
+}
+
+impl tokio::io::AsyncRead for Owned {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Owned {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 const KCP_IO_ERR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
@@ -47,10 +94,15 @@ impl KcpStream {
     /// loop, so it stays meaningful while that loop is busy sending a large message; and the
     /// endpoint pings an idle peer often enough that silence here means the peer, not quiet.
     pub fn peer_silent_for(&self) -> Option<std::time::Duration> {
-        self.endpoint.peer_silent_for(&self.conn_id)
+        self.inner.endpoint.peer_silent_for(&self.inner.conn_id)
     }
 
-    fn create_framed(stream: stream::KcpStream, local_addr: Option<SocketAddr>) -> Stream {
+    fn create_framed(
+        stream: stream::KcpStream,
+        session: Arc<KcpInner>,
+        local_addr: Option<SocketAddr>,
+    ) -> Stream {
+        let stream = Owned { stream, _session: session };
         Stream::Tcp(FramedStream(
             tokio_util::codec::Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
             local_addr.unwrap_or(config::Config::get_any_listen_addr(true)),
@@ -85,14 +137,13 @@ impl KcpStream {
 
         let conn_id = tokio::time::timeout(timeout, endpoint.accept()).await??;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
-            Ok((
-                Self {
-                    endpoint,
-                    conn_id,
-                    stop_sender: Some(stop_sender),
-                },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
-            ))
+            let inner = Arc::new(KcpInner {
+                endpoint,
+                conn_id,
+                stop_sender: std::sync::Mutex::new(Some(stop_sender)),
+            });
+            let framed = Self::create_framed(stream, inner.clone(), udp_socket.local_addr().ok());
+            Ok((Self { inner }, framed))
         } else {
             Err(anyhow::anyhow!("Failed to create KcpStream"))
         }
@@ -117,14 +168,13 @@ impl KcpStream {
 
         let conn_id = endpoint.connect(timeout, 0, 0, Bytes::new()).await?;
         if let Some(stream) = stream::KcpStream::new(&endpoint, conn_id) {
-            Ok((
-                Self {
-                    endpoint,
-                    conn_id,
-                    stop_sender: Some(stop_sender),
-                },
-                Self::create_framed(stream, udp_socket.local_addr().ok()),
-            ))
+            let inner = Arc::new(KcpInner {
+                endpoint,
+                conn_id,
+                stop_sender: std::sync::Mutex::new(Some(stop_sender)),
+            });
+            let framed = Self::create_framed(stream, inner.clone(), udp_socket.local_addr().ok());
+            Ok((Self { inner }, framed))
         } else {
             Err(anyhow::anyhow!("Failed to create KcpStream"))
         }
@@ -185,9 +235,9 @@ impl KcpStream {
     }
 }
 
-impl Drop for KcpStream {
+impl Drop for KcpInner {
     fn drop(&mut self) {
-        if let Some(sender) = self.stop_sender.take() {
+        if let Some(sender) = self.stop_sender.lock().unwrap().take() {
             let _ = sender.send(());
         }
     }

@@ -1683,4 +1683,140 @@ mod accept_path_tests {
         drop(peer);
         let _ = hbb_common::timeout(5000, task).await;
     }
+
+    // ---- a late leg, secured as the controlled side expects, attached and switched to ----
+
+    use crate::session::{
+        attach::LegIo,
+        mux::{MuxEvent, Role, SessionMux},
+    };
+    use hbb_common::{bytes::Bytes, tokio::time::timeout};
+
+    /// The controller's secure handshake on a leg, as the leg code does it, against the real
+    /// server's `identity_handshake`.
+    async fn secure_as_controller(leg: &mut Stream) {
+        let (root_pk, root_sk) = sign::gen_keypair();
+        let (_, my_pk) = hbb_common::config::Config::get_key_pair();
+        let signed = sign::sign(
+            &hbb_common::rendezvous_proto::IdPk {
+                id: hbb_common::config::Config::get_id(),
+                pk: hbb_common::bytes::Bytes::from(my_pk),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap(),
+            &root_sk,
+        );
+        let pk = crate::client::Client::secure_connection(
+            &hbb_common::config::Config::get_id(),
+            signed,
+            &crate::common::encode64(root_pk.0),
+            leg,
+        )
+        .await
+        .expect("handshake");
+        assert!(pk.is_some() && leg.is_secured(), "the leg is keyed");
+    }
+
+    async fn read_n(m: &mut SessionMux, n: usize) -> Vec<String> {
+        let mut v = Vec::new();
+        while v.len() < n {
+            let b = timeout(Duration::from_secs(5), m.next()).await.expect("in time").unwrap().unwrap();
+            v.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+        v
+    }
+
+    /// A session whose first path is a relay-like keyed pair, then a late leg (`late`, the
+    /// controller's end, already handed to the real accept path by `serve_late`) that is secured,
+    /// attached through the real accept path and `Connection`, and switched to. What this covers:
+    /// the leg's handshake, attach_init through attach_challenge to the ack on a keyed stream, the
+    /// hand-over, both muxes taking the path, and the marker switch of both directions with data
+    /// flowing across it. What it does not: the controlled side's login (the session is
+    /// registered directly) and the race.
+    async fn late_leg_switch(mut late: LegIo, kind: PathKind, serve_late: hbb_common::tokio::task::JoinHandle<()>) {
+        use hbb_common::sodiumoxide::crypto::secretbox;
+        // The session and its login path.
+        let client = ClientBind::start(1, 1).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let bound = server_accept(1, 1, false, &bind).unwrap();
+        let (_g, rx) = crate::session::registry::global()
+            .register(bound, "me".into(), 7, 4, PathKind::Relay, AttachLimits::default())
+            .unwrap();
+        let mut rx = standin(rx);
+        let params = client.attach_params("me".into());
+        let (mut s_main, mut c_main) = pair().await;
+        let key = secretbox::gen_key();
+        s_main.set_key(key.clone());
+        c_main.set_key(key);
+        let (ec, mut ecr) = mpsc::unbounded_channel();
+        let (es, mut esr) = mpsc::unbounded_channel();
+        let mut c = SessionMux::new(Role::Client, PathKind::Relay, c_main, ec);
+        let mut sv = SessionMux::new(Role::Server, PathKind::Relay, s_main, es);
+
+        secure_as_controller(&mut late.stream).await;
+        let id = attach_client(&mut late, &params, kind, STEP_TIMEOUT).await.expect("attach");
+        assert_eq!(id, PathId(2));
+        let joined = timeout(Duration::from_secs(5), rx.recv()).await.unwrap().expect("handed over");
+        assert_eq!((joined.id, joined.kind), (PathId(2), kind));
+        sv.add_path(joined.id, joined.kind, joined.stream, Some(Box::new(joined.slot)));
+        c.add_path(id, kind, late, None);
+
+        // Data across the switch, both ways, once and in order.
+        for i in 0..40 {
+            c.send_bytes(Bytes::from(format!("c{i}"))).await.unwrap();
+            sv.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+            hbb_common::tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let got_s = read_n(&mut sv, 40).await;
+        let got_c = read_n(&mut c, 40).await;
+        assert_eq!(got_s, (0..40).map(|i| format!("c{i}")).collect::<Vec<_>>());
+        assert_eq!(got_c, (0..40).map(|i| format!("s{i}")).collect::<Vec<_>>());
+        for (who, r) in [("client", &mut ecr), ("server", &mut esr)] {
+            let mut out = false;
+            let mut inn = false;
+            while let Ok(Some(e)) = timeout(Duration::from_millis(500), r.recv()).await {
+                out |= matches!(e, MuxEvent::OutSwitched { .. });
+                inn |= matches!(e, MuxEvent::InSwitched { .. });
+                if out && inn {
+                    break;
+                }
+            }
+            assert!(out && inn, "{who} switched both directions (out {out}, in {inn})");
+        }
+        drop((c, sv));
+        serve_late.abort();
+    }
+
+    #[tokio::test]
+    async fn a_late_tcp_leg_is_secured_attached_and_switched_to() {
+        let _serial = serial();
+        let (leg, task) = accepted(true).await;
+        late_leg_switch(LegIo::new(leg, None), PathKind::Tcp, task).await;
+    }
+
+    #[tokio::test]
+    async fn a_late_kcp_leg_is_secured_attached_and_switched_to() {
+        use hbb_common::tokio::net::UdpSocket;
+        let _serial = serial();
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let (acc, con) = hbb_common::tokio::join!(
+            crate::kcp_stream::KcpStream::accept(Arc::new(b), Duration::from_secs(5), None),
+            crate::kcp_stream::KcpStream::connect(Arc::new(a), Duration::from_secs(5))
+        );
+        let ((kcp_s, served), (kcp_c, leg)) = (
+            acc.map(|(k, s)| (k, s)).expect("accept"),
+            con.map(|(k, s)| (k, s)).expect("connect"),
+        );
+        let server = super::new_for_test();
+        let addr: std::net::SocketAddr = "127.0.0.1:50998".parse().unwrap();
+        let task = hbb_common::tokio::spawn(async move {
+            let _keep = kcp_s;
+            let _ = super::create_tcp_connection(server, served, addr, true, Default::default()).await;
+        });
+        late_leg_switch(LegIo::new(leg, Some(kcp_c)), PathKind::Udp, task).await;
+    }
 }

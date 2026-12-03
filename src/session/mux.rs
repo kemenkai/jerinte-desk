@@ -96,7 +96,10 @@ pub trait PathIo: Send + 'static {
 
 impl PathIo for Stream {
     fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>> {
-        Box::pin(self.send_bytes(bytes))
+        // `send_raw`, not `send_bytes`: this is `Stream::send` for bytes already serialized, so
+        // a keyed stream encrypts it. `send_bytes` writes as it is given and would put plaintext
+        // on a stream whose peer decrypts everything.
+        Box::pin(self.send_raw(bytes.to_vec()))
     }
 
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
