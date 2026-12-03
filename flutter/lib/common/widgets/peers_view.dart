@@ -250,14 +250,12 @@ class _PeersViewState extends State<_PeersView>
               // No need to listen the currentTab change event.
               // Because the currentTab change event will trigger the peers change event,
               // and the peers change event will trigger _buildPeersView().
-              return !isPortrait || tabletLayout
-                  ? Obx(() => !tabletLayout &&
-                          peerCardUiType.value == PeerUiType.list
+              return !isPortrait
+                  ? Obx(() => peerCardUiType.value == PeerUiType.list
                       ? Container(height: 45, child: visibilityChild)
-                      : (tabletLayout ||
-                              peerCardUiType.value == PeerUiType.grid)
+                      : peerCardUiType.value == PeerUiType.grid
                           ? SizedBox(
-                              width: 220, height: 180, child: visibilityChild)
+                              width: 220, height: 140, child: visibilityChild)
                           : SizedBox(
                               width: 220, height: 42, child: visibilityChild))
                   : Container(child: visibilityChild);
@@ -266,6 +264,9 @@ class _PeersViewState extends State<_PeersView>
             // We should avoid too many rebuilds. Win10(Some machines) on Flutter 3.19.6.
             // Continious rebuilds of `ListView.builder` will cause memory leak.
             // Simple demo can reproduce this issue.
+            // A tablet lays the peers out as the desktop does, in either orientation. Every branch
+            // reads an observable first: an Obx that reads none throws, and a release build shows
+            // the error as a grey box.
             final Widget child = Obx(() =>
                 stateGlobal.isPortrait.isTrue && !tabletLayout
                 ? ListView.builder(
@@ -275,7 +276,7 @@ class _PeersViewState extends State<_PeersView>
                           top: index == 0 ? 0 : space / 2, bottom: space / 2);
                     },
                   )
-                : !tabletLayout && peerCardUiType.value == PeerUiType.list
+                : peerCardUiType.value == PeerUiType.list
                     ? ListView.builder(
                         controller: _scrollController,
                         itemCount: peers.length,
@@ -286,27 +287,14 @@ class _PeersViewState extends State<_PeersView>
                               bottom: space / 2);
                         },
                       )
-                    : tabletLayout
-                        ? GridView.builder(
-                            gridDelegate:
-                                const SliverGridDelegateWithMaxCrossAxisExtent(
-                              maxCrossAxisExtent: 220,
-                              mainAxisExtent: 180,
-                              crossAxisSpacing: 8,
-                              mainAxisSpacing: 4,
-                            ),
-                            itemCount: peers.length,
-                            itemBuilder: (context, index) =>
-                                buildOnePeer(peers[index], false),
-                          )
-                        : DynamicGridView.builder(
-                            gridDelegate: SliverGridDelegateWithWrapping(
-                                mainAxisSpacing: space / 2,
-                                crossAxisSpacing: space),
-                            itemCount: peers.length,
-                            itemBuilder: (BuildContext context, int index) {
-                              return buildOnePeer(peers[index], false);
-                            }));
+                    : DynamicGridView.builder(
+                        gridDelegate: SliverGridDelegateWithWrapping(
+                            mainAxisSpacing: space / 2,
+                            crossAxisSpacing: space),
+                        itemCount: peers.length,
+                        itemBuilder: (BuildContext context, int index) {
+                          return buildOnePeer(peers[index], false);
+                        }));
 
             if (updateEvent == UpdateEvent.load) {
               _curPeers.clear();
