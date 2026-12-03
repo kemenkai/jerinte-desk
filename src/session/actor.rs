@@ -17,7 +17,13 @@
 //!   ends count the epoch as spent.
 //!
 //! A path that breaks frees its place, and the directions it carried fall back to a path that is
-//! left. After both directions are on the new path for a grace period, the old relay is closed.
+//! left. The relay a session started on is kept as a warm standby after a switch to a direct
+//! path: it carries pings only, and is where the directions go when the direct path dies.
+//!
+//! Liveness: any frame received on a path is the path alive. A path that carries a direction
+//! and has been quiet is pinged; one that stays silent for `dead_after` is dead: its directions
+//! fall back to the best path left (a direct one before the relay), the peer is told in-band, and
+//! when none is left the session's stream ends with an error, so the reconnect starts at once.
 
 use std::{
     any::Any,
@@ -51,8 +57,22 @@ use super::{
 
 /// How long the peer has to ack a marker.
 pub const ACK_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long both directions must have been on the new path before the old relay is closed.
-pub const GRACE: Duration = Duration::from_secs(2);
+/// A path that carries a direction is suspect when it has been quiet this long, which is more than
+/// an idle path's own ping round trip takes: then the standbys are probed too.
+pub const SUSPECT_AFTER: Duration = Duration::from_millis(1500);
+/// A path that carries a direction is pinged when nothing came on it for this long (and then
+/// once per `PING_EVERY`).
+pub const PING_AFTER: Duration = Duration::from_secs(1);
+pub const PING_EVERY: Duration = Duration::from_secs(1);
+/// A path that carries a direction and has been silent this long is dead.
+pub const DEAD_AFTER: Duration = Duration::from_secs(3);
+/// A standby (a path that carries no direction) is pinged this often: often enough to stay under
+/// the idle timeout of a relay server (~30 s in the field).
+pub const STANDBY_PING: Duration = Duration::from_secs(10);
+/// A standby silent this long (two pings missed and some) is dead.
+pub const STANDBY_DEAD_AFTER: Duration = Duration::from_secs(25);
+/// How often liveness is looked at.
+pub const LIVENESS_TICK: Duration = Duration::from_millis(500);
 /// Most messages held while a switch is in flight (either way).
 const HOLD_CAP: usize = 1024;
 /// Most markers kept for a path the peer named before this side has it.
@@ -64,13 +84,29 @@ pub const HOLD_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub ack_timeout: Duration,
-    pub grace: Duration,
     pub hold_bytes: usize,
+    pub ping_after: Duration,
+    pub suspect_after: Duration,
+    pub ping_every: Duration,
+    pub dead_after: Duration,
+    pub standby_ping: Duration,
+    pub standby_dead_after: Duration,
+    pub tick: Duration,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { ack_timeout: ACK_TIMEOUT, grace: GRACE, hold_bytes: HOLD_BYTES }
+        Self {
+            ack_timeout: ACK_TIMEOUT,
+            hold_bytes: HOLD_BYTES,
+            ping_after: PING_AFTER,
+            suspect_after: SUSPECT_AFTER,
+            ping_every: PING_EVERY,
+            dead_after: DEAD_AFTER,
+            standby_ping: STANDBY_PING,
+            standby_dead_after: STANDBY_DEAD_AFTER,
+            tick: LIVENESS_TICK,
+        }
     }
 }
 
@@ -117,6 +153,14 @@ struct Entry {
     h: PathHandle,
     kind: PathKind,
     _guard: Option<Box<dyn Any + Send>>,
+    /// Since when the path carries a direction (or was made): its silence is counted from the
+    /// later of this and the last thing it gave us, so a standby that has just been called on
+    /// is not judged by how long it has been idle.
+    active_since: Instant,
+    last_ping: Instant,
+    /// While the session is suspect (a path that carries a direction went quiet) a standby is
+    /// being asked whether it is there: since when. Its silence counts from then.
+    probe_since: Option<Instant>,
 }
 
 impl Drop for Entry {
@@ -161,9 +205,7 @@ struct Actor {
     out: Option<OutSwitch>,
     /// Markers for a path this side does not have yet.
     deferred: Vec<(PathId, MpSwitchMarker)>,
-    /// The path the directions left, until it is closed.
-    old_path: Option<PathId>,
-    grace: Option<(PathId, Instant)>,
+    next_liveness: Instant,
     knobs: Vec<Knob>,
     mux_events: mpsc::UnboundedSender<MuxEvent>,
     shared: std::sync::Arc<Shared>,
@@ -198,8 +240,7 @@ pub(super) async fn run(mut p: Parts) {
         recv: RecvOrder::new(INITIAL_PATH, HOLD_CAP),
         out: None,
         deferred: Vec::new(),
-        old_path: None,
-        grace: None,
+        next_liveness: Instant::now() + p.timing.tick,
         knobs: Vec::new(),
         mux_events: p.events,
         shared: p.shared,
@@ -298,7 +339,8 @@ impl Actor {
         for k in &self.knobs {
             h.knob(*k);
         }
-        self.paths.insert(id, Entry { h, kind, _guard: guard });
+        let now = Instant::now();
+        self.paths.insert(id, Entry { h, kind, _guard: guard, active_since: now, last_ping: now, probe_since: None });
         self.shared
             .path_count
             .store(self.paths.len(), std::sync::atomic::Ordering::Release);
@@ -330,7 +372,7 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        [self.out.as_ref().map(|s| s.deadline), self.grace.map(|g| g.1)]
+        [Some(self.next_liveness), self.out.as_ref().map(|s| s.deadline)]
             .into_iter()
             .flatten()
             .min()
@@ -483,6 +525,9 @@ impl Actor {
                 }
             }
             Some(Union::PathEvent(ev)) => self.on_path_event(path, ev),
+            // Any frame is the path alive (the task noted it); a ping is answered on its path.
+            Some(Union::PathPing(p)) => self.write_control(path, &wire::path_pong(p)),
+            Some(Union::PathPong(_)) => {}
             _ => {}
         }
     }
@@ -528,7 +573,7 @@ impl Actor {
                 self.sync_in_progress();
                 log::info!("[CONN-MP] inbound moved {} -> {}", path.0, to.0);
                 self.emit(MuxEvent::InSwitched { to, kind: self.kind_of(to) });
-                self.after_commit(path);
+                self.note_active(to);
             }
             Err(e) => log::info!("[CONN-MP] marker epoch {} on path {} refused: {e:?}", m.epoch, path.0),
         }
@@ -545,9 +590,9 @@ impl Actor {
         match self.recv.on_abort(path, m.epoch) {
             Aborted::Reverted => {
                 let _ = self.core.fallback(in_dir, path);
+                self.note_active(path);
                 self.sync_in_progress();
                 log::info!("[CONN-MP] switch {} abandoned by the peer: inbound back on {}", m.epoch, path.0);
-                self.update_grace();
             }
             Aborted::Spent => {
                 self.core.spend_epoch(in_dir, m.epoch);
@@ -569,9 +614,9 @@ impl Actor {
         }
         let id = PathId(ev.path_id);
         match self.paths.get(&id) {
-            Some(e) => {
+            Some(_) => {
                 log::info!("[CONN-MP] peer closed path {} (told on {}): {}", id.0, on.0, ev.reason);
-                e.h.close();
+                self.force_close(id, super::mux::CloseReason::Requested);
             }
             None => log::info!("[CONN-MP] peer closed path {}, which is not here", id.0),
         }
@@ -581,10 +626,12 @@ impl Actor {
     fn announce_close(&self, id: PathId, why: &str) {
         use base::message_proto::mp_path_event::Kind;
         let to = self
-            .core
-            .active_path(self.out_dir())
-            .filter(|p| *p != id)
-            .or_else(|| self.paths.keys().copied().filter(|p| *p != id).min());
+            .paths
+            .iter()
+            .filter(|(p, _)| **p != id)
+            .map(|(p, e)| ((e.kind == PathKind::Relay, p.0), *p))
+            .min()
+            .map(|(_, p)| p);
         if let Some(to) = to {
             self.write_control(to, &wire::path_event(id, Kind::Closed, why));
         }
@@ -623,7 +670,7 @@ impl Actor {
         }
         log::info!("[CONN-MP] outbound moved {} -> {}", plan.from.0, plan.to.0);
         self.emit(MuxEvent::OutSwitched { to: plan.to, kind: self.kind_of(plan.to) });
-        self.after_commit(plan.from);
+        self.note_active(plan.to);
     }
 
     // ---- switching ----
@@ -673,26 +720,13 @@ impl Actor {
         }
     }
 
-    /// A direction left `old`: when both have, it is closed after the grace period.
-    fn after_commit(&mut self, old: PathId) {
-        self.old_path = Some(old);
-        self.update_grace();
-    }
-
-    fn update_grace(&mut self) {
-        let Some(old) = self.old_path else {
-            self.grace = None;
-            return;
-        };
-        let off = self.paths.contains_key(&old)
-            && self.core.active_path(self.out_dir()) != Some(old)
-            && self.core.active_path(self.in_dir()) != Some(old);
-        if off {
-            if self.grace.is_none() {
-                self.grace = Some((old, Instant::now() + self.timing.grace));
-            }
-        } else {
-            self.grace = None;
+    /// `id` has just come to carry a direction: its silence counts from now.
+    fn note_active(&mut self, id: PathId) {
+        if let Some(e) = self.paths.get_mut(&id) {
+            let now = Instant::now();
+            // A standby that was being probed keeps what the probe has already told: no new
+            // lease for a path that was silent while the active one was.
+            e.active_since = e.probe_since.map_or(now, |p| p.min(now));
         }
     }
 
@@ -701,22 +735,89 @@ impl Actor {
         if self.out.as_ref().map_or(false, |s| now >= s.deadline) {
             self.give_up_switch("no ack in time");
         }
-        if let Some((old, at)) = self.grace {
-            if now >= at {
-                self.grace = None;
-                self.old_path = None;
-                let in_use = [self.out_dir(), self.in_dir()]
-                    .iter()
-                    .any(|d| self.core.active_path(*d) == Some(old));
-                if !in_use && self.paths.contains_key(&old) {
-                    log::info!("[CONN-MP] old path {} closed after the grace period", old.0);
-                    self.announce_close(old, "switched away");
-                    if let Some(e) = self.paths.get(&old) {
-                        e.h.close();
-                    }
-                }
+        if now >= self.next_liveness {
+            self.next_liveness = now + self.timing.tick;
+            self.check_liveness(now);
+        }
+    }
+
+    /// Pings the paths that need it and lets go of the ones that went silent.
+    fn check_liveness(&mut self, now: Instant) {
+        let carrying: Vec<PathId> = [self.out_dir(), self.in_dir()]
+            .iter()
+            .filter_map(|d| self.core.active_path(*d))
+            .collect();
+        let t = self.timing;
+        // Suspect: a path that carries a direction has been quiet. Then the standbys are asked
+        // too, and judged as sharply, so that a session whose paths are all gone ends at once
+        // rather than after the standby's own long patience.
+        let suspect = carrying.iter().any(|id| {
+            self.paths.get(id).map_or(false, |e| {
+                now.saturating_duration_since(e.h.last_read().max(e.active_since)) >= t.suspect_after
+            })
+        });
+        let mut dead = Vec::new();
+        let mut pings = Vec::new();
+        for (id, e) in self.paths.iter_mut() {
+            let last = e.h.last_read();
+            let (base, dead_after, every, quiet) = if carrying.contains(id) {
+                (last.max(e.active_since), t.dead_after, t.ping_every, t.ping_after)
+            } else if suspect {
+                let since = *e.probe_since.get_or_insert(now);
+                (last.max(since), t.dead_after, t.ping_every, Duration::ZERO)
+            } else {
+                e.probe_since = None;
+                (last, t.standby_dead_after, t.standby_ping, Duration::ZERO)
+            };
+            let silent = now.saturating_duration_since(base);
+            if silent > dead_after {
+                dead.push((*id, silent));
+            } else if silent >= quiet && now.saturating_duration_since(e.last_ping) >= every {
+                e.last_ping = now;
+                pings.push(*id);
             }
         }
+        for id in pings {
+            self.write_control(id, &wire::path_ping(id, 0, 0));
+        }
+        for (id, silent) in dead {
+            self.declare_dead(id, silent);
+        }
+    }
+
+    /// A path that gave nothing for too long: told to the peer on the best path left, cut (a
+    /// write that never returns included), and its directions fall back.
+    fn declare_dead(&mut self, id: PathId, silent: Duration) {
+        use super::mux::CloseReason;
+        if !self.paths.contains_key(&id) {
+            return;
+        }
+        log::info!("[CONN-MP] path {} dead (silent {} ms)", id.0, silent.as_millis());
+        self.announce_close(id, "silent");
+        self.force_close(
+            id,
+            CloseReason::ReadError(format!("path {} silent for {} ms", id.0, silent.as_millis())),
+        );
+    }
+
+    /// Ends a path now, without waiting for its task to say it ended: the task is cut and the
+    /// path is handled as one that ended.
+    fn force_close(&mut self, id: PathId, reason: super::mux::CloseReason) {
+        let Some(e) = self.paths.get(&id) else {
+            return;
+        };
+        e.h.abort();
+        let total = self.received.get(&id).copied().unwrap_or(0);
+        self.on_closed(Life { path: id, reason, total });
+    }
+
+    /// The best path left to carry a direction: a direct one before a relay, then the lowest id.
+    fn best_remaining(&self) -> Option<PathId> {
+        self.paths
+            .iter()
+            .map(|(id, e)| ((e.kind == PathKind::Relay, id.0), *id))
+            .min()
+            .map(|(_, id)| id)
     }
 
     /// The old path stays; the target is closed; what was held goes out on the old path. The
@@ -783,12 +884,6 @@ impl Actor {
         log::info!("[CONN-MP] path {} ended: {reason:?}", id.0);
         let was_inbound = self.recv.current() == id;
         let removal = self.core.remove_path(id).unwrap_or_default();
-        if self.grace.map_or(false, |g| g.0 == id) {
-            self.grace = None;
-        }
-        if self.old_path == Some(id) {
-            self.old_path = None;
-        }
         if self.paths.is_empty() {
             self.last_reason = Some(reason.clone());
             if !owed && self.dead.is_empty() {
@@ -798,7 +893,7 @@ impl Actor {
             return;
         }
         // The directions that were on it go to a path that is left.
-        let fallback = self.paths.keys().copied().min();
+        let fallback = self.best_remaining();
         if let Some(to) = fallback {
             for dir in &removal.lost_active {
                 let dir = *dir;
@@ -833,15 +928,18 @@ impl Actor {
                 }
             }
         }
-        self.update_grace();
+        if let Some(to) = fallback {
+            self.note_active(to);
+        }
         self.maybe_begin_switch();
     }
 
     /// The inbound path ended and all it had read has been taken: what `to` held is released.
     fn finish_inbound_fallback(&mut self) {
-        let Some(to) = self.paths.keys().copied().min() else {
+        let Some(to) = self.best_remaining() else {
             return;
         };
+        self.note_active(to);
         for m in self.recv.fall_back(to) {
             self.deliver(Ok(m));
         }
@@ -852,6 +950,7 @@ impl Actor {
     /// error of the last path if it ended in one.
     fn finish_session(&mut self) {
         use super::mux::CloseReason;
+        log::info!("[CONN-MP] no path left: the session ends ({:?})", self.last_reason);
         match self.last_reason.take() {
             Some(CloseReason::ReadError(e)) | Some(CloseReason::WriteError(e)) => {
                 self.deliver(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))

@@ -33,6 +33,10 @@ struct Log {
     written: Mutex<Vec<Bytes>>,
     events: Mutex<Vec<String>>,
     swallow_control: AtomicBool,
+    /// After this long without traffic either way the link is closed (a relay server's idle timeout).
+    idle_limit: Mutex<Option<Duration>>,
+    /// Writes are accepted and go nowhere (a path whose packets are dropped).
+    mute_writes: AtomicBool,
     /// Switch markers (not acks) are lost on reading.
     swallow_markers: AtomicBool,
     /// Senders kept so that the peer's reading never sees this end close (a path whose closing
@@ -57,6 +61,9 @@ impl Drop for End {
 }
 
 struct End {
+    /// When the link last carried anything either way (shared by its two ends), and the idle
+    /// time after which a relay server would close it.
+    activity: Arc<Mutex<tokio::time::Instant>>,
     tx: mpsc::UnboundedSender<BytesMut>,
     rx: mpsc::UnboundedReceiver<BytesMut>,
     log: Arc<Log>,
@@ -66,9 +73,10 @@ fn pair() -> ((End, Arc<Log>), (End, Arc<Log>)) {
     let (a_tx, b_rx) = mpsc::unbounded_channel();
     let (b_tx, a_rx) = mpsc::unbounded_channel();
     let (la, lb) = (Arc::new(Log::default()), Arc::new(Log::default()));
-    (
-        (End { tx: a_tx, rx: a_rx, log: la.clone() }, la),
-        (End { tx: b_tx, rx: b_rx, log: lb.clone() }, lb),
+    let activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
+        (
+        (End { activity: activity.clone(), tx: a_tx, rx: a_rx, log: la.clone() }, la),
+        (End { activity, tx: b_tx, rx: b_rx, log: lb.clone() }, lb),
     )
 }
 
@@ -95,6 +103,10 @@ impl PathIo for End {
                 return Err(anyhow!("write timed out"));
             }
             self.log.written.lock().unwrap().push(bytes.clone());
+            *self.activity.lock().unwrap() = tokio::time::Instant::now();
+            if self.log.mute_writes.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             self.tx.send(BytesMut::from(&bytes[..])).map_err(|_| anyhow!("peer gone"))
         })
     }
@@ -105,7 +117,20 @@ impl PathIo for End {
                 while self.log.stall.load(Ordering::SeqCst) {
                     sleep(Duration::from_millis(5)).await;
                 }
-                let m = self.rx.recv().await?;
+                // A relay server closes a link that has been idle both ways for too long.
+                let idle = *self.log.idle_limit.lock().unwrap();
+                let m = match idle {
+                    Some(limit) => {
+                        let at = *self.activity.lock().unwrap() + limit;
+                        match tokio::time::timeout_at(at, self.rx.recv()).await {
+                            Ok(m) => m?,
+                            Err(_) if *self.activity.lock().unwrap() + limit > tokio::time::Instant::now() => continue,
+                            Err(_) => return None,
+                        }
+                    }
+                    None => self.rx.recv().await?,
+                };
+                *self.activity.lock().unwrap() = tokio::time::Instant::now();
                 // The peer asked for its control frames to be lost on this link (our log tells).
                 if self.log.swallow_control.load(Ordering::SeqCst) && is_control(&m) {
                     continue;
@@ -136,11 +161,7 @@ impl PathIo for End {
 }
 
 fn fast() -> Timing {
-    Timing {
-        ack_timeout: Duration::from_millis(300),
-        grace: Duration::from_millis(150),
-        hold_bytes: actor::HOLD_BYTES,
-    }
+    Timing { ack_timeout: Duration::from_millis(300), ..Timing::default() }
 }
 
 struct Duo {
@@ -289,10 +310,9 @@ async fn a_lost_marker_rolls_back_and_the_relay_stays() {
 }
 
 #[tokio::test]
-async fn the_old_relay_is_closed_after_the_grace_period() {
+async fn the_relay_stays_as_a_warm_standby_after_the_switch() {
     let mut d = duo(fast());
     let _ = add_direct(&d);
-    // Both directions move on both sides, then the grace runs out.
     let mut n = 0;
     while n < 2 {
         let e = event(&mut d.ec).await;
@@ -301,19 +321,20 @@ async fn the_old_relay_is_closed_after_the_grace_period() {
         }
     }
     sleep(Duration::from_millis(600)).await;
-    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1), "the relay is gone");
-    // The session goes on over the direct path.
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "the relay was kept");
+    let data_on_relay = |l: &Log| l.written.lock().unwrap().iter().filter(|b| !is_control(b)).count();
+    let before = data_on_relay(&d.relay_logs.0);
+    // The session goes on over the direct path, and the relay carries nothing of it.
     d.c.send_bytes(Bytes::from("x")).await.unwrap();
     d.s.send_bytes(Bytes::from("y")).await.unwrap();
     assert_eq!(recv_n(&mut d.s, 1).await, ["x"]);
     assert_eq!(recv_n(&mut d.c, 1).await, ["y"]);
+    assert_eq!(data_on_relay(&d.relay_logs.0), before);
 }
 
 #[tokio::test]
-async fn a_new_path_that_dies_in_the_grace_period_sends_the_session_back_to_the_relay() {
-    let mut t = fast();
-    t.grace = Duration::from_millis(800);
-    let mut d = duo(t);
+async fn a_new_path_that_dies_right_after_the_switch_sends_the_session_back_to_the_relay() {
+    let mut d = duo(fast());
     let ((ca, _la), (sa, _lb)) = pair();
     d.c.add_path(PathId(2), PathKind::Tcp, ca, None);
     // Keep the server's end of the direct link in a way that can be dropped: the mux owns it,
@@ -700,10 +721,10 @@ fn injectable() -> (End, Arc<Log>, mpsc::UnboundedSender<BytesMut>, End, Arc<Log
     let inject_a = b_tx.clone();
     let (la, lb) = (Arc::new(Log::default()), Arc::new(Log::default()));
     (
-        End { tx: a_tx, rx: a_rx, log: la.clone() },
+        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: a_tx, rx: a_rx, log: la.clone() },
         la,
         inject_a,
-        End { tx: b_tx, rx: b_rx, log: lb.clone() },
+        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: b_tx, rx: b_rx, log: lb.clone() },
         lb,
     )
 }
@@ -774,14 +795,10 @@ async fn finish(d: &mut Duo, total: usize, mut got_c: Vec<String>, mut got_s: Ve
     assert_eq!(got_c, (0..total).map(|i| format!("s{i}")).collect::<Vec<_>>(), "server to client");
 }
 
-fn long_grace() -> Timing {
-    Timing { grace: Duration::from_secs(30), ..fast() }
-}
-
 #[tokio::test]
 async fn the_controlled_side_starting_its_switch_before_it_took_the_controllers_marker() {
     // (a) the server has the path and begins its own switch first; the client's marker comes later.
-    let mut d = duo(long_grace());
+    let mut d = duo(fast());
     let (mut gc, mut gs) = (Vec::new(), Vec::new());
     exchange(&mut d, 0, 10, &mut gc, &mut gs).await;
     let ((sa, _la), (ca, _lb)) = pair();
@@ -800,7 +817,7 @@ async fn the_controlled_side_starting_its_switch_before_it_took_the_controllers_
 async fn the_controlled_side_starting_its_switch_after_it_took_the_controllers_marker() {
     // (b) the client's marker is in before the server has the path (it waits), so the server's
     // own switch begins after its inbound moved.
-    let mut d = duo(long_grace());
+    let mut d = duo(fast());
     let (mut gc, mut gs) = (Vec::new(), Vec::new());
     exchange(&mut d, 0, 10, &mut gc, &mut gs).await;
     let ((ca, _la), (sa, _lb)) = pair();
@@ -869,27 +886,6 @@ async fn giving_a_switch_up_does_not_close_a_path_the_other_direction_uses() {
     assert_eq!(recv_n(&mut d.c, 5).await, ["s0", "s1", "s2", "s3", "s4"]);
 }
 
-#[tokio::test]
-async fn a_path_closed_on_purpose_is_let_go_by_the_peer_without_waiting_for_the_transport() {
-    // Neither end's closing shows to the other: the grace close is told in-band.
-    let ((ca, la), (sa, lb)) = pair_no_eof();
-    let ((etc, _ec), (ets, _es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
-    let mut d = Duo {
-        c: SessionMux::with_timing(Role::Client, PathKind::Relay, ca, etc, fast()),
-        s: SessionMux::with_timing(Role::Server, PathKind::Relay, sa, ets, fast()),
-        ec: mpsc::unbounded_channel().1,
-        es: mpsc::unbounded_channel().1,
-        relay_logs: (la, lb),
-    };
-    let ((c2, _), (s2, _)) = pair_no_eof();
-    d.c.add_path(PathId(2), PathKind::Tcp, c2, None);
-    d.s.add_path(PathId(2), PathKind::Tcp, s2, None);
-    sleep(Duration::from_millis(900)).await; // switched, then the grace (150 ms) closed the relay
-    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1), "both ends let the relay go");
-    d.c.send_bytes(Bytes::from("x")).await.unwrap();
-    assert_eq!(recv_n(&mut d.s, 1).await, ["x"]);
-}
-
 // A peer that began a switch the moment it had the new path reaches a session that is still a
 // plain stream: its marker is kept and the switch completes when the mux comes (the field's
 // four failures out of five).
@@ -943,5 +939,145 @@ async fn a_marker_that_comes_before_the_mux_exists_is_kept_and_the_switch_comple
             assert!(out, "the server's switch was acked and committed");
         }
     }
+}
+
+// ---- liveness: a direct path that goes silent, a relay kept as standby ----
+
+impl Log {
+    /// Nothing gets through this end any more, either way.
+    fn blackhole(&self) {
+        self.stall.store(true, Ordering::SeqCst);
+        self.mute_writes.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Waits until both directions of both ends have moved to the direct path.
+async fn until_switched(d: &mut Duo) {
+    let mut seen = [false; 4];
+    while !seen.iter().all(|x| *x) {
+        tokio::select! {
+            Some(e) = d.ec.recv() => match e {
+                MuxEvent::OutSwitched { .. } => seen[0] = true,
+                MuxEvent::InSwitched { .. } => seen[1] = true,
+                _ => {}
+            },
+            Some(e) = d.es.recv() => match e {
+                MuxEvent::OutSwitched { .. } => seen[2] = true,
+                MuxEvent::InSwitched { .. } => seen[3] = true,
+                _ => {}
+            },
+        }
+    }
+}
+
+/// Messages sent after the fall-back arrive once and in order, both ways.
+async fn works_on_the_relay_again(d: &mut Duo) {
+    for i in 0..20 {
+        d.c.send_bytes(Bytes::from(format!("c{i}"))).await.unwrap();
+        d.s.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+    }
+    assert_eq!(recv_n(&mut d.s, 20).await, (0..20).map(|i| format!("c{i}")).collect::<Vec<_>>());
+    assert_eq!(recv_n(&mut d.c, 20).await, (0..20).map(|i| format!("s{i}")).collect::<Vec<_>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_path_that_goes_silent_long_after_the_switch_sends_both_directions_back_to_the_relay() {
+    let mut d = duo(fast());
+    let (lc, ls) = add_direct(&d);
+    until_switched(&mut d).await;
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(settled(&d), ((PathId(2), PathId(2)), (PathId(2), PathId(2))));
+    let t = tokio::time::Instant::now();
+    lc.blackhole();
+    ls.blackhole();
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(settled(&d), ((PathId(1), PathId(1)), (PathId(1), PathId(1))), "back on the relay");
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
+    works_on_the_relay_again(&mut d).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_path_that_goes_silent_half_a_second_after_the_commit_does_the_same() {
+    let mut d = duo(fast());
+    let (lc, ls) = add_direct(&d);
+    until_switched(&mut d).await;
+    sleep(Duration::from_millis(500)).await;
+    lc.blackhole();
+    ls.blackhole();
+    sleep(Duration::from_secs(4)).await;
+    assert_eq!(settled(&d), ((PathId(1), PathId(1)), (PathId(1), PathId(1))));
+    works_on_the_relay_again(&mut d).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn when_every_path_goes_silent_the_session_ends_within_seconds() {
+    let mut d = duo(fast());
+    let (lc, ls) = add_direct(&d);
+    until_switched(&mut d).await;
+    sleep(Duration::from_secs(2)).await;
+    let t = tokio::time::Instant::now();
+    for l in [&lc, &ls, &d.relay_logs.0, &d.relay_logs.1] {
+        l.blackhole();
+    }
+    let r = timeout(Duration::from_secs(8), d.c.next()).await.expect("the stream ends");
+    assert!(matches!(r, Some(Err(_)) | None), "{r:?}");
+    assert!(t.elapsed() <= Duration::from_secs(6), "ended after {:?}", t.elapsed());
+    assert!(t.elapsed() >= Duration::from_secs(3), "not before a path could be called dead");
+    let r = timeout(Duration::from_secs(8), d.s.next()).await.expect("the server's stream ends too");
+    assert!(matches!(r, Some(Err(_)) | None), "{r:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_standby_relay_is_kept_alive_by_pings_for_a_minute_without_data() {
+    let mut d = duo(fast());
+    // The relay server closes a link that was idle (both ways) for 30 s.
+    *d.relay_logs.0.idle_limit.lock().unwrap() = Some(Duration::from_secs(30));
+    *d.relay_logs.1.idle_limit.lock().unwrap() = Some(Duration::from_secs(30));
+    let _ = add_direct(&d);
+    until_switched(&mut d).await;
+    sleep(Duration::from_secs(60)).await;
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "neither the relay nor the direct path was lost");
+    assert_eq!(settled(&d), ((PathId(2), PathId(2)), (PathId(2), PathId(2))));
+    // The relay carried pings, about one per 10 s each way, and nothing else.
+    let n = d.relay_logs.0.written.lock().unwrap().iter().filter(|b| is_control(b)).count();
+    assert!(n >= 6 && n <= 40, "{n} control frames on the standby");
+    // And it is the way back: the direct path dies now.
+    d.c.close_path_for_test(PathId(2));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(d.c.active_paths(), (PathId(1), PathId(1)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_given_up_on_is_let_go_by_the_peer_at_once_even_if_its_closing_does_not_show() {
+    let ((ca, la), (sa, lb)) = pair();
+    let ((etc, _ec), (ets, _es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    let c = SessionMux::with_timing(Role::Client, PathKind::Relay, ca, etc, fast());
+    let s = SessionMux::with_timing(Role::Server, PathKind::Relay, sa, ets, fast());
+    let ((c2, lc2), (s2, ls2)) = pair_no_eof();
+    c.add_path(PathId(2), PathKind::Tcp, c2, None);
+    s.add_path(PathId(2), PathKind::Tcp, s2, None);
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!((c.path_count(), s.path_count()), (2, 2));
+    // The client hears nothing on path 2 (the server's side still hears the client for a while).
+    lc2.stall.store(true, Ordering::SeqCst);
+    let _ = (&la, &lb, &ls2);
+    sleep(Duration::from_millis(4200)).await;
+    assert_eq!(c.path_count(), 1, "the client gave the path up");
+    assert_eq!(s.path_count(), 1, "and told the server, which let go at once, not after its own patience");
+}
+
+// A session that never got a second path is a plain stream: no mux, no pings.
+#[tokio::test]
+async fn a_single_session_sends_nothing_of_its_own() {
+    use hbb_common::Stream;
+    let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+    let (accepted, addr) = listener.accept().await.unwrap();
+    let io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
+    // Longer than the first ping would take (1 s) if there were a mux.
+    assert!(timeout(Duration::from_millis(2500), peer.next()).await.is_err(), "nothing was sent");
+    assert!(matches!(io, SessionIo::Single(_)));
 }
 

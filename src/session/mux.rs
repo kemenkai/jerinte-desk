@@ -193,6 +193,11 @@ pub struct PathHandle {
     /// Messages the task has handed to the actor.
     sent: Arc<AtomicU64>,
     abort: tokio::task::AbortHandle,
+    /// When the task was made, and how long after it the transport last gave it something
+    /// (milliseconds): liveness is told from this, not from what the actor has taken, so a
+    /// session that is slow to take messages does not make a healthy path look dead.
+    born: tokio::time::Instant,
+    last_read_ms: Arc<AtomicU64>,
 }
 
 impl PathHandle {
@@ -216,6 +221,11 @@ impl PathHandle {
 
     pub fn pending_bytes(&self) -> usize {
         self.pending.load(Ordering::Acquire)
+    }
+
+    /// The last time the path's transport gave the task anything (or it was made).
+    pub fn last_read(&self) -> tokio::time::Instant {
+        self.born + Duration::from_millis(self.last_read_ms.load(Ordering::Acquire))
     }
 
     /// Ends the task now, whatever it is doing (a write that never returns included).
@@ -251,8 +261,12 @@ pub fn spawn_path(
     let progress = Arc::new(AtomicU64::new(NO_PROGRESS));
     let sent = Arc::new(AtomicU64::new(0));
     let (p2, pr2, s2) = (pending.clone(), progress.clone(), sent.clone());
+    let born = tokio::time::Instant::now();
+    let last_read_ms = Arc::new(AtomicU64::new(0));
+    let lr2 = last_read_ms.clone();
     let join = tokio::spawn(async move {
         let (pending, progress, sent) = (p2, pr2, s2);
+        let last_read_ms = lr2;
         let mut stash: Option<BytesMut> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let reason = loop {
@@ -297,12 +311,20 @@ pub fn spawn_path(
                     Err(_) => return, // the actor is gone
                 },
                 m = io.next_message(), if stash.is_none() => match m {
-                    Some(Ok(data)) => stash = Some(data),
+                    Some(Ok(data)) => {
+                        last_read_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
+                        stash = Some(data)
+                    }
                     Some(Err(e)) => break CloseReason::ReadError(e.to_string()),
                     None => break CloseReason::Eof,
                 },
                 _ = tick.tick() => {
                     progress.store(io.rx_progress().unwrap_or(NO_PROGRESS), Ordering::Release);
+                    // A message waiting for the actor is the transport alive, and no read
+                    // happens until it is taken.
+                    if stash.is_some() {
+                        last_read_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
+                    }
                 }
             }
         };
@@ -316,7 +338,7 @@ pub fn spawn_path(
             }
         }
     });
-    PathHandle { id, cmd, pending, progress, sent, abort: join.abort_handle() }
+    PathHandle { id, cmd, pending, progress, sent, abort: join.abort_handle(), born, last_read_ms }
 }
 
 /// What the session hands the actor to send.
