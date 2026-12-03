@@ -25,16 +25,20 @@ Future<void> pumpNavigation(WidgetTester tester, Size size) async {
   addTearDown(tester.view.reset);
   await tester.pumpWidget(MaterialApp(
     home: Builder(
+      // The rail needs a bounded height, as it has in the home page's Row.
       builder: (context) => Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Text(isTabletLayout(context) ? 'tablet' : 'phone'),
-          HomePageNavigation(
-            pages: const [
-              _TestPage('Connection', Icon(Icons.connected_tv)),
-              _TestPage('Settings', Icon(Icons.settings)),
-            ],
-            selectedIndex: 0,
-            onSelected: (_) {},
+          Expanded(
+            child: HomePageNavigation(
+              pages: const [
+                _TestPage('Connection', Icon(Icons.connected_tv)),
+                _TestPage('Settings', Icon(Icons.settings)),
+              ],
+              selectedIndex: 0,
+              onSelected: (_) {},
+            ),
           ),
         ],
       ),
