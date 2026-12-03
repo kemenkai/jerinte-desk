@@ -88,8 +88,9 @@ const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
 /// comes back. A connection that says nothing at all goes at the 30 s idle timeout already.
 const LOGIN_GRACE: Duration = Duration::from_secs(180);
-/// How long a new connection may take to send its first frame (a login, or an attach request).
-pub const FIRST_FRAME_TIMEOUT: Duration = LOGIN_GRACE;
+/// How long a new connection may take to send its first frame (a login, or an attach request):
+/// what `Connection` always allowed a connection that sends nothing (`last_recv_time`).
+pub const FIRST_FRAME_TIMEOUT: Duration = SEC30;
 /// Connections between accept and authorization, across every transport: the resource bound.
 /// At this many a further arrival is refused and the oldest is told to go, one at a time.
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
@@ -907,6 +908,7 @@ impl Connection {
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
         prefetched: Option<bytes::BytesMut>,
+        started: Instant,
     ) {
         let super::ConnectionMeta {
             control_permissions,
@@ -1095,7 +1097,8 @@ impl Connection {
         let probe_between = time::sleep_until(Instant::now());
         tokio::pin!(probe_between);
         let mut last_recv_time = Instant::now();
-        let started = Instant::now();
+        // `started` is when the connection was accepted, not when this loop began: the first
+        // frame's wait before it counts against the login grace.
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -1428,15 +1431,21 @@ impl Connection {
                     conn.on_mux_event(ev, &mut rx_video);
                 }
                 Some(path) = next_attached(&mut conn.attach_rx) => {
-                    // A further path of this session: it joins the mux, no second connection.
-                    let initial = if conn.relayed {
-                        crate::session::path::PathKind::Relay
-                    } else {
-                        crate::session::path::PathKind::Tcp
-                    };
-                    conn.stream.ensure_multipath(Role::Server, initial, conn.mux_events_tx.clone());
-                    if conn.stream.add_path(path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
-                        log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
+                    // A further path of this session: it is told it is in, and joins the mux; no
+                    // second connection.
+                    match crate::session::attach::join(path).await {
+                        Ok(path) => {
+                            let initial = if conn.relayed {
+                                crate::session::path::PathKind::Relay
+                            } else {
+                                crate::session::path::PathKind::Tcp
+                            };
+                            conn.stream.ensure_multipath(Role::Server, initial, conn.mux_events_tx.clone());
+                            if conn.stream.add_path(path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
+                                log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
+                            }
+                        }
+                        Err(e) => log::info!("#{} a path could not join: {e}", id),
                     }
                 }
                 res = next_or_prefetched(&mut conn.stream, &mut conn.prefetched) => {
@@ -3383,7 +3392,10 @@ impl Connection {
                     Default::default(),
                 )
                 .map(|(reg, rx)| (reg, rx, version))
-                .map_err(|_| bind::BindError::SessionIdInUse)
+                .map_err(|e| match e {
+                    registry::RegisterError::IdInUse => bind::BindError::SessionIdInUse,
+                    registry::RegisterError::Full => bind::BindError::RegistryFull,
+                })
         });
         let ack = bind::server_ack(&b, outcome.is_ok());
         match outcome {

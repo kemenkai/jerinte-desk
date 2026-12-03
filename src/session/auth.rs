@@ -351,6 +351,16 @@ impl AttachVerifier {
         Ok(Challenge { bytes, ttl })
     }
 
+    /// Forgets a challenge that will not be answered (the attach timed out or broke off).
+    pub fn cancel(&mut self, challenge: &[u8; CHALLENGE_LEN]) {
+        self.challenges.retain(|(c, _)| c != challenge);
+    }
+
+    /// Challenges handed out and neither answered nor expired.
+    pub fn outstanding(&self) -> usize {
+        self.challenges.len()
+    }
+
     /// Check an `MpAttachHello`. The challenge it names is spent whatever the outcome.
     pub fn verify(&mut self, now: Instant, hello: &AttachHello) -> Result<(), AttachError> {
         if self.failures.full(now) {

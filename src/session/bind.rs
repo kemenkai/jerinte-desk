@@ -24,6 +24,8 @@ pub enum BindError {
     AlreadyBound,
     /// A live session already has this id.
     SessionIdInUse,
+    /// The controlled side holds as many bound sessions as it allows.
+    RegistryFull,
     BadSessionId,
     BadSecret,
     /// The bind names a version other than the negotiated one.

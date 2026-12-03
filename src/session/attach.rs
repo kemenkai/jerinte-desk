@@ -134,6 +134,17 @@ pub struct Reserved {
     pub kind: PathKind,
 }
 
+struct ForgetChallenge {
+    session: Arc<AttachHandle>,
+    challenge: [u8; CHALLENGE_LEN],
+}
+
+impl Drop for ForgetChallenge {
+    fn drop(&mut self) {
+        self.session.cancel_challenge(&self.challenge);
+    }
+}
+
 /// Why nothing is handed over: the peer was told ('refused') or the connection broke.
 async fn refuse(io: &mut impl PathIo, e: AttachError) -> ResultType<Option<Reserved>> {
     log::info!("[CONN-MP] attach refused: {e:?}");
@@ -161,6 +172,8 @@ pub async fn serve(
         Ok(c) => c,
         Err(e) => return refuse(io, e).await,
     };
+    // Whatever way this ends, the challenge is not left behind (verifying spends it already).
+    let _forget = ForgetChallenge { session: session.clone(), challenge: challenge.bytes };
     io.send_message(Bytes::from(wire::attach_challenge(&challenge).write_to_bytes()?)).await?;
     let hello = match read_mp(io, wait).await {
         Ok(mp) => match mp.union {
@@ -187,22 +200,27 @@ pub async fn serve(
 }
 
 impl Reserved {
-    /// Tells the peer the path is in and gives the stream to the session's connection. There is
-    /// no second connection, no login, no prompt: the path joins the session that is there.
-    pub async fn complete(self, mut stream: Stream) -> ResultType<()> {
-        // The ack first, so it is the first thing on the path.
-        if let Err(e) = stream.send(&wire::attach_accepted(self.id)).await {
-            self.handle.release(self.id);
-            return Err(e);
+    /// Gives the stream to the session's connection, which takes the path in (`join`). No second
+    /// connection, no login, no prompt: the path joins the session that is there. The peer is not
+    /// told yet: the ack goes out only when the connection has the path (`join`), so a session
+    /// that ended in between is never acked. Gives `Err` (the place is free again) when the
+    /// session is closing or its connection is gone.
+    pub fn complete(self, stream: Stream) -> ResultType<()> {
+        match self.handle.deliver(self.id, self.kind, stream) {
+            Ok(()) => Ok(()),
+            Err(_stream) => bail!("the session ended before the path could join it"),
         }
-        // Admitted: no longer an unauthenticated peer, so the packet limit goes back up.
-        stream.set_max_packet_length(usize::MAX);
-        if self.handle.deliver(self.id, self.kind, stream).is_err() {
-            bail!("the session ended before the path could join it");
-        }
-        log::info!("[CONN-MP] path {} ({:?}) attached", self.id.0, self.kind);
-        Ok(())
     }
+}
+
+/// The connection's side of an attach: it has the path, so the peer is told, and the path leaves
+/// the limits of an unauthenticated one. An error means the path is not usable (and is dropped,
+/// which frees its place).
+pub async fn join(mut path: super::registry::AttachedPath) -> ResultType<super::registry::AttachedPath> {
+    path.stream.send(&wire::attach_accepted(path.id)).await?;
+    path.stream.set_max_packet_length(usize::MAX);
+    log::info!("[CONN-MP] path {} ({:?}) accepted", path.id.0, path.kind);
+    Ok(path)
 }
 
 #[cfg(test)]

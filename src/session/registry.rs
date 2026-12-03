@@ -12,7 +12,6 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Instant,
@@ -41,18 +40,26 @@ pub struct AttachedPath {
 pub struct PathSlot {
     handle: Arc<AttachHandle>,
     id: PathId,
+    armed: bool,
 }
 
 impl Drop for PathSlot {
     fn drop(&mut self) {
-        self.handle.release(self.id);
+        if self.armed {
+            self.handle.release(self.id);
+        }
     }
 }
+
+/// Most sessions the registry holds at once.
+pub const MAX_SESSIONS: usize = 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
     /// A live session has this id already.
     IdInUse,
+    /// The registry is full (`MAX_SESSIONS`).
+    Full,
 }
 
 /// What an attach connection gets for a session. Cheap to hold; refuses once the session closed.
@@ -62,11 +69,17 @@ pub struct AttachHandle {
     conn_id: i32,
     max_paths: u32,
     version: u32,
-    closing: AtomicBool,
     verifier: Mutex<AttachVerifier>,
-    /// The session's path table: ids and the limit are decided here.
-    core: Mutex<SessionCore>,
+    /// The session's path table and whether the session is closing: one lock, so a reservation
+    /// or a hand-over can never slip in after the close.
+    state: Mutex<State>,
     to_connection: mpsc::UnboundedSender<AttachedPath>,
+}
+
+#[derive(Debug)]
+struct State {
+    core: SessionCore,
+    closing: bool,
 }
 
 impl AttachHandle {
@@ -88,35 +101,59 @@ impl AttachHandle {
         self.version
     }
 
-    /// Takes a place for a verified path of `kind`: its id, within the session's path limit.
+    /// Takes a place for a verified path of `kind`: its id, within the session's path limit and
+    /// only while the session is open.
     pub fn reserve(&self, kind: PathKind) -> Result<PathId, AttachError> {
-        self.live()?;
-        self.core.lock().unwrap().attach_new(kind).map_err(|_| AttachError::PathLimit)
+        let mut st = self.state.lock().unwrap();
+        if st.closing {
+            return Err(AttachError::SessionMismatch);
+        }
+        st.core.attach_new(kind).map_err(|_| AttachError::PathLimit)
     }
 
     /// Gives a reserved path's stream to the connection. Gives it back (as `Err`) when the
-    /// connection is gone, with the place released.
+    /// session is closing or the connection no longer takes paths, with the place released.
     pub fn deliver(self: &Arc<Self>, id: PathId, kind: PathKind, stream: Stream) -> Result<(), Stream> {
-        let _ = self.core.lock().unwrap().mark_warm(id);
-        let slot = PathSlot { handle: self.clone(), id };
+        let mut st = self.state.lock().unwrap();
+        if st.closing || self.to_connection.is_closed() {
+            let _ = st.core.remove_path(id);
+            return Err(stream);
+        }
+        let _ = st.core.mark_warm(id);
+        let slot = PathSlot { handle: self.clone(), id, armed: true };
         match self.to_connection.send(AttachedPath { id, kind, stream, slot }) {
             Ok(()) => Ok(()),
-            // The slot of the failed send is dropped with it: the place is given back.
-            Err(e) => Err(e.0.stream),
+            Err(e) => {
+                // The lock is held: the slot must not release (it would lock again).
+                let mut p = e.0;
+                p.slot.armed = false;
+                let _ = st.core.remove_path(id);
+                Err(p.stream)
+            }
         }
     }
 
     /// Gives a reserved place back (the attach did not complete).
     pub fn release(&self, id: PathId) {
-        let _ = self.core.lock().unwrap().remove_path(id);
+        let _ = self.state.lock().unwrap().core.remove_path(id);
     }
 
     pub fn path_count(&self) -> usize {
-        self.core.lock().unwrap().path_count()
+        self.state.lock().unwrap().core.path_count()
     }
 
     pub fn is_closing(&self) -> bool {
-        self.closing.load(Ordering::Acquire)
+        self.state.lock().unwrap().closing
+    }
+
+    /// Challenges handed out and not yet answered.
+    pub fn outstanding_challenges(&self) -> usize {
+        self.verifier.lock().unwrap().outstanding()
+    }
+
+    /// Forgets a challenge whose attach broke off.
+    pub fn cancel_challenge(&self, c: &[u8; super::auth::CHALLENGE_LEN]) {
+        self.verifier.lock().unwrap().cancel(c);
     }
 
     /// Answer to `MpAttachInit`.
@@ -140,9 +177,15 @@ impl AttachHandle {
     }
 }
 
-#[derive(Default)]
 pub struct Registry {
     sessions: Mutex<HashMap<SessionId, Arc<AttachHandle>>>,
+    cap: usize,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self { sessions: Default::default(), cap: MAX_SESSIONS }
+    }
 }
 
 /// The process-wide registry.
@@ -154,6 +197,11 @@ pub fn global() -> &'static Arc<Registry> {
 impl Registry {
     pub fn new() -> Arc<Self> {
         Arc::new(Self::default())
+    }
+
+    /// A registry that holds at most `cap` sessions.
+    pub fn with_cap(cap: usize) -> Arc<Self> {
+        Arc::new(Self { sessions: Default::default(), cap })
     }
 
     /// Registers a bound session whose login path is of `initial_kind`. Dropping the returned
@@ -177,7 +225,6 @@ impl Registry {
             conn_id,
             max_paths,
             version: bound.version,
-            closing: AtomicBool::new(false),
             verifier: Mutex::new(AttachVerifier::new(
                 session_id,
                 client_id,
@@ -185,12 +232,15 @@ impl Registry {
                 bound.version,
                 limits,
             )),
-            core: Mutex::new(core),
+            state: Mutex::new(State { core, closing: false }),
             to_connection,
         });
         let mut map = self.sessions.lock().unwrap();
         if map.contains_key(&session_id) {
             return Err(RegisterError::IdInUse);
+        }
+        if map.len() >= self.cap {
+            return Err(RegisterError::Full);
         }
         map.insert(session_id, handle.clone());
         Ok((Registration { registry: self.clone(), handle }, rx))
@@ -225,8 +275,9 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        // Flag first, so a handle taken before the removal is refused from here on.
-        self.handle.closing.store(true, Ordering::Release);
+        // Flag first, under the state lock, so a handle taken before the removal is refused from
+        // here on and no reservation or hand-over is half done across it.
+        self.handle.state.lock().unwrap().closing = true;
         let mut map = self.registry.sessions.lock().unwrap();
         // Only our own entry: the id could have been reused by a later session.
         if map.get(&self.handle.session_id).is_some_and(|h| Arc::ptr_eq(h, &self.handle)) {
