@@ -18,11 +18,10 @@ name: Android UI build
 # then `gh release download <draft tag> -R <owner>/<repo>`; the tag is in the run's summary.
 
 on:
-  # Until this file is on the default branch workflow_dispatch cannot find it; a push of the file to
-  # this branch runs it with the defaults below.
+  # Until this file is on the default branch workflow_dispatch cannot find it; any push to this
+  # branch (the tablet UI work is merged into it) runs it with the defaults below.
   push:
     branches: [feat/android-tabci]
-    paths: [.github/workflows/android-ui.yml]
   workflow_dispatch:
     inputs:
       lib-from:
