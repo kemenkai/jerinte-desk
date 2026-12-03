@@ -33,6 +33,16 @@ class PermissionRequestTransparentActivity: Activity() {
         }
     }
 
+    override fun onDestroy() {
+        // However the consent prompt ended (granted, refused, dismissed, or this activity killed),
+        // nothing is pending any more: remote input is let through again and a later request is
+        // not taken for a duplicate. A granted projection is published by the service.
+        if (!isChangingConfigurations) {
+            MainService.setMediaProjectionRequestPending(false)
+        }
+        super.onDestroy()
+    }
+
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_REQUEST_MEDIA_PROJECTION) {

@@ -123,6 +123,7 @@ class MainActivity : FlutterActivity() {
 
     private fun requestMediaProjection(keepServiceOnCancel: Boolean = false) {
         keepServiceOnMediaProjectionCancel = keepServiceOnCancel
+        MainService.setMediaProjectionRequestPending(true)
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
         }
@@ -243,6 +244,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (requestCode == REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION && resultCode == RES_FAILED) {
+            MainService.setMediaProjectionRequestPending(false)
             if (!keepServiceOnMediaProjectionCancel) {
                 flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
             }
