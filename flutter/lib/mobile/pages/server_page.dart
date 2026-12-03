@@ -204,19 +204,27 @@ class _ServerPageState extends State<ServerPage> {
     return ChangeNotifierProvider.value(
         value: gFFI.serverModel,
         child: Consumer<ServerModel>(
-            builder: (context, serverModel, child) => SingleChildScrollView(
-                  controller: gFFI.serverModel.controller,
-                  child: isTabletLayout(context)
-                      ? Align(
-                          alignment: Alignment.topCenter,
-                          child: ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 720),
+            builder: (context, serverModel, child) => LayoutBuilder(
+                  builder: (context, constraints) => SingleChildScrollView(
+                    controller: gFFI.serverModel.controller,
+                    child: isTabletLayout(context)
+                        ? ConstrainedBox(
+                            constraints: BoxConstraints(
+                              minHeight: constraints.maxHeight,
+                            ),
+                            child: Align(
+                              alignment: Alignment.topCenter,
+                              child: ConstrainedBox(
+                                constraints:
+                                    const BoxConstraints(maxWidth: 720),
+                                child: _buildContent(context),
+                              ),
+                            ),
+                          )
+                        : Center(
                             child: _buildContent(context),
                           ),
-                        )
-                      : Center(
-                          child: _buildContent(context),
-                        ),
+                  ),
                 )));
   }
 
