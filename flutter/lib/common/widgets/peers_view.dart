@@ -16,6 +16,7 @@ import 'package:window_manager/window_manager.dart';
 import '../../common.dart';
 import '../../models/peer_model.dart';
 import '../../models/platform_model.dart';
+import 'lan_discovery_ticker.dart';
 import 'peer_card.dart';
 
 typedef PeerFilter = bool Function(Peer peer);
@@ -509,11 +510,16 @@ class DiscoveredPeersView extends BasePeersView {
 
   @override
   Widget build(BuildContext context) {
-    final widget = super.build(context);
-    bind.mainLoadLanPeers();
-    bind.mainDiscover();
-    return widget;
+    return LanDiscoveryTicker(
+      onTick: discoverLanPeers,
+      child: super.build(context),
+    );
   }
+}
+
+void discoverLanPeers() {
+  bind.mainLoadLanPeers();
+  bind.mainDiscover();
 }
 
 class AddressBookPeersView extends BasePeersView {
