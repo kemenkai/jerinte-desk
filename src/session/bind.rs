@@ -66,6 +66,15 @@ pub fn server_ack(bind: &MpBind, accepted: bool) -> base::message_proto::Message
     super::wire::bind_ack(&id, accepted, if accepted { MAX_PATHS } else { 0 })
 }
 
+/// The controlling side's means of proving itself on a further path.
+#[derive(Debug, Clone)]
+pub struct AttachParams {
+    pub session_id: SessionId,
+    pub key: ProofKey,
+    pub version: u32,
+    pub client_id: String,
+}
+
 /// The controlling side's state of one bind: made when `Features` showed the peer agrees, kept for
 /// the attach proofs.
 #[derive(Debug)]
@@ -104,6 +113,16 @@ impl ClientBind {
         }
         self.max_paths = Some(ack.max_paths.max(1));
         Ok(true)
+    }
+
+    /// What a task needs to attach further paths: no secret, only the derived key.
+    pub fn attach_params(&self, client_id: String) -> AttachParams {
+        AttachParams {
+            session_id: self.session_id,
+            key: self.secret.proof_key(),
+            version: self.version,
+            client_id,
+        }
     }
 
     pub fn is_bound(&self) -> bool {

@@ -5085,6 +5085,23 @@ impl LoginConfigHandler {
         serde_json::to_string::<HashMap<String, String>>(&x).unwrap_or_default()
     }
 
+    /// The id this side logs in with (`LoginRequest.my_id`) and the one it asks for.
+    fn login_ids(&self) -> (String, String) {
+        let my_id = Config::get_id();
+        if let Some((id, _, _)) = self.other_server.as_ref() {
+            let server = Config::get_rendezvous_server();
+            (format!("{my_id}@{server}"), id.clone())
+        } else {
+            (my_id, self.id.clone())
+        }
+    }
+
+    /// `LoginRequest.my_id`: what a further path proves itself with (the controlled side keeps it
+    /// as the session's client id).
+    pub fn login_my_id(&self) -> String {
+        self.login_ids().0
+    }
+
     /// Create a [`Message`] for login.
     fn create_login_msg(
         &self,
@@ -5092,13 +5109,7 @@ impl LoginConfigHandler {
         os_password: String,
         password: Vec<u8>,
     ) -> Message {
-        let my_id = Config::get_id();
-        let (my_id, pure_id) = if let Some((id, _, _)) = self.other_server.as_ref() {
-            let server = Config::get_rendezvous_server();
-            (format!("{my_id}@{server}"), id.clone())
-        } else {
-            (my_id, self.id.clone())
-        };
+        let (my_id, pure_id) = self.login_ids();
         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
         if avatar.is_empty() {
             avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(

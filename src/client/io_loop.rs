@@ -62,7 +62,13 @@ use hbb_common::{
     },
     Stream,
 };
-use crate::session::{bind::ClientBind, legs::LegSet, mux::SessionIo};
+use crate::session::{
+    attach::{attach_client, leg_kind, LegIo, STEP_TIMEOUT},
+    bind::ClientBind,
+    legs::LegSet,
+    mux::SessionIo,
+    path::PathId,
+};
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
@@ -122,6 +128,24 @@ pub struct Remote<T: InvokeUiSession> {
     /// Legs of this round that kept running after the race (multipath only); dropping them
     /// cancels what still runs.
     legs: Option<LegSet<client::Leg>>,
+    /// Attaches in progress, one task per leg; dropped with the session, which ends them.
+    attaches: tokio::task::JoinSet<()>,
+    attached_tx: mpsc::UnboundedSender<AttachedLeg>,
+    attached_rx: mpsc::UnboundedReceiver<AttachedLeg>,
+}
+
+/// A leg that passed the attach handshake, on its way to the session's mux.
+struct AttachedLeg {
+    id: PathId,
+    io: LegIo,
+}
+
+/// The next leg that finished after the race; never when there is no set.
+async fn next_late_leg(legs: &mut Option<LegSet<client::Leg>>) -> Option<client::Leg> {
+    match legs {
+        Some(l) => l.next().await,
+        None => std::future::pending().await,
+    }
 }
 
 #[derive(Default)]
@@ -149,6 +173,7 @@ impl<T: InvokeUiSession> Remote<T> {
         receiver: mpsc::UnboundedReceiver<Data>,
         sender: mpsc::UnboundedSender<Data>,
     ) -> Self {
+        let (attached_tx, attached_rx) = mpsc::unbounded_channel();
         Self {
             handler,
             audio_sender: crate::client::start_audio_thread(),
@@ -186,6 +211,9 @@ impl<T: InvokeUiSession> Remote<T> {
             channel_monitor: Default::default(),
             multipath: None,
             legs: None,
+            attaches: Default::default(),
+            attached_tx,
+            attached_rx,
         }
     }
 
@@ -360,6 +388,18 @@ impl<T: InvokeUiSession> Remote<T> {
 
                 loop {
                     tokio::select! {
+                        // A leg that lost the race came in; once bound it may attach.
+                        leg = next_late_leg(&mut self.legs), if self.multipath.as_ref().is_some_and(|b| b.is_bound()) => {
+                            match leg {
+                                Some(leg) => self.spawn_attach(leg),
+                                None => self.legs = None,
+                            }
+                        }
+                        Some(a) = self.attached_rx.recv() => {
+                            if peer.add_path(a.id, a.io) {
+                                log::info!("[CONN-MP] path {} attached", a.id.0);
+                            }
+                        }
                         res = peer.next() => {
                             if let Some(res) = res {
                                 match res {
@@ -2819,6 +2859,31 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         log::info!("[CONN-MP] bind sent, version {}", bind.version);
         self.multipath = Some(bind);
+    }
+
+    /// Runs the attach handshake for a leg that finished after the race, in a task of its own so
+    /// the session goes on meanwhile. Relays and TURN paths are dropped; a failure closes the leg.
+    fn spawn_attach(&mut self, leg: client::Leg) {
+        let ((stream, direct, _pk, kcp, stream_type), _, _) = leg;
+        let Some(kind) = leg_kind(direct, stream_type) else {
+            log::info!("[CONN-MP] leg {stream_type} (direct: {direct}) is not attached");
+            return;
+        };
+        let Some(bind) = self.multipath.as_ref().filter(|b| b.is_bound()) else {
+            return;
+        };
+        let client_id = self.handler.lc.read().unwrap().login_my_id();
+        let params = bind.attach_params(client_id);
+        let tx = self.attached_tx.clone();
+        self.attaches.spawn(async move {
+            let mut io = LegIo::new(stream, kcp);
+            match attach_client(&mut io, &params, kind, STEP_TIMEOUT).await {
+                Ok(id) => {
+                    let _ = tx.send(AttachedLeg { id, io });
+                }
+                Err(e) => log::info!("[CONN-MP] attach of {stream_type} failed: {e:?}"),
+            }
+        });
     }
 
     /// Stops the legs still running and forgets the ones that finished late.

@@ -1,17 +1,287 @@
-//! Attach requests of further paths, on the controlled side.
+//! Attach requests of further paths.
 //!
-//! Stub: the real handshake (challenge, hello, hand-over of the stream to the session) comes with
-//! the attach task. Until then every attach is refused, so no second path can reach a session.
+//! Client: `attach_client` runs on a leg's stream that has done the transport's own secure
+//! handshake already, proves the session secret and gets a path id; no login is made.
+//! Server: see the bottom of this file.
 
-use base::message_proto::MpAttachInit;
-use hbb_common::{bytes::Bytes, log, protobuf::Message as _, ResultType};
+use std::time::Duration;
 
-use super::{auth::AttachError, mux::PathIo, wire};
+use base::message_proto::{multipath_message::Union, Message, MpRefusal};
+use hbb_common::{
+    bytes::Bytes, futures::future::BoxFuture, log, protobuf::Message as _, tokio, ResultType,
+    Stream,
+};
 
-/// Answers an `MpAttachInit` that came as the first frame of a new connection. The connection is
-/// not a login and gets no `Connection`; the caller drops the stream after this returns.
-pub async fn handle_init(io: &mut impl PathIo, init: &MpAttachInit) -> ResultType<()> {
+use super::{
+    auth::{make_hello, CHALLENGE_LEN},
+    bind::AttachParams,
+    mux::PathIo,
+    path::{PathId, PathKind},
+    wire,
+};
+use crate::kcp_stream::KcpStream;
+
+/// How long each step of an attach (challenge, ack) may take.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Debug)]
+pub enum AttachFailure {
+    Io(String),
+    TimedOut,
+    /// The controlled side said no (the reason, when it is one we know).
+    Refused(Option<MpRefusal>),
+    /// A reply that is not what the step expects.
+    Unexpected,
+}
+
+/// What kind of path a finished leg is, when it may be attached: direct ones only. A relay, and
+/// WebRTC through a TURN server (`direct == false`), are never attached.
+pub fn leg_kind(direct: bool, stream_type: &str) -> Option<PathKind> {
+    if !direct {
+        return None;
+    }
+    match stream_type {
+        "TCP" => Some(PathKind::Tcp),
+        "UDP" => Some(PathKind::Udp),
+        "WebRTC" => Some(PathKind::WebRtc),
+        _ => None,
+    }
+}
+
+/// A leg's stream with whatever must stay alive with it (the KCP session's handle).
+pub struct LegIo {
+    pub stream: Stream,
+    _kcp: Option<KcpStream>,
+}
+
+impl LegIo {
+    pub fn new(stream: Stream, kcp: Option<KcpStream>) -> Self {
+        Self { stream, _kcp: kcp }
+    }
+}
+
+impl PathIo for LegIo {
+    fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>> {
+        self.stream.send_message(bytes)
+    }
+
+    fn next_message(
+        &mut self,
+    ) -> BoxFuture<'_, Option<Result<hbb_common::bytes::BytesMut, std::io::Error>>> {
+        self.stream.next_message()
+    }
+}
+
+async fn send(io: &mut impl PathIo, msg: &Message) -> Result<(), AttachFailure> {
+    let bytes = msg.write_to_bytes().map_err(|e| AttachFailure::Io(e.to_string()))?;
+    io.send_message(Bytes::from(bytes))
+        .await
+        .map_err(|e| AttachFailure::Io(e.to_string()))
+}
+
+async fn read_mp(
+    io: &mut impl PathIo,
+    wait: Duration,
+) -> Result<base::message_proto::MultipathMessage, AttachFailure> {
+    let bytes = match tokio::time::timeout(wait, io.next_message()).await {
+        Err(_) => return Err(AttachFailure::TimedOut),
+        Ok(None) => return Err(AttachFailure::Io("closed".into())),
+        Ok(Some(Err(e))) => return Err(AttachFailure::Io(e.to_string())),
+        Ok(Some(Ok(b))) => b,
+    };
+    match Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union) {
+        Some(base::message_proto::message::Union::Multipath(mp)) => Ok(mp),
+        _ => Err(AttachFailure::Unexpected),
+    }
+}
+
+fn refused(a: &base::message_proto::MpAttachAck) -> AttachFailure {
+    AttachFailure::Refused(a.reason.enum_value().ok())
+}
+
+/// The client's side of an attach on `io`: init, challenge, hello with the proof, ack. Returns the
+/// path id the controlled side gave. No login is sent.
+pub async fn attach_client(
+    io: &mut impl PathIo,
+    p: &AttachParams,
+    kind: PathKind,
+    wait: Duration,
+) -> Result<PathId, AttachFailure> {
+    send(io, &wire::attach_init(&p.session_id, p.version)).await?;
+    let challenge = match read_mp(io, wait).await?.union {
+        Some(Union::AttachChallenge(c)) => {
+            <[u8; CHALLENGE_LEN]>::try_from(&c.challenge[..]).map_err(|_| AttachFailure::Unexpected)?
+        }
+        Some(Union::AttachAck(a)) => return Err(refused(&a)),
+        _ => return Err(AttachFailure::Unexpected),
+    };
+    let hello = make_hello(&p.key, challenge, p.session_id, &p.client_id, kind, p.version);
+    send(io, &wire::attach_hello(&hello)).await?;
+    match read_mp(io, wait).await?.union {
+        Some(Union::AttachAck(a)) if a.accepted => Ok(PathId(a.path_id)),
+        Some(Union::AttachAck(a)) => Err(refused(&a)),
+        _ => Err(AttachFailure::Unexpected),
+    }
+}
+
+/// Stub of the controlled side until the server attach task: every attach is refused.
+pub async fn handle_init(
+    io: &mut impl PathIo,
+    init: &base::message_proto::MpAttachInit,
+) -> ResultType<()> {
     log::info!("[CONN-MP] attach request refused (version {}): not supported yet", init.version);
-    let nack = wire::attach_refused(AttachError::UnsupportedVersion);
+    let nack = wire::attach_refused(super::auth::AttachError::UnsupportedVersion);
     io.send_message(Bytes::from(nack.write_to_bytes()?)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::{
+        auth::{AttachError, AttachLimits, AttachVerifier},
+        bind::ClientBind,
+    };
+    use hbb_common::{bytes::BytesMut, tokio::sync::mpsc};
+    use std::{io, time::Instant};
+
+    /// One end of an in-memory path pair.
+    struct End {
+        tx: mpsc::UnboundedSender<BytesMut>,
+        rx: mpsc::UnboundedReceiver<BytesMut>,
+        sent: Vec<Message>,
+    }
+
+    fn pair() -> (End, End) {
+        let (a_tx, b_rx) = mpsc::unbounded_channel();
+        let (b_tx, a_rx) = mpsc::unbounded_channel();
+        (
+            End { tx: a_tx, rx: a_rx, sent: vec![] },
+            End { tx: b_tx, rx: b_rx, sent: vec![] },
+        )
+    }
+
+    impl PathIo for End {
+        fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>> {
+            Box::pin(async move {
+                if let Ok(m) = Message::parse_from_bytes(&bytes) {
+                    self.sent.push(m);
+                }
+                let _ = self.tx.send(BytesMut::from(&bytes[..]));
+                Ok(())
+            })
+        }
+        fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
+            Box::pin(async move { self.rx.recv().await.map(Ok) })
+        }
+    }
+
+    fn params() -> (ClientBind, AttachParams) {
+        let b = ClientBind::start(1, 1).unwrap();
+        let p = b.attach_params("me".into());
+        (b, p)
+    }
+
+    /// A controlled side that does what the server will: challenge, verify, ack.
+    async fn serve(mut end: End, p: AttachParams, server_client_id: &'static str, accept: bool) {
+        let mut v = AttachVerifier::new(
+            p.session_id,
+            server_client_id.into(),
+            p.key.clone(),
+            p.version,
+            AttachLimits::default(),
+        );
+        let init = read_mp(&mut end, STEP_TIMEOUT).await.unwrap();
+        assert!(matches!(init.union, Some(Union::AttachInit(_))));
+        let ch = v.issue_challenge(Instant::now()).unwrap();
+        send(&mut end, &wire::attach_challenge(&ch)).await.unwrap();
+        let hello = match read_mp(&mut end, STEP_TIMEOUT).await.unwrap().union {
+            Some(Union::AttachHello(h)) => wire::decode_hello(&h).unwrap(),
+            _ => panic!("no hello"),
+        };
+        let reply = match v.verify(Instant::now(), &hello) {
+            Ok(()) if accept => wire::attach_accepted(PathId(2)),
+            Ok(()) => wire::attach_refused(AttachError::TooManyOutstanding),
+            Err(e) => wire::attach_refused(e),
+        };
+        send(&mut end, &reply).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_gets_a_path_id_without_any_login() {
+        let (c, s) = pair();
+        let (_b, p) = params();
+        let sp = p.clone();
+        let server = tokio::spawn(serve(s, sp, "me", true));
+        let mut c = c;
+        let id = attach_client(&mut c, &p, PathKind::Tcp, STEP_TIMEOUT).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(id, PathId(2));
+        // Exactly init and hello went out: never a LoginRequest.
+        assert_eq!(c.sent.len(), 2);
+        assert!(c.sent.iter().all(|m| wire::multipath(m).is_some()));
+    }
+
+    #[tokio::test]
+    async fn refusals_are_typed_and_the_wrong_proof_is_one() {
+        // The server knows the client under another id: the proof does not verify.
+        let (c, s) = pair();
+        let (_b, p) = params();
+        let sp = p.clone();
+        let server = tokio::spawn(serve(s, sp, "someone else", true));
+        let mut c = c;
+        let err = attach_client(&mut c, &p, PathKind::Udp, STEP_TIMEOUT).await.unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(err, AttachFailure::Refused(Some(MpRefusal::MpRefusalBadProof))), "{err:?}");
+
+        let (c, s) = pair();
+        let sp = p.clone();
+        let server = tokio::spawn(serve(s, sp, "me", false));
+        let mut c = c;
+        let err = attach_client(&mut c, &p, PathKind::Udp, STEP_TIMEOUT).await.unwrap_err();
+        server.await.unwrap();
+        assert!(matches!(err, AttachFailure::Refused(Some(MpRefusal::MpRefusalLimit))), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_early_refusal_and_silence_and_garbage_fail_cleanly() {
+        let (_b, p) = params();
+        // Refused at once, in place of a challenge.
+        let (mut c, mut s) = pair();
+        s.tx.send(BytesMut::from(
+            &wire::attach_refused(AttachError::SessionMismatch).write_to_bytes().unwrap()[..],
+        ))
+        .unwrap();
+        let err = attach_client(&mut c, &p, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err();
+        assert!(matches!(err, AttachFailure::Refused(Some(MpRefusal::MpRefusalUnknownSession))));
+        let _ = &mut s;
+        // Nothing comes back.
+        let (mut c, _s) = pair();
+        let err = attach_client(&mut c, &p, PathKind::Tcp, Duration::from_millis(30)).await.unwrap_err();
+        assert!(matches!(err, AttachFailure::TimedOut));
+        // The peer hangs up / says something else.
+        let (mut c, s) = pair();
+        drop(s);
+        assert!(matches!(
+            attach_client(&mut c, &p, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err(),
+            AttachFailure::Io(_)
+        ));
+        let (mut c, s) = pair();
+        s.tx.send(BytesMut::from(&b"\xff\xff"[..])).unwrap();
+        assert!(matches!(
+            attach_client(&mut c, &p, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err(),
+            AttachFailure::Unexpected
+        ));
+    }
+
+    #[test]
+    fn only_direct_kinds_attach() {
+        assert_eq!(leg_kind(true, "TCP"), Some(PathKind::Tcp));
+        assert_eq!(leg_kind(true, "UDP"), Some(PathKind::Udp));
+        assert_eq!(leg_kind(true, "WebRTC"), Some(PathKind::WebRtc));
+        assert_eq!(leg_kind(false, "WebRTC"), None, "WebRTC through TURN");
+        assert_eq!(leg_kind(false, "Relay"), None);
+        assert_eq!(leg_kind(true, "Relay"), None);
+        assert_eq!(leg_kind(false, "WebSocket"), None);
+        assert_eq!(leg_kind(false, "TCP"), None);
+    }
 }

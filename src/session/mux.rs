@@ -141,10 +141,14 @@ pub struct SessionMux {
 impl SessionMux {
     /// A mux over the path the session logged in over, which becomes `INITIAL_PATH`.
     pub fn new(first: impl PathIo) -> Self {
-        let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
-        let mut mux = Self { events, events_tx, paths: HashMap::new(), active: INITIAL_PATH };
+        let mut mux = Self::empty();
         mux.add_path(INITIAL_PATH, first);
         mux
+    }
+
+    fn empty() -> Self {
+        let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
+        Self { events, events_tx, paths: HashMap::new(), active: INITIAL_PATH }
     }
 
     /// Adds a path; the caller picked an id not in use. Returns `false` (and drops `io`) when it is.
@@ -215,6 +219,25 @@ impl From<Stream> for SessionIo {
 }
 
 impl SessionIo {
+    /// Adds a further path. A `Single` session turns into a `Multipath` one here, with its stream
+    /// as `INITIAL_PATH`: only a session that really gets a second path pays for the mux.
+    /// `false` when the id is in use.
+    pub fn add_path(&mut self, id: PathId, io: impl PathIo) -> bool {
+        if matches!(self, SessionIo::Single(_)) {
+            if let SessionIo::Single(first) =
+                std::mem::replace(self, SessionIo::Multipath(SessionMux::empty()))
+            {
+                if let SessionIo::Multipath(m) = self {
+                    m.add_path(INITIAL_PATH, first);
+                }
+            }
+        }
+        match self {
+            SessionIo::Multipath(m) => m.add_path(id, io),
+            SessionIo::Single(_) => false,
+        }
+    }
+
     /// The plain stream: for the calls that still take `&mut Stream` (login helpers, port
     /// forwarding). `None` once the session runs over the mux.
     #[inline]
@@ -474,6 +497,27 @@ mod tests {
         drop(ta); // the active one ends
         assert!(mux.next().await.is_none());
         assert!(mux.send_bytes(Bytes::from_static(b"late")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
+        // A real Stream pair stands for the login path.
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+        let (accepted, addr) = listener.accept().await.unwrap();
+        let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
+        assert!(io.single_mut().is_some());
+        let (extra, _, _tx) = fake();
+        assert!(io.add_path(PathId(2), extra));
+        assert!(io.single_mut().is_none());
+        // The login path goes on carrying the session, now through the mux.
+        peer.send_raw(b"hello".to_vec()).await.unwrap();
+        assert_eq!(&io.next().await.unwrap().unwrap()[..], b"hello");
+        io.send_raw(b"back".to_vec()).await.unwrap();
+        assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"back");
+        let (dup, _, _tx2) = fake();
+        assert!(!io.add_path(PathId(2), dup), "id in use");
     }
 
     #[tokio::test]
