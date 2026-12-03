@@ -5,7 +5,10 @@
 //! leg finishes so a delayed spray can still win.
 
 use super::{classify::NatClass, packet::Packet, stun};
-use hbb_common::tokio::{self, net::UdpSocket, sync::mpsc};
+use hbb_common::{
+    log,
+    tokio::{self, net::UdpSocket, sync::mpsc},
+};
 use std::{future::Future, io, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
 const MAX_SOCKETS_PER_ROUND: usize = 3;
@@ -285,6 +288,14 @@ async fn run_rounds(
             }
         };
         let slow_stun = round_start.elapsed() > SLOW_STUN;
+        match &stun_result {
+            Ok(Ok(mapped)) => log::info!(
+                "sym punch: round {round} STUN answered {mapped} after {:?}",
+                round_start.elapsed()
+            ),
+            Ok(Err(e)) => log::info!("sym punch: round {round} STUN failed: {e}"),
+            Err(_) => log::info!("sym punch: round {round} STUN timed out"),
+        }
         spawn_listener(listeners, last, Arc::clone(&sockets[last].socket), events_tx.clone());
 
         // 3. One hint per round.
@@ -299,6 +310,12 @@ async fn run_rounds(
                 };
                 // The probes before `P` are probably in the previous, unknowable block.
                 skip_wait = at_block_start(hint.port) || slow_stun;
+                log::info!(
+                    "sym punch: round {round} hint P={} W={}{}",
+                    hint.port,
+                    hint.window,
+                    if skip_wait { " (next round at once)" } else { "" }
+                );
                 match tokio::time::timeout_at(deadline, publish(hint)).await {
                     Ok(result) => result?,
                     Err(_) => {
@@ -378,6 +395,12 @@ async fn on_event(
         Some(Packet::Ack { tid: t, .. }) if t == tid => {}
         _ => return Ok(None),
     }
+    log::info!(
+        "sym punch: hit on socket {} of {} (round {}) from {from}",
+        index + 1,
+        sockets.len(),
+        sockets[index].round
+    );
     Ok(Some(SymPunchResult {
         socket: Arc::clone(&sockets[index].socket),
         // The datagram's real source: the peer's mapped address as seen by this NAT.

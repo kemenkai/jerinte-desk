@@ -315,16 +315,23 @@ impl SWriter {
         let (tx, mut rx) = mpsc::unbounded_channel::<RoundHint>();
         // `conn`'s own connection, if it needs one, is being made already, while the engine opens
         // its sockets and asks STUN.
+        let started = std::time::Instant::now();
         let task = tokio::spawn(async move {
             let mut answered = false;
             while let Some(h) = rx.recv().await {
                 if !answered {
                     let mut msg = RendezvousMessage::new();
                     msg.set_punch_hole_sent(answer_for(h.port));
+                    let path = if conn.is_registered() {
+                        "the registration stream"
+                    } else {
+                        "a connection of its own"
+                    };
                     if let Err(e) = conn.send_answer(msg).await {
-                        log::debug!("sym punch: the answer could not be sent: {e}");
+                        log::info!("sym punch: the answer could not be sent: {e}");
                         return;
                     }
+                    log::info!("sym punch: answer sent over {path} after {:?}", started.elapsed());
                     answered = true;
                 }
                 let mut msg = RendezvousMessage::new();
@@ -376,6 +383,12 @@ pub async fn serve_s<A>(
 where
     A: Fn(u16) -> PunchHoleSent + Send + 'static,
 {
+    log::info!(
+        "sym punch: request from a cone controller at {controller}, own class {class:?}{}, {} socket(s) per round, window {}",
+        if near { " (near)" } else { "" },
+        hole.sockets,
+        hole.window
+    );
     let writer = SWriter::spawn(out, quote, hole.tid, near, answer_for);
     let publish: HintSender = {
         let tx = writer.tx.clone();
@@ -410,7 +423,12 @@ where
     let hit = hit
         .map_err(|_| anyhow!("sym punch: session exceeded {:?}", env.session))?
         .map_err(|e| anyhow!("sym punch: no hit: {e}"))?;
-    log::info!("sym punch: hit in round {}", hit.round);
+    log::info!(
+        "sym punch: hit in round {}, the winner socket is {} and the peer {}",
+        hit.round,
+        hit.socket.local_addr().map(|a| a.to_string()).unwrap_or_default(),
+        hit.peer
+    );
     Ok(SServed {
         socket: hit.socket,
         peer: hit.peer,
@@ -474,6 +492,39 @@ pub async fn accept_kcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The punch's own packets still in flight when a hit is made (the other end's duplicate
+    /// SPRAYs and ACKs) reach the acceptor's `punch_udp` after the hit: they are not the peer's
+    /// KCP, and must not end the listener's handshake (field: `KCP accept failed ... deadline
+    /// has elapsed`, the controller's connect failing with it).
+    #[tokio::test]
+    async fn stray_punch_packets_do_not_end_the_acceptors_handshake() {
+        use super::super::packet::Packet;
+        let a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let mut listener = tokio::spawn(crate::punch_udp(a.clone(), true));
+        for round in 0..4u8 {
+            b.send(&Packet::Spray { round, tid: 7 }.encode()).await.unwrap();
+            b.send(&Packet::Ack { round, tid: 7, port: 1 }.encode()).await.unwrap();
+            b.send(&Packet::Probe { round, tid: 7 }.encode()).await.unwrap();
+        }
+        // nothing a stray packet does ends it (a missed end shows as a finished task)
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut listener).await.is_err(),
+            "a stray punch packet ended the listener's handshake"
+        );
+        // the peer's real traffic still does, and is handed on
+        let kcp = [9u8; 40];
+        b.send(&kcp).await.unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(2), listener)
+            .await
+            .expect("the listener ends on the peer's data")
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_deref(), Some(&kcp[..]));
+    }
 
     #[test]
     fn only_public_ipv4_is_sprayed_at() {

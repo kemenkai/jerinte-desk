@@ -3319,6 +3319,10 @@ pub async fn punch_udp(
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                         probes_seen += 1;
                         socket.send(&punch_packet(&PUNCH_ACK, peer_tid)).await.ok();
+                    } else if crate::sym_punch::packet::Packet::decode(&data[..n]).is_some() {
+                        // Fork: the symmetric punch's own packet still in flight from the hit
+                        // (a duplicate SPRAY or ACK), not the peer's KCP: taking it for that
+                        // would end a listener's handshake with nothing left to answer probes.
                     } else if ack.is_none() && n > 0 {
                         log::debug!(
                             "UDP punch confirmed by {n} bytes of peer data in {:?}, {probes_sent} probes sent",

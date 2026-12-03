@@ -1675,6 +1675,11 @@ impl RendezvousMediator {
         )
         .await?;
         let peer = served.peer;
+        log::info!(
+            "sym punch: KCP accept from {peer} on {:?}, {:?} since the request",
+            served.socket.local_addr().ok(),
+            tm.elapsed()
+        );
         let accepted = target::accept_kcp(
             served.socket,
             peer,
@@ -1687,6 +1692,7 @@ impl RendezvousMediator {
                 tm.elapsed()
             )
         })?;
+        log::info!("sym punch: KCP session up with {peer} after {:?}", tm.elapsed());
         drop(slot);
         crate::server::create_tcp_connection(server, stream, peer, true, meta).await?;
         Ok(())
