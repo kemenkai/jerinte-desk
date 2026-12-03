@@ -36,17 +36,51 @@ pub struct AttachedPath {
     pub slot: PathSlot,
 }
 
-/// A place a path holds in its session; dropping it gives the place back.
+/// How to end a transport that needs more than being dropped (a WebRTC peer connection). It
+/// belongs to whoever accepted the stream and runs when the stream's life is over: after the
+/// connection that took it returns, unless the stream was handed on to a session as a further
+/// path, in which case it runs when that path ends (`take`n by the path's slot).
+#[derive(Clone)]
+pub struct Closer(Arc<Mutex<Option<CloseFn>>>);
+
+pub type CloseFn = Box<dyn FnOnce() -> hbb_common::futures::future::BoxFuture<'static, ()> + Send>;
+
+impl Closer {
+    pub fn new(f: impl FnOnce() -> hbb_common::futures::future::BoxFuture<'static, ()> + Send + 'static) -> Self {
+        Self(Arc::new(Mutex::new(Some(Box::new(f)))))
+    }
+
+    /// Takes the duty over (once): `None` if it was taken or run already.
+    pub fn take(&self) -> Option<CloseFn> {
+        self.0.lock().unwrap().take()
+    }
+
+    /// Ends the transport now, unless the duty was taken by a path.
+    pub async fn run(&self) {
+        if let Some(f) = self.take() {
+            f().await;
+        }
+    }
+}
+
+/// A place a path holds in its session; dropping it gives the place back and ends the path's
+/// transport the way its accepter asked (`Closer`).
 pub struct PathSlot {
     handle: Arc<AttachHandle>,
     id: PathId,
     armed: bool,
+    closer: Option<CloseFn>,
 }
 
 impl Drop for PathSlot {
     fn drop(&mut self) {
         if self.armed {
             self.handle.release(self.id);
+        }
+        if let Some(f) = self.closer.take() {
+            if let Ok(rt) = hbb_common::tokio::runtime::Handle::try_current() {
+                rt.spawn(f());
+            }
         }
     }
 }
@@ -113,20 +147,36 @@ impl AttachHandle {
 
     /// Gives a reserved path's stream to the connection. Gives it back (as `Err`) when the
     /// session is closing or the connection no longer takes paths, with the place released.
-    pub fn deliver(self: &Arc<Self>, id: PathId, kind: PathKind, stream: Stream) -> Result<(), Stream> {
+    pub fn deliver(
+        self: &Arc<Self>,
+        id: PathId,
+        kind: PathKind,
+        stream: Stream,
+        closer: Option<&Closer>,
+    ) -> Result<(), Stream> {
         let mut st = self.state.lock().unwrap();
         if st.closing || self.to_connection.is_closed() {
             let _ = st.core.remove_path(id);
             return Err(stream);
         }
         let _ = st.core.mark_warm(id);
-        let slot = PathSlot { handle: self.clone(), id, armed: true };
+        // The transport is the path's now: its end is the path's end, not the accepter's.
+        let slot = PathSlot {
+            handle: self.clone(),
+            id,
+            armed: true,
+            closer: closer.and_then(|c| c.take()),
+        };
         match self.to_connection.send(AttachedPath { id, kind, stream, slot }) {
             Ok(()) => Ok(()),
             Err(e) => {
                 // The lock is held: the slot must not release (it would lock again).
                 let mut p = e.0;
                 p.slot.armed = false;
+                // Not handed over after all: the accepter keeps the duty.
+                if let (Some(f), Some(c)) = (p.slot.closer.take(), closer) {
+                    *c.0.lock().unwrap() = Some(f);
+                }
                 let _ = st.core.remove_path(id);
                 Err(p.stream)
             }

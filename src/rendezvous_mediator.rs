@@ -1224,7 +1224,14 @@ impl RendezvousMediator {
             // Err on setup failure — either way the pc must be closed, else it lingers forever in
             // SESSIONS (its state handler only fires on a terminal ICE state, which a cleanly
             // closed session may never reach) leaking the pc, channels, and socket fds.
+            // A stream that joins a session as a further path takes this duty with it (the pc
+            // must stay up as long as that path does); `closer.run()` below then does nothing.
             let stream_for_cleanup = stream.clone();
+            let closer = crate::session::registry::Closer::new(move || {
+                Box::pin(async move { stream_for_cleanup.close().await })
+            });
+            let mut meta = meta;
+            meta.closer = Some(closer.clone());
             if let Err(err) = crate::server::create_tcp_connection(
                 server,
                 Stream::WebRTC(stream),
@@ -1236,7 +1243,7 @@ impl RendezvousMediator {
             {
                 log::warn!("failed to create WebRTC server connection: {}", err);
             }
-            stream_for_cleanup.close().await;
+            closer.run().await;
         });
 
         Ok(answer)

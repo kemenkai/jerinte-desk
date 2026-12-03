@@ -97,6 +97,9 @@ pub struct ConnectionMeta {
     pub controlled_context: Option<ControlledContext>,
     /// The connection goes through the relay, a line every relayed session shares.
     pub relayed: bool,
+    /// How to end the stream's transport when the connection is over, for a transport that needs
+    /// it; a stream handed on as a further path takes the duty with it.
+    pub closer: Option<crate::session::registry::Closer>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1293,7 +1296,7 @@ mod accept_path_tests {
             let first = served.next().await.expect("the init").expect("readable");
             let msg = Message::parse_from_bytes(&first).unwrap();
             let init = wire::multipath(&msg).unwrap().attach_init().clone();
-            crate::session::attach::serve_stream(served, &init, reg, STEP_TIMEOUT).await
+            crate::session::attach::serve_stream(served, &init, reg, STEP_TIMEOUT, None).await
         };
         let (out, peer) = hbb_common::tokio::join!(server, peer_side);
         (out.is_ok(), peer)
@@ -1524,7 +1527,7 @@ mod accept_path_tests {
         let (served, _peer) = pair().await;
         let id = handle.reserve(PathKind::Tcp).unwrap();
         drop(g); // the session closes between the reservation and the hand-over
-        assert!(handle.deliver(id, PathKind::Tcp, served).is_err());
+        assert!(handle.deliver(id, PathKind::Tcp, served, None).is_err());
         assert_eq!(handle.reserve(PathKind::Tcp), Err(crate::session::auth::AttachError::SessionMismatch));
         assert_eq!(handle.path_count(), 1, "the failed hand-over freed its place");
     }
@@ -1818,5 +1821,105 @@ mod accept_path_tests {
             let _ = super::create_tcp_connection(server, served, addr, true, Default::default()).await;
         });
         late_leg_switch(LegIo::new(leg, Some(kcp_c)), PathKind::Udp, task).await;
+    }
+
+    // ---- a stream handed over as a path is not closed by the connection that took it ----
+
+    use crate::session::registry::Closer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A `Closer` that counts how many times the transport was told to end (a WebRTC peer
+    /// connection is what it stands for in production).
+    fn counting_closer() -> (Closer, Arc<AtomicUsize>) {
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        (
+            Closer::new(move || {
+                Box::pin(async move {
+                    n2.fetch_add(1, Ordering::SeqCst);
+                })
+            }),
+            n,
+        )
+    }
+
+    async fn accepted_with_closer(
+        closer: &Closer,
+    ) -> (Stream, hbb_common::tokio::task::JoinHandle<()>) {
+        let (served, peer) = pair().await;
+        let server = super::new_for_test();
+        let addr: std::net::SocketAddr = "127.0.0.1:50997".parse().unwrap();
+        let mut meta = super::ConnectionMeta::default();
+        meta.closer = Some(closer.clone());
+        let task = hbb_common::tokio::spawn(async move {
+            let _ = super::create_tcp_connection(server, served, addr, false, meta).await;
+        });
+        (peer, task)
+    }
+
+    #[tokio::test]
+    async fn a_handed_over_stream_keeps_its_transport_until_the_path_ends() {
+        let _serial = serial();
+        let client = ClientBind::start(1, 1).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let bound = server_accept(1, 1, false, &bind).unwrap();
+        let (_g, rx) = crate::session::registry::global()
+            .register(bound, "me".into(), 7, 4, PathKind::Tcp, AttachLimits::default())
+            .unwrap();
+        let mut rx = standin(rx);
+        let params = client.attach_params("me".into());
+        let (closer, closed) = counting_closer();
+        let (mut peer, task) = accepted_with_closer(&closer).await;
+        attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap();
+        let path = rx.recv().await.expect("handed over");
+        // The connection that took the stream has finished with it and returned, as the
+        // mediator's wrapper sees it: this is where the transport used to be closed.
+        timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        closer.run().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "the handed-over transport was left alone");
+        // The path is alive: the peer still reaches it.
+        peer.send(&login()).await.unwrap();
+        let mut stream = path.stream;
+        assert!(stream.next().await.is_some());
+        // Ending the path ends the transport, once.
+        hbb_common::tokio::task::yield_now().await;
+        drop(path.slot);
+        for _ in 0..50 {
+            if closed.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            hbb_common::tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(closed.load(Ordering::SeqCst), 1, "the path's end closes its transport");
+    }
+
+    #[tokio::test]
+    async fn a_refused_attach_leaves_the_transport_to_its_accepter() {
+        let _serial = serial();
+        let client = ClientBind::start(1, 1).unwrap();
+        let mut params = client.attach_params("me".into());
+        params.session_id = SessionId::random(); // no such session
+        let (closer, closed) = counting_closer();
+        let (mut peer, task) = accepted_with_closer(&closer).await;
+        let e = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err();
+        assert!(matches!(e, AttachFailure::Refused(_)));
+        timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 0, "not run by the connection");
+        closer.run().await; // what the accepter does when the connection returns
+        closer.run().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1, "run once, by the accepter");
+    }
+
+    #[tokio::test]
+    async fn a_login_connection_leaves_the_closer_to_its_accepter_too() {
+        let _serial = serial();
+        let (closer, closed) = counting_closer();
+        let (mut peer, task) = accepted_with_closer(&closer).await;
+        the_hash(&mut peer).await;
+        drop(peer);
+        timeout(Duration::from_secs(10), task).await.unwrap().unwrap();
+        assert_eq!(closed.load(Ordering::SeqCst), 0);
+        closer.run().await;
+        assert_eq!(closed.load(Ordering::SeqCst), 1);
     }
 }

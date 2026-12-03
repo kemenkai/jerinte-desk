@@ -182,8 +182,10 @@ pub async fn serve(
 ) -> ResultType<Option<Reserved>> {
     let Some(session) = SessionId::from_slice(&init.session_id).and_then(|id| registry.lookup(&id))
     else {
+        log::info!("[CONN-MP] attach for an unknown session");
         return refuse(io, AttachError::SessionMismatch).await;
     };
+    log::info!("[CONN-MP] attach for session {:?}, version {}", session.session_id(), init.version);
     if init.version != session.version() {
         return refuse(io, AttachError::UnsupportedVersion).await;
     }
@@ -225,9 +227,10 @@ pub async fn serve_stream(
     init: &MpAttachInit,
     registry: &Registry,
     wait: Duration,
+    closer: Option<&super::registry::Closer>,
 ) -> ResultType<()> {
     if let Some(reserved) = serve(&mut stream, init, registry, wait).await? {
-        reserved.complete(stream)?;
+        reserved.complete(stream, closer)?;
     }
     Ok(())
 }
@@ -238,8 +241,8 @@ impl Reserved {
     /// told yet: the ack goes out only when the connection has the path (`join`), so a session
     /// that ended in between is never acked. Gives `Err` (the place is free again) when the
     /// session is closing or its connection is gone.
-    pub fn complete(self, stream: Stream) -> ResultType<()> {
-        match self.handle.deliver(self.id, self.kind, stream) {
+    pub fn complete(self, stream: Stream, closer: Option<&super::registry::Closer>) -> ResultType<()> {
+        match self.handle.deliver(self.id, self.kind, stream, closer) {
             Ok(()) => Ok(()),
             Err(_stream) => bail!("the session ended before the path could join it"),
         }

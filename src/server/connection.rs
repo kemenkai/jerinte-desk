@@ -894,6 +894,7 @@ impl Connection {
             control_permissions,
             controlled_context,
             relayed,
+            closer,
         } = meta;
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
@@ -1447,6 +1448,7 @@ impl Connection {
                                     // logging in: this connection is none, it hands its stream
                                     // over (after the usual teardown, below).
                                     if let Some(init) = conn.attach_request(&msg_in) {
+                                        log::info!("#{} [CONN-MP] attach_init received (not a login)", id);
                                         attach = conn.stream.take_single().map(|s| (s, init));
                                         break;
                                     }
@@ -1701,9 +1703,11 @@ impl Connection {
                     &init,
                     crate::session::registry::global(),
                     crate::session::attach::STEP_TIMEOUT,
+                    closer.as_ref(),
                 ) => {
-                    if let Err(e) = r {
-                        log::info!("#{} attach not completed: {e}", id);
+                    match r {
+                        Ok(()) => log::info!("#{} [CONN-MP] attach served (see above: refused, or handed over)", id),
+                        Err(e) => log::info!("#{} [CONN-MP] attach not completed: {e}", id),
                     }
                 }
                 _ = unauthorized_evicted(&conn.unauthorized_id) => {
