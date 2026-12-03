@@ -8,6 +8,7 @@
 //! - `state`: the session's path table and per-direction switch state machine
 //! - `order`: bounded queue and the ordering buffer that holds new-path messages until the
 //!   switch marker arrives
+//! - `bind`: the bind handshake decisions of both sides
 //! - `mux`: the runtime interface (`SessionIo`) the connection code talks through
 //! - `negotiate`: capability negotiation
 //! - `wire`: builders for the protobuf messages
@@ -15,6 +16,7 @@
 #![allow(dead_code)] // not wired into the connection code until phase 1
 
 pub mod auth;
+pub mod bind;
 pub mod mux;
 pub mod negotiate;
 pub mod order;

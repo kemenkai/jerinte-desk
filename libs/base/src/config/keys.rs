@@ -212,6 +212,11 @@ pub const OPTION_STUN_SERVERS: &str = "stun-servers";
 /// KEYS_SETTINGS.
 pub const OPTION_SYM_PUNCH: &str = "sym-punch";
 
+/// Multipath sessions (one login over several transport paths); on only at exactly "Y", off by
+/// default. The `allow-` prefix would make `option2bool` read an unset value as on, so it is not
+/// used. Read with `Config::get_option`, so it lives in KEYS_SETTINGS.
+pub const OPTION_ALLOW_MULTIPATH: &str = "allow-multipath";
+
 // DEFAULT_DISPLAY_SETTINGS, OVERWRITE_DISPLAY_SETTINGS
 pub const KEYS_DISPLAY_SETTINGS: &[&str] = &[
     OPTION_VIEW_ONLY,
@@ -307,6 +312,7 @@ pub const KEYS_SETTINGS: &[&str] = &[
     OPTION_ALLOW_WS_LAN_DIRECT,
     OPTION_STUN_SERVERS,
     OPTION_SYM_PUNCH,
+    OPTION_ALLOW_MULTIPATH,
     OPTION_ENABLE_KEYBOARD,
     OPTION_ENABLE_CLIPBOARD,
     OPTION_ENABLE_FILE_TRANSFER,
@@ -461,6 +467,7 @@ mod tests {
             OPTION_VIDEO_INFLIGHT_WINDOW,
             OPTION_STUN_SERVERS,
             OPTION_SYM_PUNCH,
+            OPTION_ALLOW_MULTIPATH,
         ] {
             assert!(KEYS_SETTINGS.contains(&key), "{key} not in KEYS_SETTINGS");
             assert!(

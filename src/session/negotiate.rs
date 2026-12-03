@@ -15,6 +15,26 @@ pub fn advertised_version(enabled: bool) -> u32 {
     }
 }
 
+/// Whether the local option allows multipath: exactly "Y", off by default.
+pub fn enabled() -> bool {
+    hbb_common::config::Config::get_option(base::config::keys::OPTION_ALLOW_MULTIPATH) == "Y"
+}
+
+/// What this side puts into `LoginRequest.multipath_version` / `Features.multipath_version` now.
+pub fn local_version() -> u32 {
+    advertised_version(enabled())
+}
+
+/// The version to put into a `LoginRequest`: multipath runs only for a remote-desktop session
+/// (the controlled side takes its messages for that connection type alone).
+pub fn login_version(remote_desktop: bool) -> u32 {
+    if remote_desktop {
+        local_version()
+    } else {
+        0
+    }
+}
+
 /// The version both sides run at, or `None` when multipath stays off (either side silent, or the
 /// common version is below what we accept).
 pub fn negotiate(local: u32, remote: u32) -> Option<u32> {

@@ -421,6 +421,8 @@ pub struct Connection {
     server_audit_file: String,
     controlled_context: Option<ControlledContext>,
     lr: LoginRequest,
+    /// Set once the client bound this session to multipath; the proof key only, never the secret.
+    multipath: Option<crate::session::bind::ServerBind>,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
     login_scope: Option<[u8; 32]>,
@@ -968,6 +970,7 @@ impl Connection {
             server_audit_file: "".to_owned(),
             controlled_context,
             lr: Default::default(),
+            multipath: None,
             login_scope: None,
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -2503,6 +2506,7 @@ impl Connection {
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             terminal,
             measured_qos: true,
+            multipath_version: crate::session::negotiate::local_version(),
             ..Default::default()
         })
         .into();
@@ -3291,6 +3295,40 @@ impl Connection {
         }
     }
 
+    /// Multipath control messages on an established connection. Only the bind is taken here;
+    /// attach messages arrive as the first frame of a new connection, never on this one.
+    async fn on_multipath(&mut self, mp: base::message_proto::MultipathMessage) {
+        use crate::session::{bind, negotiate};
+        use base::message_proto::multipath_message::Union;
+        let Some(Union::Bind(b)) = mp.union else {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(60),
+                warn,
+                "[CONN-MP] unexpected multipath message on a login connection"
+            );
+            return;
+        };
+        if !self.authorized {
+            log::warn!("[CONN-MP] bind before login ignored");
+            return;
+        }
+        let outcome = bind::server_accept(
+            negotiate::local_version(),
+            self.lr.multipath_version,
+            self.multipath.is_some(),
+            &b,
+        );
+        let ack = bind::server_ack(&b, &outcome);
+        match outcome {
+            Ok(bound) => {
+                log::info!("[CONN-MP] bound, version {}", bound.version);
+                self.multipath = Some(bound);
+            }
+            Err(e) => log::warn!("[CONN-MP] bind refused: {e:?}"),
+        }
+        allow_err!(self.stream.send(&ack).await);
+    }
+
     async fn on_message(&mut self, msg: Message) -> bool {
         if let Some(message::Union::Misc(misc)) = &msg.union {
             // Move the CloseReason forward, as this message needs to be received when unauthorized, especially for kcp.
@@ -3549,6 +3587,8 @@ impl Connection {
                     }
                 }
             }
+        } else if let Some(message::Union::Multipath(mp)) = msg.union {
+            self.on_multipath(mp).await;
         } else if let Some(message::Union::TestDelay(t)) = msg.union {
             if t.from_client {
                 let mut msg_out = Message::new();

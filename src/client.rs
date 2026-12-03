@@ -5130,6 +5130,9 @@ impl LoginConfigHandler {
             os_login,
             hwid,
             avatar,
+            multipath_version: crate::session::negotiate::login_version(
+                self.conn_type == ConnType::DEFAULT_CONN,
+            ),
             ..Default::default()
         };
         if self.skips_saved_password() {

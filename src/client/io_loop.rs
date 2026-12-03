@@ -62,7 +62,7 @@ use hbb_common::{
     },
     Stream,
 };
-use crate::session::mux::SessionIo;
+use crate::session::{bind::ClientBind, mux::SessionIo};
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
@@ -117,6 +117,8 @@ pub struct Remote<T: InvokeUiSession> {
     cursor_dedupe: CursorDedupe,
     trusted_device: crate::trusted_devices::client::Session,
     channel_monitor: crate::channel_monitor::SessionMonitor,
+    /// Set when this round sent an `MpBind` over its first path; absent = single stream.
+    multipath: Option<ClientBind>,
 }
 
 #[derive(Default)]
@@ -179,6 +181,7 @@ impl<T: InvokeUiSession> Remote<T> {
             cursor_dedupe: Default::default(),
             trusted_device: Default::default(),
             channel_monitor: Default::default(),
+            multipath: None,
         }
     }
 
@@ -1924,6 +1927,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
                         let peer_platform = pi.platform.clone();
+                        let peer_multipath = pi.features.as_ref().map_or(0, |f| f.multipath_version);
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
@@ -1940,6 +1944,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         // Before the UI hears of the peer, which may ask for new displays.
                         self.send_virtual_displays_again(peer).await;
                         self.handler.handle_peer_info(pi);
+                        self.bind_multipath(peer_multipath, peer).await;
                         #[cfg(all(target_os = "windows", not(feature = "flutter")))]
                         self.check_clipboard_file_context();
                         if self.handler.is_default() {
@@ -2749,6 +2754,14 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                Some(message::Union::Multipath(mp)) => {
+                    if let Some(ack) = mp.union.as_ref().and_then(|u| match u {
+                        base::message_proto::multipath_message::Union::BindAck(a) => Some(a),
+                        _ => None,
+                    }) {
+                        self.on_bind_ack(ack);
+                    }
+                }
                 Some(message::Union::PeerInfo(pi)) => {
                     self.handler.set_displays(&pi.displays);
                     self.handler.set_platform_additions(&pi.platform_additions);
@@ -2773,6 +2786,39 @@ impl<T: InvokeUiSession> Remote<T> {
             }
         }
         true
+    }
+
+    /// After login: when both sides advertised multipath, binds the session over this first,
+    /// authenticated and encrypted path. Otherwise nothing is sent and the session stays single.
+    async fn bind_multipath(&mut self, peer_version: u32, peer: &mut SessionIo) {
+        if self.multipath.is_some() || !peer.is_secured() {
+            return;
+        }
+        let local = crate::session::negotiate::login_version(self.handler.is_default());
+        let Some(bind) = ClientBind::start(local, peer_version) else {
+            return;
+        };
+        if let Err(e) = peer.send(&bind.message()).await {
+            log::warn!("[CONN-MP] bind not sent: {e}");
+            return;
+        }
+        log::info!("[CONN-MP] bind sent, version {}", bind.version);
+        self.multipath = Some(bind);
+    }
+
+    fn on_bind_ack(&mut self, ack: &base::message_proto::MpBindAck) {
+        let Some(bind) = self.multipath.as_mut() else {
+            log::warn!("[CONN-MP] bind ack without a bind");
+            return;
+        };
+        match bind.on_ack(ack) {
+            Ok(true) => log::info!("[CONN-MP] bound, up to {:?} paths", bind.max_paths),
+            Ok(false) => {
+                log::info!("[CONN-MP] bind declined, staying on one path");
+                self.multipath = None;
+            }
+            Err(e) => log::warn!("[CONN-MP] bind ack refused: {e:?}"),
+        }
     }
 
     fn set_peer_info(&mut self, pi: &PeerInfo) {
