@@ -127,9 +127,15 @@ jobs:
           cache: true
 
       - name: Patch flutter
+        # The SDK is cached (cache: true) after this step has patched it: patch once, not twice.
         run: |
           cd $(dirname $(dirname $(which flutter)))
-          git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          patch=${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
+          if git apply --reverse --check "$patch" 2>/dev/null; then
+            echo "dropdown patch already applied (cached SDK)"
+          else
+            git apply "$patch"
+          fi
 
       - name: Restore bridge files
         uses: actions/cache/restore@6f8efc29b200d32929f49075959781ed54ec270c # v3
