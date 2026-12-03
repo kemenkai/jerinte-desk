@@ -33,6 +33,11 @@ struct Log {
     written: Mutex<Vec<Bytes>>,
     events: Mutex<Vec<String>>,
     swallow_control: AtomicBool,
+    /// Switch markers (not acks) are lost on reading.
+    swallow_markers: AtomicBool,
+    /// Senders kept so that the peer's reading never sees this end close (a path whose closing
+    /// the transport does not show).
+    keep: Mutex<Vec<mpsc::UnboundedSender<BytesMut>>>,
     /// Reading stalls while set (a link that holds everything back, in order).
     stall: AtomicBool,
     /// Writes hang until `fail` is notified, and then fail.
@@ -67,6 +72,17 @@ fn pair() -> ((End, Arc<Log>), (End, Arc<Log>)) {
     )
 }
 
+fn is_marker(b: &[u8]) -> bool {
+    use base::message_proto::multipath_message::Union;
+    is_control(b)
+        && Message::parse_from_bytes(b).ok().is_some_and(|m| {
+            matches!(
+                super::wire::multipath(&m).and_then(|m| m.union.as_ref()),
+                Some(Union::SwitchMarker(mk)) if !mk.abort
+            )
+        })
+}
+
 fn is_control(b: &[u8]) -> bool {
     b.len() >= 2 && b[0] == 0xA2 && b[1] == 0x06
 }
@@ -92,6 +108,9 @@ impl PathIo for End {
                 let m = self.rx.recv().await?;
                 // The peer asked for its control frames to be lost on this link (our log tells).
                 if self.log.swallow_control.load(Ordering::SeqCst) && is_control(&m) {
+                    continue;
+                }
+                if self.log.swallow_markers.load(Ordering::SeqCst) && is_marker(&m) {
                     continue;
                 }
                 return Some(Ok(m));
@@ -130,6 +149,14 @@ struct Duo {
     ec: mpsc::UnboundedReceiver<MuxEvent>,
     es: mpsc::UnboundedReceiver<MuxEvent>,
     relay_logs: (Arc<Log>, Arc<Log>),
+}
+
+/// Like `pair`, but neither end's closing is ever seen by the other.
+fn pair_no_eof() -> ((End, Arc<Log>), (End, Arc<Log>)) {
+    let ((a, la), (b, lb)) = pair();
+    la.keep.lock().unwrap().push(a.tx.clone());
+    lb.keep.lock().unwrap().push(b.tx.clone());
+    ((a, la), (b, lb))
 }
 
 fn duo(t: Timing) -> Duo {
@@ -384,7 +411,7 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
     assert!(io.single_mut().is_some());
     let ((extra, _), _x) = pair();
-    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, events: mpsc::unbounded_channel().0 };
+    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, events: mpsc::unbounded_channel().0, replay: Vec::new() };
     assert!(io.add_path(init, PathId(2), PathKind::Tcp, extra, None));
     assert!(io.single_mut().is_none());
     // The login path goes on carrying the session, now through the mux.
@@ -472,7 +499,7 @@ fn which_events_move_the_video_direction() {
     use super::path::Direction::*;
     let out = MuxEvent::OutSwitched { to: PathId(2), kind: PathKind::Tcp };
     let inn = MuxEvent::InSwitched { to: PathId(2), kind: PathKind::Tcp };
-    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1) };
+    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1), kind: PathKind::Relay };
     // The server sends the video: its own switch and the fall-back of S2C move it.
     assert!(out.moves(Role::Server, ServerToClient));
     assert!(!inn.moves(Role::Server, ServerToClient));
@@ -581,7 +608,7 @@ async fn when_the_old_path_dies_mid_switch_what_the_new_path_held_is_not_lost() 
 #[test]
 fn the_controlled_side_lets_go_of_input_when_its_input_path_broke() {
     use super::path::Direction::*;
-    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1) };
+    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1), kind: PathKind::Relay };
     let sw = MuxEvent::OutSwitched { to: PathId(2), kind: PathKind::Tcp };
     let isw = MuxEvent::InSwitched { to: PathId(2), kind: PathKind::Tcp };
     assert!(fell(ClientToServer).may_have_lost_input(Role::Server));
@@ -612,7 +639,7 @@ async fn a_dead_path_is_noticed_while_the_session_takes_no_messages() {
     d.relay_logs.0.fail.notify_one();
     let mut fell = false;
     for _ in 0..10 {
-        if matches!(event(&mut d.ec).await, MuxEvent::FellBack { dir, to: PathId(2) } if dir == Role::Client.out_dir()) {
+        if matches!(event(&mut d.ec).await, MuxEvent::FellBack { dir, to: PathId(2), .. } if dir == Role::Client.out_dir()) {
             fell = true;
             break;
         }
@@ -716,3 +743,205 @@ async fn an_ack_on_the_wrong_path_does_not_commit_the_switch() {
         assert!(!matches!(e, MuxEvent::OutSwitched { .. }), "committed on a forged ack: {e:?}");
     }
 }
+
+// ---- the review of field run 4: switches of the two directions meet ----
+
+/// What both ends see once things have settled: where each direction is.
+fn settled(d: &Duo) -> ((PathId, PathId), (PathId, PathId)) {
+    (d.c.active_paths(), d.s.active_paths())
+}
+
+/// Both ends keep sending numbered messages while the paths come and go; nothing may be lost,
+/// repeated or reordered in either direction.
+async fn exchange(d: &mut Duo, from: usize, n: usize, got_c: &mut Vec<String>, got_s: &mut Vec<String>) {
+    for i in from..from + n {
+        d.c.send_bytes(Bytes::from(format!("c{i}"))).await.unwrap();
+        d.s.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+        sleep(Duration::from_millis(3)).await;
+        while let Ok(Some(Ok(b))) = timeout(Duration::ZERO, d.s.next()).await {
+            got_s.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+        while let Ok(Some(Ok(b))) = timeout(Duration::ZERO, d.c.next()).await {
+            got_c.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+    }
+}
+
+async fn finish(d: &mut Duo, total: usize, mut got_c: Vec<String>, mut got_s: Vec<String>) {
+    got_s.extend(recv_n(&mut d.s, total - got_s.len()).await);
+    got_c.extend(recv_n(&mut d.c, total - got_c.len()).await);
+    assert_eq!(got_s, (0..total).map(|i| format!("c{i}")).collect::<Vec<_>>(), "client to server");
+    assert_eq!(got_c, (0..total).map(|i| format!("s{i}")).collect::<Vec<_>>(), "server to client");
+}
+
+fn long_grace() -> Timing {
+    Timing { grace: Duration::from_secs(30), ..fast() }
+}
+
+#[tokio::test]
+async fn the_controlled_side_starting_its_switch_before_it_took_the_controllers_marker() {
+    // (a) the server has the path and begins its own switch first; the client's marker comes later.
+    let mut d = duo(long_grace());
+    let (mut gc, mut gs) = (Vec::new(), Vec::new());
+    exchange(&mut d, 0, 10, &mut gc, &mut gs).await;
+    let ((sa, _la), (ca, _lb)) = pair();
+    d.s.add_path(PathId(2), PathKind::Tcp, sa, None);
+    sleep(Duration::from_millis(100)).await;
+    d.c.add_path(PathId(2), PathKind::Tcp, ca, None);
+    exchange(&mut d, 10, 40, &mut gc, &mut gs).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(settled(&d), ((PathId(2), PathId(2)), (PathId(2), PathId(2))));
+    exchange(&mut d, 50, 10, &mut gc, &mut gs).await;
+    finish(&mut d, 60, gc, gs).await;
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "no path was closed under a direction");
+}
+
+#[tokio::test]
+async fn the_controlled_side_starting_its_switch_after_it_took_the_controllers_marker() {
+    // (b) the client's marker is in before the server has the path (it waits), so the server's
+    // own switch begins after its inbound moved.
+    let mut d = duo(long_grace());
+    let (mut gc, mut gs) = (Vec::new(), Vec::new());
+    exchange(&mut d, 0, 10, &mut gc, &mut gs).await;
+    let ((ca, _la), (sa, _lb)) = pair();
+    d.c.add_path(PathId(2), PathKind::Tcp, ca, None);
+    sleep(Duration::from_millis(100)).await;
+    d.s.add_path(PathId(2), PathKind::Tcp, sa, None);
+    exchange(&mut d, 10, 40, &mut gc, &mut gs).await;
+    sleep(Duration::from_millis(300)).await;
+    assert_eq!(settled(&d), ((PathId(2), PathId(2)), (PathId(2), PathId(2))));
+    exchange(&mut d, 50, 10, &mut gc, &mut gs).await;
+    finish(&mut d, 60, gc, gs).await;
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2));
+}
+
+#[tokio::test]
+async fn a_marker_that_comes_after_the_other_side_gave_up_leaves_both_on_the_old_path() {
+    // (c) the client reads nothing from the relay while the server's switch is out, so the
+    // server gives up (and takes its path away); the client's own marker comes after that.
+    let mut d = duo(fast());
+    d.relay_logs.0.stall.store(true, Ordering::SeqCst);
+    let (mut gc, mut gs) = (Vec::new(), Vec::new());
+    let ((sa, _la), (ca, _lb)) = pair();
+    d.s.add_path(PathId(2), PathKind::Tcp, sa, None);
+    for i in 0..6 {
+        d.s.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+    }
+    sleep(Duration::from_millis(500)).await; // the server gave its switch up and closed path 2
+    assert_eq!(d.s.path_count(), 1);
+    d.c.add_path(PathId(2), PathKind::Tcp, ca, None);
+    sleep(Duration::from_millis(50)).await;
+    d.relay_logs.0.stall.store(false, Ordering::SeqCst);
+    for i in 0..6 {
+        d.c.send_bytes(Bytes::from(format!("c{i}"))).await.unwrap();
+    }
+    sleep(Duration::from_millis(600)).await;
+    exchange(&mut d, 6, 10, &mut gc, &mut gs).await;
+    // Both ends agree, and it is the old path: the client's switch could not stand without a path.
+    let (c, s) = settled(&d);
+    assert_eq!((c, s), ((PathId(1), PathId(1)), (PathId(1), PathId(1))));
+    // What was sent before the stall ended is all there, in order, on both sides.
+    let want_c: Vec<String> = (0..16).map(|i| format!("s{i}")).collect();
+    let want_s: Vec<String> = (0..16).map(|i| format!("c{i}")).collect();
+    gs.extend(recv_n(&mut d.s, 16 - gs.len()).await);
+    gc.extend(recv_n(&mut d.c, 16 - gc.len()).await);
+    assert_eq!(gs, want_s);
+    assert_eq!(gc, want_c);
+}
+
+#[tokio::test]
+async fn giving_a_switch_up_does_not_close_a_path_the_other_direction_uses() {
+    // The client never sees the server's marker, so the server's switch is given up; the
+    // client's own already moved to the new path, which the server must therefore keep.
+    let mut d = duo(fast());
+    d.relay_logs.0.swallow_markers.store(true, Ordering::SeqCst);
+    let (_, _) = add_direct(&d);
+    sleep(Duration::from_millis(700)).await;
+    assert_eq!(d.s.active_paths(), (PathId(1), PathId(2)), "server sends on the relay, takes on 2");
+    assert_eq!(d.s.path_count(), 2, "path 2 stays, the client sends on it");
+    assert_eq!(d.c.active_paths().0, PathId(2));
+    // The client's data still arrives, and the server's goes on the relay.
+    for i in 0..5 {
+        d.c.send_bytes(Bytes::from(format!("c{i}"))).await.unwrap();
+        d.s.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+    }
+    assert_eq!(recv_n(&mut d.s, 5).await, ["c0", "c1", "c2", "c3", "c4"]);
+    assert_eq!(recv_n(&mut d.c, 5).await, ["s0", "s1", "s2", "s3", "s4"]);
+}
+
+#[tokio::test]
+async fn a_path_closed_on_purpose_is_let_go_by_the_peer_without_waiting_for_the_transport() {
+    // Neither end's closing shows to the other: the grace close is told in-band.
+    let ((ca, la), (sa, lb)) = pair_no_eof();
+    let ((etc, _ec), (ets, _es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    let mut d = Duo {
+        c: SessionMux::with_timing(Role::Client, PathKind::Relay, ca, etc, fast()),
+        s: SessionMux::with_timing(Role::Server, PathKind::Relay, sa, ets, fast()),
+        ec: mpsc::unbounded_channel().1,
+        es: mpsc::unbounded_channel().1,
+        relay_logs: (la, lb),
+    };
+    let ((c2, _), (s2, _)) = pair_no_eof();
+    d.c.add_path(PathId(2), PathKind::Tcp, c2, None);
+    d.s.add_path(PathId(2), PathKind::Tcp, s2, None);
+    sleep(Duration::from_millis(900)).await; // switched, then the grace (150 ms) closed the relay
+    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1), "both ends let the relay go");
+    d.c.send_bytes(Bytes::from("x")).await.unwrap();
+    assert_eq!(recv_n(&mut d.s, 1).await, ["x"]);
+}
+
+// A peer that began a switch the moment it had the new path reaches a session that is still a
+// plain stream: its marker is kept and the switch completes when the mux comes (the field's
+// four failures out of five).
+#[tokio::test]
+async fn a_marker_that_comes_before_the_mux_exists_is_kept_and_the_switch_completes() {
+    use hbb_common::Stream;
+    for keep_early in [true, false] {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+        let (accepted, addr) = listener.accept().await.unwrap();
+        let served = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr));
+        let (ets, mut es) = mpsc::unbounded_channel();
+        let server = SessionMux::with_timing(Role::Server, PathKind::Relay, served, ets, fast());
+        // The client is still a plain stream.
+        let mut client = SessionIo::from(peer);
+        let ((sa, _), (ca, _)) = pair();
+        server.add_path(PathId(2), PathKind::Tcp, sa, None); // the server switches at once
+        let mut early = EarlyControl::default();
+        let frame = timeout(Duration::from_secs(2), client.next()).await.unwrap().unwrap().unwrap();
+        assert!(early.offer(&frame), "it is a control frame");
+        // The client has the second path now and becomes a mux.
+        let (ect, mut ec) = mpsc::unbounded_channel();
+        let init = MuxInit {
+            role: Role::Client,
+            initial: PathKind::Relay,
+            events: ect,
+            replay: if keep_early { early.take() } else { Vec::new() },
+        };
+        assert!(client.add_path(init, PathId(2), PathKind::Tcp, ca, None));
+        let moved = timeout(Duration::from_secs(1), async {
+            loop {
+                if let Some(MuxEvent::InSwitched { .. }) = ec.recv().await {
+                    return true;
+                }
+            }
+        })
+        .await
+        .is_ok();
+        assert_eq!(moved, keep_early, "the replayed marker moves the inbound path (kept: {keep_early})");
+        if keep_early {
+            let out = timeout(Duration::from_secs(1), async {
+                loop {
+                    if let Some(MuxEvent::OutSwitched { .. }) = es.recv().await {
+                        return true;
+                    }
+                }
+            })
+            .await
+            .is_ok();
+            assert!(out, "the server's switch was acked and committed");
+        }
+    }
+}
+

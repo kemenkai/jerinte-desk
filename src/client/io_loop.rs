@@ -134,6 +134,8 @@ pub struct Remote<T: InvokeUiSession> {
     primary_kind: PathKind,
     attached_tx: mpsc::UnboundedSender<AttachedLeg>,
     attached_rx: mpsc::UnboundedReceiver<AttachedLeg>,
+    /// Mux control frames that came while the session was still a plain stream.
+    early_control: crate::session::mux::EarlyControl,
     /// Where the mux reports a switch or a fall-back.
     mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
     mux_events_rx: Option<mpsc::UnboundedReceiver<crate::session::mux::MuxEvent>>,
@@ -222,6 +224,7 @@ impl<T: InvokeUiSession> Remote<T> {
             primary_kind: PathKind::Relay,
             attached_tx,
             attached_rx,
+            early_control: Default::default(),
             mux_events_tx,
             mux_events_rx: Some(mux_events_rx),
         }
@@ -294,6 +297,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     PathKind::Relay
                 };
                 let mut peer = SessionIo::from(peer);
+                let mut direct = direct;
                 self.handler
                     .connection_round_state
                     .lock()
@@ -412,6 +416,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(ev) = mux_events.recv() => {
+                            // What the report and the UI call the transport is the path the video
+                            // arrives on, which a switch changes.
+                            if let Some((name, d)) = self.report_transport(&ev, is_secured) {
+                                direct = d;
+                                log::info!("[CONN-PATH] transport now {name} (direct: {d})");
+                            }
                             self.on_mux_event(ev, &mut peer).await;
                         }
                         Some(a) = self.attached_rx.recv() => {
@@ -419,6 +429,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 role: Role::Client,
                                 initial: self.primary_kind,
                                 events: self.mux_events_tx.clone(),
+                                replay: self.early_control.take(),
                             };
                             if peer.add_path(init, a.id, a.kind, a.io, None) {
                                 log::info!("[CONN-MP] path {} attached", a.id.0);
@@ -1933,6 +1944,36 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    /// When `ev` moves the direction the video arrives on, records the new path's transport for
+    /// the quality report and tells the UI; returns its name and whether it is direct.
+    fn report_transport(
+        &mut self,
+        ev: &crate::session::mux::MuxEvent,
+        is_secured: bool,
+    ) -> Option<(&'static str, bool)> {
+        use crate::session::{mux::{MuxEvent, Role}, path::{Direction, PathKind}};
+        if !ev.moves(Role::Client, Direction::ServerToClient) {
+            return None;
+        }
+        let kind = match *ev {
+            MuxEvent::InSwitched { kind, .. } | MuxEvent::FellBack { kind, .. } => kind,
+            MuxEvent::OutSwitched { .. } => return None,
+        };
+        let (name, direct) = match kind {
+            PathKind::Tcp => ("TCP", true),
+            PathKind::Udp => ("UDP", true),
+            PathKind::WebRtc => ("WebRTC", true),
+            PathKind::Relay => ("Relay", false),
+            PathKind::WebSocket => ("WebSocket", false),
+        };
+        if let Some(p) = self.handler.lc.write().unwrap().conn_path.as_mut() {
+            p.transport = name.to_owned();
+            p.direct = direct;
+        }
+        self.handler.set_connection_type(is_secured, direct, name);
+        Some((name, direct))
+    }
+
     /// The video now arrives on another path: the cumulative ACK (one counter for the session,
     /// never reset) goes out at once, so the sender's in-flight figure does not wait on an ACK
     /// that was lost with the old path.
@@ -2838,6 +2879,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => None,
                     }) {
                         self.on_bind_ack(ack);
+                    } else if self.early_control.offer(data) {
+                        // A switch of the peer's began before this side has the second path
+                        // (or a mux): kept for the mux to take first.
+                        log::info!("[CONN-MP] control frame before the mux, kept");
                     }
                 }
                 Some(message::Union::PeerInfo(pi)) => {

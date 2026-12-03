@@ -81,6 +81,7 @@ pub(super) struct Parts {
     pub ctl_rx: mpsc::UnboundedReceiver<Ctl>,
     pub inbound_tx: mpsc::Sender<Inbound>,
     pub events: mpsc::UnboundedSender<MuxEvent>,
+    pub replay: Vec<BytesMut>,
     pub shared: std::sync::Arc<Shared>,
     pub timing: Timing,
 }
@@ -208,6 +209,12 @@ pub(super) async fn run(mut p: Parts) {
     let _ = a.core.attach_initial(INITIAL_PATH, kind);
     a.start_path(INITIAL_PATH, kind, io, None);
     a.sync_in_progress();
+    a.sync_active();
+    // What the login path said before there was a mux comes first (not counted as read by the
+    // path's task: it was read by the session).
+    for data in std::mem::take(&mut p.replay) {
+        a.on_message(INITIAL_PATH, data);
+    }
 
     enum Step {
         Event(Option<PathEvent>),
@@ -253,6 +260,7 @@ pub(super) async fn run(mut p: Parts) {
             // The session dropped its handle, or the session's queue is gone.
             Step::Event(None) | Step::Life(None) | Step::Ctl(None) | Step::Out(None) | Step::Room(false) => break,
         }
+        a.sync_active();
         if a.ended {
             break;
         }
@@ -265,7 +273,7 @@ pub(super) async fn run(mut p: Parts) {
     }
 }
 
-fn is_control(data: &[u8]) -> bool {
+pub(super) fn is_control(data: &[u8]) -> bool {
     // `Message.multipath` is field 100, wire type 2: tag bytes 0xA2 0x06, first in the message.
     data.len() >= 2 && data[0] == 0xA2 && data[1] == 0x06
 }
@@ -294,6 +302,13 @@ impl Actor {
         self.shared
             .path_count
             .store(self.paths.len(), std::sync::atomic::Ordering::Release);
+    }
+
+    fn sync_active(&self) {
+        use std::sync::atomic::Ordering::Release;
+        let id = |d: Direction| self.core.active_path(d).map_or(0, |p| p.0 as usize);
+        self.shared.out_path.store(id(self.out_dir()), Release);
+        self.shared.in_path.store(id(self.in_dir()), Release);
     }
 
     fn sync_in_progress(&self) {
@@ -463,26 +478,33 @@ impl Actor {
             Some(Union::SwitchMarkerAck(a)) => {
                 if Direction::from_proto(a.direction) == Some(self.out_dir()) {
                     self.on_ack(path, a.epoch);
+                } else {
+                    log::info!("[CONN-MP] ack refused: direction {:?} is not the one this side sends", a.direction);
                 }
             }
+            Some(Union::PathEvent(ev)) => self.on_path_event(path, ev),
             _ => {}
         }
     }
 
     fn on_marker(&mut self, path: PathId, m: MpSwitchMarker) {
         if Direction::from_proto(m.direction) != Some(self.in_dir()) {
+            log::info!("[CONN-MP] marker refused: direction {:?} is not the one this side receives", m.direction);
             return;
         }
         // It must say what it is: written on the path it names as old, going to another one.
         if m.from_path != path.0 || m.to_path == path.0 {
-            log::warn!("[CONN-MP] marker refused: it names path {} but came on {}", m.from_path, path.0);
+            log::info!("[CONN-MP] marker refused: it names path {} but came on {}", m.from_path, path.0);
             return;
         }
         let to = PathId(m.to_path);
         if !self.paths.contains_key(&to) {
             // The peer may have finished the attach before this side added the path.
             if self.deferred.len() < DEFERRED_CAP {
+                log::info!("[CONN-MP] marker for epoch {} waits: path {} is not here yet", m.epoch, m.to_path);
                 self.deferred.push((path, m));
+            } else {
+                log::info!("[CONN-MP] marker for epoch {} refused: too many wait for a path", m.epoch);
             }
             return;
         }
@@ -508,7 +530,7 @@ impl Actor {
                 self.emit(MuxEvent::InSwitched { to, kind: self.kind_of(to) });
                 self.after_commit(path);
             }
-            Err(e) => log::warn!("[CONN-MP] marker refused: {e:?}"),
+            Err(e) => log::info!("[CONN-MP] marker epoch {} on path {} refused: {e:?}", m.epoch, path.0),
         }
     }
 
@@ -516,6 +538,7 @@ impl Actor {
     fn on_abort(&mut self, path: PathId, m: &MpSwitchMarker) {
         let in_dir = self.in_dir();
         if Direction::from_proto(m.direction) != Some(in_dir) {
+            log::info!("[CONN-MP] abort refused: direction {:?} is not the one this side receives", m.direction);
             return;
         }
         self.deferred.retain(|(_, d)| d.epoch != m.epoch);
@@ -530,7 +553,40 @@ impl Actor {
                 self.core.spend_epoch(in_dir, m.epoch);
                 log::info!("[CONN-MP] switch {} abandoned by the peer before it was taken", m.epoch);
             }
-            Aborted::Ignored => {}
+            Aborted::Ignored => {
+                log::info!("[CONN-MP] abort of epoch {} on path {} ignored (nothing to undo)", m.epoch, path.0)
+            }
+        }
+    }
+
+    /// The peer ended a path on purpose and says so on another one: this side lets go of it at
+    /// once (its directions fall back as for any path that ends), instead of waiting for a
+    /// transport that may never show it.
+    fn on_path_event(&mut self, on: PathId, ev: &base::message_proto::MpPathEvent) {
+        use base::message_proto::mp_path_event::Kind;
+        if ev.kind.enum_value() != Ok(Kind::Closed) {
+            return;
+        }
+        let id = PathId(ev.path_id);
+        match self.paths.get(&id) {
+            Some(e) => {
+                log::info!("[CONN-MP] peer closed path {} (told on {}): {}", id.0, on.0, ev.reason);
+                e.h.close();
+            }
+            None => log::info!("[CONN-MP] peer closed path {}, which is not here", id.0),
+        }
+    }
+
+    /// Tells the peer, on a path that stays, that `id` is closed on purpose.
+    fn announce_close(&self, id: PathId, why: &str) {
+        use base::message_proto::mp_path_event::Kind;
+        let to = self
+            .core
+            .active_path(self.out_dir())
+            .filter(|p| *p != id)
+            .or_else(|| self.paths.keys().copied().filter(|p| *p != id).min());
+        if let Some(to) = to {
+            self.write_control(to, &wire::path_event(id, Kind::Closed, why));
         }
     }
 
@@ -543,11 +599,17 @@ impl Actor {
     fn on_ack(&mut self, path: PathId, epoch: u64) {
         let out_dir = self.out_dir();
         let Some(sw) = &self.out else {
+            log::info!("[CONN-MP] ack for epoch {epoch} refused: no switch of this side is waiting");
             return;
         };
         // The ack comes back on the path the marker went out on, for this very switch.
         if sw.plan.epoch != epoch || sw.plan.from != path {
-            log::warn!("[CONN-MP] ack for epoch {epoch} on path {} does not match the switch", path.0);
+            log::info!(
+                "[CONN-MP] ack for epoch {epoch} on path {} refused: the switch is epoch {} from path {}",
+                path.0,
+                sw.plan.epoch,
+                sw.plan.from.0
+            );
             return;
         }
         let Ok(plan) = self.core.commit_switch(out_dir, epoch) else {
@@ -646,9 +708,12 @@ impl Actor {
                 let in_use = [self.out_dir(), self.in_dir()]
                     .iter()
                     .any(|d| self.core.active_path(*d) == Some(old));
-                if let (false, Some(e)) = (in_use, self.paths.get(&old)) {
+                if !in_use && self.paths.contains_key(&old) {
                     log::info!("[CONN-MP] old path {} closed after the grace period", old.0);
-                    e.h.close();
+                    self.announce_close(old, "switched away");
+                    if let Some(e) = self.paths.get(&old) {
+                        e.h.close();
+                    }
                 }
             }
         }
@@ -664,7 +729,7 @@ impl Actor {
         };
         let out_dir = self.out_dir();
         self.core.abort_switch(out_dir);
-        log::warn!(
+        log::info!(
             "[CONN-MP] switch {} -> {} given up: {why}",
             sw.plan.from.0,
             sw.plan.to.0
@@ -673,8 +738,19 @@ impl Actor {
             sw.plan.from,
             &wire::switch_abort(out_dir, sw.plan.epoch, sw.plan.from, sw.plan.to),
         );
-        if let Some(e) = self.paths.get(&sw.plan.to) {
-            e.h.close();
+        // The target is closed unless the other direction is on it: giving a switch up undoes
+        // this direction only.
+        let in_use = self.core.active_path(self.in_dir()) == Some(sw.plan.to);
+        if in_use {
+            log::info!(
+                "[CONN-MP] path {} stays: the other direction is on it",
+                sw.plan.to.0
+            );
+        } else if self.paths.contains_key(&sw.plan.to) {
+            self.announce_close(sw.plan.to, "switch given up");
+            if let Some(e) = self.paths.get(&sw.plan.to) {
+                e.h.close();
+            }
         }
         for o in sw.held {
             self.on_outbound(o);
@@ -728,7 +804,8 @@ impl Actor {
                 let dir = *dir;
                 let _ = self.core.fallback(dir, to);
                 log::warn!("[CONN-MP] {:?} fell back to path {}", dir, to.0);
-                self.emit(MuxEvent::FellBack { dir, to });
+                let kind = self.kind_of(to);
+                self.emit(MuxEvent::FellBack { dir, to, kind });
             }
             if was_inbound {
                 if owed {

@@ -436,6 +436,8 @@ pub struct Connection {
     multipath: Option<crate::session::registry::Registration>,
     /// Paths that joined the session after its bind; see `session::registry`.
     attach_rx: Option<mpsc::UnboundedReceiver<crate::session::registry::AttachedPath>>,
+    /// Mux control frames that came while the session was still a plain stream.
+    early_control: crate::session::mux::EarlyControl,
     /// Where the mux reports a switch or a fall-back (the loop holds the receiving end).
     mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
     // Authentication retries may update credentials, but not the requested session scope.
@@ -989,6 +991,7 @@ impl Connection {
             lr: Default::default(),
             multipath: None,
             attach_rx: None,
+            early_control: Default::default(),
             mux_events_tx,
             login_scope: None,
             peer_argb: 0u32,
@@ -1425,6 +1428,7 @@ impl Connection {
                                 role: Role::Server,
                                 initial,
                                 events: conn.mux_events_tx.clone(),
+                                replay: conn.early_control.take(),
                             };
                             if conn.stream.add_path(init, path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
                                 log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
@@ -3388,6 +3392,20 @@ impl Connection {
         use crate::session::{bind, negotiate, path::PathKind, registry};
         use base::message_proto::multipath_message::Union;
         let Some(Union::Bind(b)) = mp.union else {
+            // A mux control frame while the session is a plain stream: the peer has its second
+            // path before this side has (`EarlyControl`). Anything else is not for a login connection.
+            if matches!(mp.union, Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_))) {
+                let mut m = base::message_proto::MultipathMessage::new();
+                m.union = mp.union;
+                let mut msg = Message::new();
+                msg.set_multipath(m);
+                if let Ok(bytes) = msg.write_to_bytes() {
+                    if self.early_control.offer(&bytes) {
+                        log::info!("#{} [CONN-MP] control frame before the mux, kept", self.inner.id());
+                    }
+                }
+                return;
+            }
             hbb_common::throttled_log!(
                 std::time::Duration::from_secs(60),
                 warn,

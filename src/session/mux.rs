@@ -332,6 +332,43 @@ pub struct MuxInit {
     /// What kind of path the login path is.
     pub initial: PathKind,
     pub events: mpsc::UnboundedSender<MuxEvent>,
+    /// Mux control frames the login path delivered before there was a mux (`EarlyControl`):
+    /// the peer may start a switch the moment it has the new path, before this side has.
+    pub replay: Vec<BytesMut>,
+}
+
+/// Mux control frames (switch marker, ack, abort, path event) that arrive on a session that is
+/// still a plain stream: kept, in order, for the mux to take as its first input. Dropping them
+/// is what loses a peer's switch that began before this side had the second path.
+#[derive(Default)]
+pub struct EarlyControl(Vec<BytesMut>);
+
+/// Most frames kept: a few switches' worth.
+const EARLY_CONTROL_CAP: usize = 16;
+
+impl EarlyControl {
+    /// Keeps `data` if it is a mux control frame other than a bind ack; `true` when it was one.
+    pub fn offer(&mut self, data: &[u8]) -> bool {
+        if !actor::is_control(data) {
+            return false;
+        }
+        let Ok(msg) = base::message_proto::Message::parse_from_bytes(data) else {
+            return false;
+        };
+        use base::message_proto::multipath_message::Union;
+        let keep = matches!(
+            super::wire::multipath(&msg).and_then(|m| m.union.as_ref()),
+            Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_))
+        );
+        if keep && self.0.len() < EARLY_CONTROL_CAP {
+            self.0.push(BytesMut::from(data));
+        }
+        keep
+    }
+
+    pub fn take(&mut self) -> Vec<BytesMut> {
+        std::mem::take(&mut self.0)
+    }
 }
 
 /// What the actor needs besides data.
@@ -350,7 +387,7 @@ pub enum MuxEvent {
     /// The peer's sending direction moved: its marker came in.
     InSwitched { to: PathId, kind: PathKind },
     /// The path that carried a direction broke and the direction went to a path that was left.
-    FellBack { dir: Direction, to: PathId },
+    FellBack { dir: Direction, to: PathId, kind: PathKind },
 }
 
 impl MuxEvent {
@@ -388,6 +425,9 @@ pub(super) struct Shared {
     /// `rx_progress` of the path the inbound direction is on.
     pub(super) in_progress: Mutex<Option<PathHandle>>,
     pub(super) path_count: AtomicUsize,
+    /// The paths this side's two directions are on now (ids; 0 for none).
+    pub(super) out_path: AtomicUsize,
+    pub(super) in_path: AtomicUsize,
 }
 
 /// The multi-path side of a session.
@@ -428,6 +468,17 @@ impl SessionMux {
         ev_tx: mpsc::UnboundedSender<MuxEvent>,
         timing: actor::Timing,
     ) -> Self {
+        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing)
+    }
+
+    pub fn new_with(
+        role: Role,
+        kind: PathKind,
+        first: impl PathIo,
+        ev_tx: mpsc::UnboundedSender<MuxEvent>,
+        replay: Vec<BytesMut>,
+        timing: actor::Timing,
+    ) -> Self {
         let (out_tx, out_rx) = mpsc::channel(SESSION_QUEUE);
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound) = mpsc::channel(SESSION_QUEUE);
@@ -439,6 +490,7 @@ impl SessionMux {
             ctl_rx,
             inbound_tx,
             events: ev_tx,
+            replay,
             shared: shared.clone(),
             timing,
         }));
@@ -456,6 +508,14 @@ impl SessionMux {
 
     pub fn path_count(&self) -> usize {
         self.shared.path_count.load(Ordering::Acquire)
+    }
+
+    /// The paths this side sends on and receives on now.
+    pub fn active_paths(&self) -> (PathId, PathId) {
+        (
+            PathId(self.shared.out_path.load(Ordering::Acquire) as u32),
+            PathId(self.shared.in_path.load(Ordering::Acquire) as u32),
+        )
     }
 
     /// Adds a further path; the actor refuses (and closes) one whose id is in use or that does not
@@ -547,7 +607,14 @@ impl SessionIo {
             // out of the enum, with a throwaway in its place that is replaced at once.
             let placeholder = SessionIo::Multipath(SessionMux::closed());
             if let SessionIo::Single(first) = std::mem::replace(self, placeholder) {
-                *self = SessionIo::Multipath(SessionMux::new(init.role, init.initial, first, init.events));
+                *self = SessionIo::Multipath(SessionMux::new_with(
+                    init.role,
+                    init.initial,
+                    first,
+                    init.events,
+                    init.replay,
+                    actor::Timing::default(),
+                ));
             }
         }
         match self {
