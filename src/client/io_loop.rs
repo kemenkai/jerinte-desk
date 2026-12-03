@@ -62,6 +62,7 @@ use hbb_common::{
     },
     Stream,
 };
+use crate::session::mux::SessionIo;
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
 use scrap::CodecFormat;
@@ -236,7 +237,8 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+                let mut peer = SessionIo::from(peer);
                 self.handler
                     .connection_round_state
                     .lock()
@@ -401,7 +403,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             if !self.read_jobs.is_empty() {
-                                if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
+                                if let Err(err) = peer.handle_read_jobs(&mut self.read_jobs).await {
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
                                 }
@@ -566,7 +568,7 @@ impl<T: InvokeUiSession> Remote<T> {
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
     async fn handle_local_clipboard_msg(
         &mut self,
-        peer: &mut Stream,
+        peer: &mut SessionIo,
         msg: Option<clipboard::ClipboardFile>,
     ) {
         match msg {
@@ -739,7 +741,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn send_close_reason(&mut self, peer: &mut Stream, reason: &str) {
+    async fn send_close_reason(&mut self, peer: &mut SessionIo, reason: &str) {
         if self.sent_close_reason {
             return;
         }
@@ -827,23 +829,26 @@ impl<T: InvokeUiSession> Remote<T> {
         });
     }
 
-    async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut Stream) -> bool {
+    async fn handle_msg_from_ui(&mut self, data: Data, peer: &mut SessionIo) -> bool {
         match data {
             Data::Close => {
                 self.send_close_reason(peer, "").await;
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
-                self.handler
-                    .handle_login_from_ui(
-                        os_username,
-                        os_password,
-                        password,
-                        remember,
-                        &mut self.trusted_device,
-                        peer,
-                    )
-                    .await;
+                // Login happens before any bind, so the session is still on the plain stream.
+                if let Some(stream) = peer.single_mut() {
+                    self.handler
+                        .handle_login_from_ui(
+                            os_username,
+                            os_password,
+                            password,
+                            remember,
+                            &mut self.trusted_device,
+                            stream,
+                        )
+                        .await;
+                }
             }
             #[cfg(all(target_os = "windows", not(feature = "flutter")))]
             Data::ToggleClipboardFile => {
@@ -1508,7 +1513,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
+    async fn cancel_transfer_job(&mut self, id: i32, peer: &mut SessionIo) {
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
         file_action.set_cancel(FileTransferCancel {
@@ -1552,7 +1557,7 @@ impl<T: InvokeUiSession> Remote<T> {
         true
     }
 
-    async fn send_toggle_virtual_display_msg(&self, peer: &mut Stream) {
+    async fn send_toggle_virtual_display_msg(&self, peer: &mut SessionIo) {
         if self.handler.is_view_camera() {
             return;
         }
@@ -1578,7 +1583,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     // After a reconnection, takes back the virtual displays this session held (src/vdisplay).
-    async fn send_virtual_displays_again(&self, peer: &mut Stream) {
+    async fn send_virtual_displays_again(&self, peer: &mut SessionIo) {
         if !self.peer_info.virtual_displays || !self.handler.is_default() {
             return;
         }
@@ -1596,7 +1601,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn send_toggle_privacy_mode_msg(&self, peer: &mut Stream) {
+    async fn send_toggle_privacy_mode_msg(&self, peer: &mut SessionIo) {
         if self.handler.is_view_camera() {
             return;
         }
@@ -1670,7 +1675,7 @@ impl<T: InvokeUiSession> Remote<T> {
         &mut self,
         direct: bool,
         real_fps_map: HashMap<usize, i32>,
-        peer: &mut Stream,
+        peer: &mut SessionIo,
     ) {
         self.video_threads.iter_mut().for_each(|(k, v)| {
             let real_fps = real_fps_map.get(k).cloned().unwrap_or_default();
@@ -1821,7 +1826,7 @@ impl<T: InvokeUiSession> Remote<T> {
 
     /// Sends a cumulative video-bytes ACK if due, or arms the trailing-flush deadline.
     /// A failed send does not break the loop; it is retried after the interval.
-    async fn maybe_send_video_bytes_ack(&mut self, peer: &mut Stream) {
+    async fn maybe_send_video_bytes_ack(&mut self, peer: &mut SessionIo) {
         let now = Instant::now();
         match video_bytes_ack_action(
             self.last_video_bytes_ack,
@@ -1851,7 +1856,7 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
+    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut SessionIo) -> bool {
         if let Ok(msg_in) = Message::parse_from_bytes(&data) {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
@@ -1889,17 +1894,20 @@ impl<T: InvokeUiSession> Remote<T> {
                     }
                 }
                 Some(message::Union::Hash(hash)) => {
-                    if !self
-                        .handler
-                        .handle_hash(
-                            &self.handler.password.clone(),
-                            hash,
-                            &mut self.trusted_device,
-                            peer,
-                        )
-                        .await
-                    {
-                        return false;
+                    // The hash is part of the login, answered on the plain stream.
+                    if let Some(stream) = peer.single_mut() {
+                        if !self
+                            .handler
+                            .handle_hash(
+                                &self.handler.password.clone(),
+                                hash,
+                                &mut self.trusted_device,
+                                stream,
+                            )
+                            .await
+                        {
+                            return false;
+                        }
                     }
                 }
                 Some(message::Union::LoginResponse(lr)) => match self
@@ -2645,7 +2653,11 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::TestDelay(t)) => {
-                    self.handler.handle_test_delay(t, peer).await;
+                    // TODO(multipath): `Interface` takes a `Stream`; the echo is not answered
+                    // once the session runs over the mux.
+                    if let Some(stream) = peer.single_mut() {
+                        self.handler.handle_test_delay(t, stream).await;
+                    }
                 }
                 Some(message::Union::AudioFrame(frame)) => {
                     if !self.handler.lc.read().unwrap().disable_audio.v {
@@ -2973,7 +2985,7 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
-    async fn handle_cliprdr_msg(&mut self, clip: base::message_proto::Cliprdr, _peer: &mut Stream) {
+    async fn handle_cliprdr_msg(&mut self, clip: base::message_proto::Cliprdr, _peer: &mut SessionIo) {
         if !self.is_connected {
             log::debug!("Discarding incoming file clipboard message before login");
             return;
@@ -3410,7 +3422,7 @@ mod tests {
 
     /// A round's `Remote` over a loopback pair, before any login: what it sends to `peer`
     /// arrives at `far`.
-    async fn remote_and_peer() -> (Remote<FlutterHandler>, Stream, Stream) {
+    async fn remote_and_peer() -> (Remote<FlutterHandler>, SessionIo, Stream) {
         let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false)
             .await
             .unwrap();
@@ -3423,7 +3435,7 @@ mod tests {
         let far = Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, far_addr));
         let (sender, receiver) = mpsc::unbounded_channel::<Data>();
         let remote = Remote::new(Session::<FlutterHandler>::default(), receiver, sender);
-        (remote, peer.unwrap(), far)
+        (remote, SessionIo::from(peer.unwrap()), far)
     }
 
     async fn arrives(far: &mut Stream) -> bool {
