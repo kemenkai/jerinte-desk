@@ -157,11 +157,15 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 const Icon(Icons.perm_identity),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    '${translate("ID")}: ${gFFI.serverModel.serverId.text}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleMedium,
+                  // Rebuilt as fetchID() fills the controller, not only when the page rebuilds.
+                  child: ValueListenableBuilder<TextEditingValue>(
+                    valueListenable: gFFI.serverModel.serverId,
+                    builder: (context, id, _) => Text(
+                      '${translate("ID")}: ${id.text}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
                   ),
                 ),
                 const SizedBox(width: 16),
