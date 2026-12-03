@@ -179,6 +179,16 @@ async fn unauthorized_evicted(unauthorized: &Option<UnauthorizedID>) {
     }
 }
 
+/// The next path that joined the session; never when it has no bind.
+async fn next_attached(
+    rx: &mut Option<mpsc::UnboundedReceiver<crate::session::registry::AttachedPath>>,
+) -> Option<crate::session::registry::AttachedPath> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// The next frame: the one read ahead, if still there, else the stream's.
 async fn next_or_prefetched(
     stream: &mut SessionIo,
@@ -438,6 +448,8 @@ pub struct Connection {
     /// Set once the client bound this session to multipath; dropping it (with the connection)
     /// unregisters the session. The registry keeps the proof key only, never the secret.
     multipath: Option<crate::session::registry::Registration>,
+    /// Paths that joined the session after its bind; see `session::registry`.
+    attach_rx: Option<mpsc::UnboundedReceiver<crate::session::registry::AttachedPath>>,
     /// The first frame, already read by `create_tcp_connection` to tell a login from an attach;
     /// handled before anything else is read from the stream.
     prefetched: Option<bytes::BytesMut>,
@@ -990,6 +1002,7 @@ impl Connection {
             controlled_context,
             lr: Default::default(),
             multipath: None,
+            attach_rx: None,
             prefetched,
             login_scope: None,
             peer_argb: 0u32,
@@ -1407,6 +1420,12 @@ impl Connection {
                         _ => {}
                     }
                 },
+                Some(path) = next_attached(&mut conn.attach_rx) => {
+                    // A further path of this session: it joins the mux, no second connection.
+                    if conn.stream.add_path(path.id, path.stream) {
+                        log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
+                    }
+                }
                 res = next_or_prefetched(&mut conn.stream, &mut conn.prefetched) => {
                     if let Some(res) = res {
                         match res {
@@ -3318,7 +3337,7 @@ impl Connection {
     /// Multipath control messages on an established connection. Only the bind is taken here;
     /// attach messages arrive as the first frame of a new connection, never on this one.
     async fn on_multipath(&mut self, mp: base::message_proto::MultipathMessage) {
-        use crate::session::{bind, negotiate, registry};
+        use crate::session::{bind, negotiate, path::PathKind, registry};
         use base::message_proto::multipath_message::Union;
         let Some(Union::Bind(b)) = mp.union else {
             hbb_common::throttled_log!(
@@ -3340,22 +3359,25 @@ impl Connection {
         )
         .and_then(|bound| {
             let version = bound.version;
+            let initial = if self.relayed { PathKind::Relay } else { PathKind::Tcp };
             registry::global()
                 .register(
                     bound,
                     self.lr.my_id.clone(),
                     self.inner.id(),
                     bind::MAX_PATHS,
+                    initial,
                     Default::default(),
                 )
-                .map(|reg| (reg, version))
+                .map(|(reg, rx)| (reg, rx, version))
                 .map_err(|_| bind::BindError::SessionIdInUse)
         });
         let ack = bind::server_ack(&b, outcome.is_ok());
         match outcome {
-            Ok((reg, version)) => {
+            Ok((reg, rx, version)) => {
                 log::info!("[CONN-MP] bound, version {version}");
                 self.multipath = Some(reg);
+                self.attach_rx = Some(rx);
             }
             Err(e) => log::warn!("[CONN-MP] bind refused: {e:?}"),
         }
@@ -7894,13 +7916,13 @@ fn ip_whitelist_entries(option: &str) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
     #[allow(unused)]
     use super::*;
 
     // The registry is process-global and the harness runs tests in parallel threads, so every
     // test that admits connections holds this first; a poisoned lock is still a lock.
-    static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static UNAUTHORIZED_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()

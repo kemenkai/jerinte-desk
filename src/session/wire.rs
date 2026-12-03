@@ -124,7 +124,7 @@ pub fn refusal(e: AttachError) -> MpRefusal {
         }
         AttachError::ChallengeExpired => MpRefusal::MpRefusalExpired,
         AttachError::NonceReplayed => MpRefusal::MpRefusalReplay,
-        AttachError::TooManyOutstanding => MpRefusal::MpRefusalLimit,
+        AttachError::TooManyOutstanding | AttachError::PathLimit => MpRefusal::MpRefusalLimit,
         AttachError::RateLimited | AttachError::Locked => MpRefusal::MpRefusalRateLimited,
     }
 }

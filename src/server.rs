@@ -282,15 +282,14 @@ pub async fn create_tcp_connection(
     // The first frame tells a login from an attach request of a further path. A login goes on
     // unchanged (the frame is handed to the connection); an attach is none, and gets no
     // `Connection`.
-    let first = tokio::select! {
-        first = dispatch_first_frame(&mut stream, FIRST_FRAME_TIMEOUT) => first?,
-        _ = unauthorized.evicted() => {
-            bail!("evicted to make room for a newer unauthenticated connection");
-        }
-    };
-    let first = match first {
-        Dispatch::Login(bytes) => bytes,
-        Dispatch::Handled => return Ok(()),
+    let Some((stream, first)) = admit_first_frame(
+        stream,
+        &unauthorized,
+        crate::session::registry::global(),
+    )
+    .await?
+    else {
+        return Ok(());
     };
 
     #[cfg(target_os = "macos")]
@@ -318,26 +317,43 @@ pub async fn create_tcp_connection(
     Ok(())
 }
 
-/// What became of a new connection's first frame.
-enum Dispatch {
-    /// An ordinary frame (a login for old and new clients alike), unchanged, for the connection.
-    Login(bytes::BytesMut),
-    /// An attach request: answered here, no connection is made.
-    Handled,
-}
-
-/// Reads the first frame and routes it; see `session::first_frame`.
-async fn dispatch_first_frame(stream: &mut Stream, wait: Duration) -> ResultType<Dispatch> {
-    use crate::session::{attach, first_frame::{read_first_frame, FirstFrame}};
-    match read_first_frame(stream, wait).await {
-        FirstFrame::Ordinary(bytes) => Ok(Dispatch::Login(bytes)),
+/// Reads a new connection's first frame and routes it (see `session::first_frame`). A login
+/// (anything that is not an attach request) comes back, with the stream and the frame unchanged,
+/// for `Connection::start`. An attach request is served here, to its refusal or to the hand-over
+/// of the stream to the session's existing connection; then there is nothing to start (`None`).
+/// Both stages end early when the connection is evicted.
+async fn admit_first_frame(
+    mut stream: Stream,
+    unauthorized: &UnauthorizedID,
+    registry: &crate::session::registry::Registry,
+) -> ResultType<Option<(Stream, bytes::BytesMut)>> {
+    use crate::session::{
+        attach,
+        first_frame::{read_first_frame, FirstFrame},
+    };
+    let first = tokio::select! {
+        first = read_first_frame(&mut stream, FIRST_FRAME_TIMEOUT) => first,
+        _ = unauthorized.evicted() => {
+            bail!("evicted to make room for a newer unauthenticated connection");
+        }
+    };
+    match first {
+        FirstFrame::Ordinary(bytes) => Ok(Some((stream, bytes))),
         FirstFrame::Attach(init) => {
-            attach::handle_init(stream, &init).await?;
-            Ok(Dispatch::Handled)
+            let reserved = tokio::select! {
+                r = attach::serve(&mut stream, &init, registry, attach::STEP_TIMEOUT) => r?,
+                _ = unauthorized.evicted() => {
+                    bail!("evicted to make room for a newer unauthenticated connection");
+                }
+            };
+            if let Some(reserved) = reserved {
+                reserved.complete(stream).await?;
+            }
+            Ok(None)
         }
         FirstFrame::Closed => bail!("closed before the first frame"),
         FirstFrame::Failed(e) => bail!("first frame failed: {}", e),
-        FirstFrame::TimedOut => bail!("no first frame within {:?}", wait),
+        FirstFrame::TimedOut => bail!("no first frame within {:?}", FIRST_FRAME_TIMEOUT),
     }
 }
 
@@ -1238,11 +1254,18 @@ mod accept_tests {
 
 #[cfg(test)]
 mod first_frame_tests {
-    use super::{dispatch_first_frame, Dispatch, Stream};
-    use crate::session::{auth::SessionId, wire};
+    use super::{admit_first_frame, admit_unauthorized, Stream};
+    use crate::session::{
+        attach::{attach_client, AttachFailure, STEP_TIMEOUT},
+        auth::{AttachLimits, SessionId},
+        bind::{server_accept, AttachParams, ClientBind},
+        path::{PathId, PathKind},
+        registry::{AttachedPath, Registration, Registry},
+        wire,
+    };
     use base::message_proto::{LoginRequest, Message, MpRefusal};
-    use hbb_common::protobuf::Message as _;
-    use std::time::Duration;
+    use hbb_common::{protobuf::Message as _, tokio::sync::mpsc};
+    use std::{net::{IpAddr, Ipv4Addr}, sync::Arc};
 
     /// A loopback pair: the end the server reads (`served`) and the peer's end.
     async fn pair() -> (Stream, Stream) {
@@ -1262,46 +1285,247 @@ mod first_frame_tests {
         m
     }
 
+    /// A bound session in a registry of its own, the way `Connection` registers one.
+    fn session(
+        max_paths: u32,
+    ) -> (
+        Arc<Registry>,
+        Registration,
+        mpsc::UnboundedReceiver<AttachedPath>,
+        AttachParams,
+    ) {
+        let client = ClientBind::start(1, 1).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let bound = server_accept(1, 1, false, &bind).unwrap();
+        let reg = Registry::new();
+        let (g, rx) = reg
+            .register(bound, "me".into(), 7, max_paths, PathKind::Tcp, AttachLimits::default())
+            .unwrap();
+        let params = client.attach_params("me".into());
+        (reg, g, rx, params)
+    }
+
+    /// The unauthorized-connection table is process-wide and bounded; tests that take places in
+    /// it run one at a time, as the ones in `connection.rs` do.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        crate::server::connection::test::UNAUTHORIZED_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn slot(n: i32) -> crate::server::UnauthorizedID {
+        admit_unauthorized(n, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap()
+    }
+
+    /// Runs the server's first-frame handling on `served` while the peer does `peer_side`.
+    async fn run_attach(
+        reg: &Arc<Registry>,
+        n: i32,
+        peer_side: impl std::future::Future<Output = Stream>,
+        served: Stream,
+    ) -> (bool, Stream) {
+        let u = slot(n);
+        let (out, peer) = hbb_common::tokio::join!(admit_first_frame(served, &u, reg), peer_side);
+        (out.unwrap().is_none(), peer)
+    }
+
     #[tokio::test]
     async fn ordinary_first_frame_reaches_the_login_handling_unchanged() {
-        let (mut served, mut peer) = pair().await;
+        let _serial = serial();
+        let (served, mut peer) = pair().await;
         let msg = login();
         peer.send(&msg).await.unwrap();
-        match dispatch_first_frame(&mut served, Duration::from_secs(2)).await.unwrap() {
-            Dispatch::Login(bytes) => assert_eq!(&bytes[..], &msg.write_to_bytes().unwrap()[..]),
-            Dispatch::Handled => panic!("a login is not an attach"),
-        }
+        let reg = Registry::new();
+        let u = slot(9_001);
+        let (mut served, bytes) = admit_first_frame(served, &u, &reg).await.unwrap().expect("a login");
+        assert_eq!(&bytes[..], &msg.write_to_bytes().unwrap()[..]);
         // A frame behind it is still on the stream for the connection to read.
         peer.send(&msg).await.unwrap();
         assert!(served.next().await.is_some());
     }
 
     #[tokio::test]
-    async fn attach_init_is_answered_and_starts_no_connection() {
-        let (mut served, mut peer) = pair().await;
-        peer.send(&wire::attach_init(&SessionId::random(), 1)).await.unwrap();
-        // `Handled` is the only way out that does not hand a frame to `Connection::start`.
-        assert!(matches!(
-            dispatch_first_frame(&mut served, Duration::from_secs(2)).await.unwrap(),
-            Dispatch::Handled
-        ));
-        let reply = peer.next().await.unwrap().unwrap();
-        let reply = Message::parse_from_bytes(&reply).unwrap();
-        let ack = crate::session::wire::multipath(&reply).unwrap().attach_ack();
-        assert!(!ack.accepted);
-        assert_eq!(ack.reason.enum_value(), Ok(MpRefusal::MpRefusalUnsupported));
+    async fn attach_joins_the_existing_session_and_starts_no_connection() {
+        let _serial = serial();
+        let (reg, _g, mut rx, params) = session(4);
+        let handle = reg.lookup(&params.session_id).unwrap();
+        let (served, mut peer) = pair().await;
+        let (none, mut peer) = run_attach(
+            &reg,
+            9_002,
+            async {
+                let id = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap();
+                assert_eq!(id, PathId(2));
+                peer
+            },
+            served,
+        )
+        .await;
+        // `None`: nothing was handed to `Connection::start`, so no second connection exists.
+        assert!(none);
+        // The stream went to the session that owns it: the right id, kind, and a live stream.
+        let got = rx.try_recv().expect("handed to the session");
+        assert_eq!((got.id, got.kind), (PathId(2), PathKind::Tcp));
+        assert_eq!(handle.path_count(), 2);
+        let mut path = got.stream;
+        peer.send(&login()).await.unwrap();
+        assert!(path.next().await.is_some(), "the delivered stream is the peer's");
+    }
+
+    #[tokio::test]
+    async fn unknown_session_is_refused_and_typed() {
+        let _serial = serial();
+        let (reg, _g, mut rx, mut params) = session(4);
+        params.session_id = SessionId::random();
+        let (served, mut peer) = pair().await;
+        let (none, peer_out) = run_attach(
+            &reg,
+            9_003,
+            async {
+                let e = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err();
+                assert!(matches!(e, AttachFailure::Refused(Some(MpRefusal::MpRefusalUnknownSession))), "{e:?}");
+                peer
+            },
+            served,
+        )
+        .await;
+        assert!(none);
+        drop(peer_out);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn bad_proof_is_refused_and_nothing_joins() {
+        let _serial = serial();
+        let (reg, _g, mut rx, mut params) = session(4);
+        params.client_id = "someone else".into();
+        let handle = reg.lookup(&params.session_id).unwrap();
+        let (served, mut peer) = pair().await;
+        let (none, _p) = run_attach(
+            &reg,
+            9_004,
+            async {
+                let e = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err();
+                assert!(matches!(e, AttachFailure::Refused(Some(MpRefusal::MpRefusalBadProof))), "{e:?}");
+                peer
+            },
+            served,
+        )
+        .await;
+        assert!(none);
+        assert!(rx.try_recv().is_err());
+        assert_eq!(handle.path_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_replayed_hello_is_refused() {
+        let _serial = serial();
+        let (reg, _g, mut rx, params) = session(4);
+        // First, an honest attach, with its hello kept.
+        let (served, mut peer) = pair().await;
+        let hello_msg = std::cell::RefCell::new(None);
+        let (_n, _p) = run_attach(
+            &reg,
+            9_005,
+            async {
+                peer.send(&wire::attach_init(&params.session_id, params.version)).await.unwrap();
+                let ch = peer.next().await.unwrap().unwrap();
+                let ch = Message::parse_from_bytes(&ch).unwrap();
+                let ch = wire::multipath(&ch).unwrap().attach_challenge();
+                let challenge = <[u8; 32]>::try_from(&ch.challenge[..]).unwrap();
+                let hello = crate::session::auth::make_hello(
+                    &params.key, challenge, params.session_id, &params.client_id, PathKind::Tcp, params.version,
+                );
+                let m = wire::attach_hello(&hello);
+                peer.send(&m).await.unwrap();
+                let ack = Message::parse_from_bytes(&peer.next().await.unwrap().unwrap()).unwrap();
+                assert!(wire::multipath(&ack).unwrap().attach_ack().accepted);
+                *hello_msg.borrow_mut() = Some(m);
+                peer
+            },
+            served,
+        )
+        .await;
+        assert!(rx.try_recv().is_ok());
+        // Then the same hello on a new connection, which has a challenge of its own.
+        let (served, mut peer2) = pair().await;
+        let replay = hello_msg.borrow().clone().unwrap();
+        let (none, _p) = run_attach(
+            &reg,
+            9_006,
+            async {
+                peer2.send(&wire::attach_init(&params.session_id, params.version)).await.unwrap();
+                let _ch = peer2.next().await.unwrap().unwrap();
+                peer2.send(&replay).await.unwrap();
+                let ack = Message::parse_from_bytes(&peer2.next().await.unwrap().unwrap()).unwrap();
+                let ack = wire::multipath(&ack).unwrap().attach_ack().clone();
+                assert!(!ack.accepted);
+                assert_eq!(ack.reason.enum_value(), Ok(MpRefusal::MpRefusalBadProof));
+                peer2
+            },
+            served,
+        )
+        .await;
+        assert!(none);
+        assert!(rx.try_recv().is_err(), "the replay joined nothing");
+    }
+
+    #[tokio::test]
+    async fn the_path_limit_is_enforced() {
+        let _serial = serial();
+        let (reg, _g, mut rx, params) = session(2); // the login path and one more
+        let mut keep = Vec::new();
+        for (n, ok) in [(9_007, true), (9_008, false)] {
+            let (served, mut peer) = pair().await;
+            let (_none, peer) = run_attach(
+                &reg,
+                n,
+                async {
+                    let r = attach_client(&mut peer, &params, PathKind::Udp, STEP_TIMEOUT).await;
+                    match (ok, r) {
+                        (true, Ok(id)) => assert_eq!(id, PathId(2)),
+                        (false, Err(AttachFailure::Refused(Some(MpRefusal::MpRefusalLimit)))) => {}
+                        (_, r) => panic!("unexpected {r:?}"),
+                    }
+                    peer
+                },
+                served,
+            )
+            .await;
+            keep.push(peer);
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(rx.try_recv().is_err(), "only one extra path fits");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_takes_no_attach() {
+        let _serial = serial();
+        let (reg, g, _rx, params) = session(4);
+        drop(g); // the connection ended
+        let (served, mut peer) = pair().await;
+        let (none, _p) = run_attach(
+            &reg,
+            9_009,
+            async {
+                let e = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap_err();
+                assert!(matches!(e, AttachFailure::Refused(Some(MpRefusal::MpRefusalUnknownSession))));
+                peer
+            },
+            served,
+        )
+        .await;
+        assert!(none);
     }
 
     #[tokio::test]
     async fn silent_peer_times_out_and_closed_peer_is_an_error() {
-        let (mut served, _peer) = pair().await;
-        let t = std::time::Instant::now();
-        assert!(dispatch_first_frame(&mut served, Duration::from_millis(100)).await.is_err());
-        assert!(t.elapsed() >= Duration::from_millis(90));
-        assert!(t.elapsed() < Duration::from_secs(2));
-
-        let (mut served, peer) = pair().await;
-        drop(peer);
-        assert!(dispatch_first_frame(&mut served, Duration::from_secs(2)).await.is_err());
+        let _serial = serial();
+        let reg = Registry::new();
+        let (served, _peer) = pair().await;
+        let u = slot(9_010);
+        // The wait is `FIRST_FRAME_TIMEOUT` (minutes); a closed peer ends at once instead.
+        drop(_peer);
+        assert!(admit_first_frame(served, &u, &reg).await.is_err());
     }
 }

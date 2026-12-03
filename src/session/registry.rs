@@ -18,12 +18,22 @@ use std::{
     time::Instant,
 };
 
+use hbb_common::{tokio::sync::mpsc, Stream};
+
 use super::{
-    auth::{
-        AttachError, AttachHello, AttachLimits, AttachVerifier, Challenge, SessionId,
-    },
+    auth::{AttachError, AttachHello, AttachLimits, AttachVerifier, Challenge, SessionId},
     bind::ServerBind,
+    mux::INITIAL_PATH,
+    path::{PathId, PathKind},
+    state::SessionCore,
 };
+
+/// A path that passed the attach checks, on its way to the `Connection` that owns the session.
+pub struct AttachedPath {
+    pub id: PathId,
+    pub kind: PathKind,
+    pub stream: Stream,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RegisterError {
@@ -37,8 +47,12 @@ pub struct AttachHandle {
     session_id: SessionId,
     conn_id: i32,
     max_paths: u32,
+    version: u32,
     closing: AtomicBool,
     verifier: Mutex<AttachVerifier>,
+    /// The session's path table: ids and the limit are decided here.
+    core: Mutex<SessionCore>,
+    to_connection: mpsc::UnboundedSender<AttachedPath>,
 }
 
 impl AttachHandle {
@@ -53,6 +67,40 @@ impl AttachHandle {
 
     pub fn max_paths(&self) -> u32 {
         self.max_paths
+    }
+
+    /// The version the session was bound at.
+    pub fn version(&self) -> u32 {
+        self.version
+    }
+
+    /// Takes a place for a verified path of `kind`: its id, within the session's path limit.
+    pub fn reserve(&self, kind: PathKind) -> Result<PathId, AttachError> {
+        self.live()?;
+        self.core.lock().unwrap().attach_new(kind).map_err(|_| AttachError::PathLimit)
+    }
+
+    /// Gives a reserved path's stream to the connection. Gives it back (as `Err`) when the
+    /// connection is gone, with the place released.
+    pub fn deliver(&self, id: PathId, kind: PathKind, stream: Stream) -> Result<(), Stream> {
+        let mut core = self.core.lock().unwrap();
+        let _ = core.mark_warm(id);
+        match self.to_connection.send(AttachedPath { id, kind, stream }) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = core.remove_path(id);
+                Err(e.0.stream)
+            }
+        }
+    }
+
+    /// Gives a reserved place back (the attach did not complete).
+    pub fn release(&self, id: PathId) {
+        let _ = self.core.lock().unwrap().remove_path(id);
+    }
+
+    pub fn path_count(&self) -> usize {
+        self.core.lock().unwrap().path_count()
     }
 
     pub fn is_closing(&self) -> bool {
@@ -96,20 +144,27 @@ impl Registry {
         Arc::new(Self::default())
     }
 
-    /// Registers a bound session. Dropping the returned value unregisters it.
+    /// Registers a bound session whose login path is of `initial_kind`. Dropping the returned
+    /// `Registration` unregisters it; the receiver yields the paths attached later.
     pub fn register(
         self: &Arc<Self>,
         bound: ServerBind,
         client_id: String,
         conn_id: i32,
         max_paths: u32,
+        initial_kind: PathKind,
         limits: AttachLimits,
-    ) -> Result<Registration, RegisterError> {
+    ) -> Result<(Registration, mpsc::UnboundedReceiver<AttachedPath>), RegisterError> {
         let session_id = bound.session_id;
+        let mut core = SessionCore::new(session_id, client_id.clone(), max_paths as usize);
+        // Cannot fail on a new core.
+        let _ = core.attach_initial(INITIAL_PATH, initial_kind);
+        let (to_connection, rx) = mpsc::unbounded_channel();
         let handle = Arc::new(AttachHandle {
             session_id,
             conn_id,
             max_paths,
+            version: bound.version,
             closing: AtomicBool::new(false),
             verifier: Mutex::new(AttachVerifier::new(
                 session_id,
@@ -118,13 +173,15 @@ impl Registry {
                 bound.version,
                 limits,
             )),
+            core: Mutex::new(core),
+            to_connection,
         });
         let mut map = self.sessions.lock().unwrap();
         if map.contains_key(&session_id) {
             return Err(RegisterError::IdInUse);
         }
         map.insert(session_id, handle.clone());
-        Ok(Registration { registry: self.clone(), handle })
+        Ok((Registration { registry: self.clone(), handle }, rx))
     }
 
     /// The live session with this id; `None` (UnknownSession) when there is none or it is closing.
@@ -182,8 +239,11 @@ mod tests {
         (c, s)
     }
 
-    fn reg(r: &Arc<Registry>, s: ServerBind) -> Result<Registration, RegisterError> {
-        r.register(s, "peer".into(), 7, 4, AttachLimits::default())
+    fn reg(
+        r: &Arc<Registry>,
+        s: ServerBind,
+    ) -> Result<(Registration, mpsc::UnboundedReceiver<AttachedPath>), RegisterError> {
+        r.register(s, "peer".into(), 7, 4, PathKind::Tcp, AttachLimits::default())
     }
 
     #[test]
@@ -192,7 +252,7 @@ mod tests {
         let (_c, s) = bound();
         let id = s.session_id;
         assert!(r.lookup(&id).is_none(), "unknown before registering");
-        let g = reg(&r, s).unwrap();
+        let (g, _rx) = reg(&r, s).unwrap();
         assert_eq!(r.len(), 1);
         let h = r.lookup(&id).expect("registered");
         assert_eq!(h.conn_id(), 7);
@@ -207,7 +267,7 @@ mod tests {
     fn handle_taken_before_close_refuses_to_work() {
         let r = Registry::new();
         let (c, s) = bound();
-        let g = reg(&r, s).unwrap();
+        let (g, _rx) = reg(&r, s).unwrap();
         let h = r.lookup(&c.session_id).unwrap();
         let now = Instant::now();
         assert!(h.issue_challenge(now).is_ok());
@@ -222,7 +282,7 @@ mod tests {
     fn attach_proof_round_trips_through_the_handle() {
         let r = Registry::new();
         let (c, s) = bound();
-        let _g = reg(&r, s).unwrap();
+        let (_g, _rx) = reg(&r, s).unwrap();
         let h = r.lookup(&c.session_id).unwrap();
         let now = Instant::now();
         let ch = h.issue_challenge(now).unwrap();
@@ -238,11 +298,11 @@ mod tests {
         let (_c, s) = bound();
         let s2 = s.clone();
         let s3 = s.clone();
-        let g = reg(&r, s).unwrap();
+        let (g, _rx) = reg(&r, s).unwrap();
         assert_eq!(reg(&r, s2).err(), Some(RegisterError::IdInUse));
         assert_eq!(r.len(), 1, "the refused one did not disturb the live entry");
         drop(g);
-        let g2 = reg(&r, s3).unwrap();
+        let (g2, _rx2) = reg(&r, s3).unwrap();
         assert_eq!(r.len(), 1);
         drop(g2);
         assert_eq!(r.len(), 0);
@@ -252,7 +312,7 @@ mod tests {
     fn wrong_secret_does_not_verify() {
         let r = Registry::new();
         let (c, s) = bound();
-        let _g = reg(&r, s).unwrap();
+        let (_g, _rx) = reg(&r, s).unwrap();
         let h = r.lookup(&c.session_id).unwrap();
         let now = Instant::now();
         let ch = h.issue_challenge(now).unwrap();

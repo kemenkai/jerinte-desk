@@ -2,21 +2,24 @@
 //!
 //! Client: `attach_client` runs on a leg's stream that has done the transport's own secure
 //! handshake already, proves the session secret and gets a path id; no login is made.
-//! Server: see the bottom of this file.
+//! Server: `serve` checks an attach that opened a connection and `Reserved::complete` hands the
+//! stream to the session's existing `Connection`.
 
-use std::time::Duration;
+use std::{sync::Arc, time::{Duration, Instant}};
 
 use base::message_proto::{multipath_message::Union, Message, MpRefusal};
+use base::message_proto::MpAttachInit;
 use hbb_common::{
-    bytes::Bytes, futures::future::BoxFuture, log, protobuf::Message as _, tokio, ResultType,
-    Stream,
+    anyhow::bail, bytes::Bytes, futures::future::BoxFuture, log, protobuf::Message as _, tokio,
+    ResultType, Stream,
 };
 
 use super::{
-    auth::{make_hello, CHALLENGE_LEN},
+    auth::{make_hello, AttachError, SessionId, CHALLENGE_LEN},
     bind::AttachParams,
     mux::PathIo,
     path::{PathId, PathKind},
+    registry::{AttachHandle, Registry},
     wire,
 };
 use crate::kcp_stream::KcpStream;
@@ -124,14 +127,82 @@ pub async fn attach_client(
     }
 }
 
-/// Stub of the controlled side until the server attach task: every attach is refused.
-pub async fn handle_init(
+/// A verified attach that has its place in the session: what is left is the ack and the hand-over.
+pub struct Reserved {
+    handle: Arc<AttachHandle>,
+    pub id: PathId,
+    pub kind: PathKind,
+}
+
+/// Why nothing is handed over: the peer was told ('refused') or the connection broke.
+async fn refuse(io: &mut impl PathIo, e: AttachError) -> ResultType<Option<Reserved>> {
+    log::info!("[CONN-MP] attach refused: {e:?}");
+    io.send_message(Bytes::from(wire::attach_refused(e).write_to_bytes()?)).await?;
+    Ok(None)
+}
+
+/// The controlled side's handling of an `MpAttachInit` that opened a connection: finds the
+/// session, challenges, checks the proof and the path limit. Every refusal is answered with its
+/// type and gives `Ok(None)`; no `Connection` is involved. `wait` bounds the hello.
+pub async fn serve(
     io: &mut impl PathIo,
-    init: &base::message_proto::MpAttachInit,
-) -> ResultType<()> {
-    log::info!("[CONN-MP] attach request refused (version {}): not supported yet", init.version);
-    let nack = wire::attach_refused(super::auth::AttachError::UnsupportedVersion);
-    io.send_message(Bytes::from(nack.write_to_bytes()?)).await
+    init: &MpAttachInit,
+    registry: &Registry,
+    wait: Duration,
+) -> ResultType<Option<Reserved>> {
+    let Some(session) = SessionId::from_slice(&init.session_id).and_then(|id| registry.lookup(&id))
+    else {
+        return refuse(io, AttachError::SessionMismatch).await;
+    };
+    if init.version != session.version() {
+        return refuse(io, AttachError::UnsupportedVersion).await;
+    }
+    let challenge = match session.issue_challenge(Instant::now()) {
+        Ok(c) => c,
+        Err(e) => return refuse(io, e).await,
+    };
+    io.send_message(Bytes::from(wire::attach_challenge(&challenge).write_to_bytes()?)).await?;
+    let hello = match read_mp(io, wait).await {
+        Ok(mp) => match mp.union {
+            Some(Union::AttachHello(h)) => wire::decode_hello(&h),
+            _ => None,
+        },
+        Err(AttachFailure::Unexpected) => None,
+        Err(e) => bail!("attach: no hello ({e:?})"),
+    };
+    let Some(hello) = hello else {
+        return refuse(io, AttachError::BadProof).await;
+    };
+    if let Err(e) = session.verify(Instant::now(), &hello) {
+        return refuse(io, e).await;
+    }
+    // The proof binds the kind; a path of the relay kind is not one that may be attached.
+    if hello.path_kind == PathKind::Relay {
+        return refuse(io, AttachError::UnsupportedVersion).await;
+    }
+    match session.reserve(hello.path_kind) {
+        Ok(id) => Ok(Some(Reserved { handle: session, id, kind: hello.path_kind })),
+        Err(e) => refuse(io, e).await,
+    }
+}
+
+impl Reserved {
+    /// Tells the peer the path is in and gives the stream to the session's connection. There is
+    /// no second connection, no login, no prompt: the path joins the session that is there.
+    pub async fn complete(self, mut stream: Stream) -> ResultType<()> {
+        // The ack first, so it is the first thing on the path.
+        if let Err(e) = stream.send(&wire::attach_accepted(self.id)).await {
+            self.handle.release(self.id);
+            return Err(e);
+        }
+        // Admitted: no longer an unauthenticated peer, so the packet limit goes back up.
+        stream.set_max_packet_length(usize::MAX);
+        if self.handle.deliver(self.id, self.kind, stream).is_err() {
+            bail!("the session ended before the path could join it");
+        }
+        log::info!("[CONN-MP] path {} ({:?}) attached", self.id.0, self.kind);
+        Ok(())
+    }
 }
 
 #[cfg(test)]

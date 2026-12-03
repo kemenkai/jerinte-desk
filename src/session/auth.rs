@@ -214,6 +214,8 @@ pub enum AttachError {
     Locked,
     /// Too many challenges handed out and not yet answered.
     TooManyOutstanding,
+    /// The session has all the paths it allows.
+    PathLimit,
 }
 
 impl fmt::Display for AttachError {
