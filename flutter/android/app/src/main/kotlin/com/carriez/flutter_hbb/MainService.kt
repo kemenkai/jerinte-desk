@@ -47,7 +47,6 @@ import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
 
-const val DEFAULT_NOTIFY_TITLE = "RustDesk"
 const val DEFAULT_NOTIFY_TEXT = "Service is running"
 const val DEFAULT_NOTIFY_ID = 1
 const val NOTIFY_ID_OFFSET = 100
@@ -212,6 +211,7 @@ class MainService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var captureRestartPending = false
     private var captureRestartInVoiceCall = false
+    private var mediaProjectionRequestPending = false
     private val mediaProjectionResultReceiver =
         object : ResultReceiver(Handler(Looper.getMainLooper())) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
@@ -235,6 +235,8 @@ class MainService : Service() {
     private lateinit var notificationManager: NotificationManager
     private lateinit var notificationChannel: String
     private lateinit var notificationBuilder: NotificationCompat.Builder
+    private val appLabel: String
+        get() = applicationInfo.loadLabel(packageManager).toString()
 
     override fun onCreate() {
         super.onCreate()
@@ -358,7 +360,7 @@ class MainService : Service() {
                 replaceMediaProjection(mediaProjectionManager, it)
             } ?: let {
                 Log.d(logTag, "getParcelableExtra intent null, invoke requestMediaProjection")
-                requestMediaProjection()
+                requestMediaProjection(true)
             }
         }
         return START_NOT_STICKY // don't use sticky (auto restart), the new service (from auto restart) will lose control
@@ -370,6 +372,10 @@ class MainService : Service() {
     }
 
     private fun requestMediaProjection(recovery: Boolean = false) {
+        if (mediaProjectionRequestPending) {
+            return
+        }
+        mediaProjectionRequestPending = true
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
@@ -382,6 +388,7 @@ class MainService : Service() {
 
     @Synchronized
     private fun cancelMediaProjectionRecovery() {
+        mediaProjectionRequestPending = false
         captureRestartPending = false
         captureRestartInVoiceCall = false
     }
@@ -436,8 +443,16 @@ class MainService : Service() {
             return
         }
         Log.d(logTag, "MediaProjection stopped")
+        val restartCapture = isStart || captureRestartPending
+        val restartInVoiceCall = if (isStart) {
+            audioRecordHandle.isVoiceCallActive()
+        } else {
+            captureRestartInVoiceCall
+        }
         setMediaProjectionForegroundService(false)
         stopCapture()
+        captureRestartPending = restartCapture
+        captureRestartInVoiceCall = restartInVoiceCall
         virtualDisplay?.release()
         virtualDisplay = null
         mediaProjection = null
@@ -478,6 +493,7 @@ class MainService : Service() {
             }
             return
         }
+        mediaProjectionRequestPending = false
         if (wasCapturing) {
             stopCapture()
         }
@@ -576,6 +592,9 @@ class MainService : Service() {
         }
         if (mediaProjection == null) {
             Log.w(logTag, "startCapture fail,mediaProjection is null")
+            captureRestartPending = true
+            captureRestartInVoiceCall = inVoiceCall
+            requestMediaProjection(true)
             return false
         }
         captureRestartInVoiceCall = inVoiceCall
@@ -853,7 +872,7 @@ class MainService : Service() {
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle(DEFAULT_NOTIFY_TITLE)
+            .setContentTitle(appLabel)
             .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
@@ -990,7 +1009,7 @@ class MainService : Service() {
     }
 
     private fun setTextNotification(_title: String?, _text: String?) {
-        val title = _title ?: DEFAULT_NOTIFY_TITLE
+        val title = _title ?: appLabel
         val text = _text ?: translate(DEFAULT_NOTIFY_TEXT)
         val notification = notificationBuilder
             .clearActions()
