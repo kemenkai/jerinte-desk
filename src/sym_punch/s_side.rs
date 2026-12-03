@@ -379,7 +379,7 @@ async fn on_event(
         ReceiveEvent::Datagram { index, data, from } => (index, data, from),
         ReceiveEvent::Error(error) => return Err(error),
     };
-    if from.ip().to_canonical() != peer.ip().to_canonical() {
+    if super::canonical_ip(from.ip()) != super::canonical_ip(peer.ip()) {
         return Ok(None);
     }
     match Packet::decode(&data) {

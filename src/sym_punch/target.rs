@@ -458,7 +458,7 @@ pub async fn learn_peer(
     loop {
         match tokio::time::timeout_at(end, socket.recv_from(&mut buf)).await {
             Ok(Ok((n, from)))
-                if from.ip().to_canonical() == ip.to_canonical()
+                if super::canonical_ip(from.ip()) == super::canonical_ip(ip)
                     && crate::common::punch_ack_for(&buf[..n]).is_some() =>
             {
                 // the probe is answered here, not left to the handshake that follows

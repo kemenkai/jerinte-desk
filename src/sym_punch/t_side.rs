@@ -104,7 +104,7 @@ pub fn plan_hint(class: NatClass, hint: &Hint) -> Vec<(Duration, u16)> {
 /// Is this datagram the peer answering our session? Only PROBE and ACK count (our own SPRAY
 /// reflected must not), and both tid and source IP have to match.
 pub fn is_hit(src: SocketAddr, data: &[u8], peer_ip: IpAddr, tid: u64) -> Option<Packet> {
-    if src.ip().to_canonical() != peer_ip.to_canonical() {
+    if super::canonical_ip(src.ip()) != super::canonical_ip(peer_ip) {
         return None;
     }
     match Packet::decode(data)? {
