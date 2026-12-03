@@ -47,6 +47,16 @@ Future<void> pumpNavigation(WidgetTester tester, Size size) async {
 }
 
 void main() {
+  // The mobile app's layout, as on an Android tablet or phone.
+  setUp(() => debugTabletPlatformOverride = true);
+  tearDown(() => debugTabletPlatformOverride = null);
+
+  testWidgets('a desktop window is never a tablet layout, however large', (tester) async {
+    debugTabletPlatformOverride = false;
+    await pumpNavigation(tester, const Size(1600, 1000));
+    expect(find.text('phone'), findsOneWidget);
+  });
+
   testWidgets('detects tablet layout at a 600 logical pixel shortest side',
       (tester) async {
     await pumpNavigation(tester, const Size(600, 800));
