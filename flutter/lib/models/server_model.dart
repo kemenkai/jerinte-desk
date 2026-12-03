@@ -463,6 +463,10 @@ class ServerModel with ChangeNotifier {
     WakelockManager.disable(_wakelockKey);
   }
 
+  Future<void> requestMediaProjection() async {
+    await parent.target?.invokeMethod("request_media_projection");
+  }
+
   fetchID() async {
     final id = await bind.mainGetMyId();
     if (id != _serverId.id) {
