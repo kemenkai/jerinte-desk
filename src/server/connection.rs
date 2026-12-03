@@ -1440,8 +1440,12 @@ impl Connection {
                             } else {
                                 crate::session::path::PathKind::Tcp
                             };
-                            conn.stream.ensure_multipath(Role::Server, initial, conn.mux_events_tx.clone());
-                            if conn.stream.add_path(path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
+                            let init = crate::session::mux::MuxInit {
+                                role: Role::Server,
+                                initial,
+                                events: conn.mux_events_tx.clone(),
+                            };
+                            if conn.stream.add_path(init, path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
                                 log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
                             }
                         }
@@ -5168,6 +5172,14 @@ impl Connection {
         rx_video: &mut mpsc::UnboundedReceiver<(Instant, Arc<Message>)>,
     ) {
         use crate::session::{mux::Role, path::Direction};
+        // The path that carried the peer's input broke: what it had written may be lost, a key
+        // up or a button up with it. Nothing of the peer's stays pressed (as when it goes).
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if ev.may_have_lost_input(Role::Server) {
+            log::warn!("#{} input path broke: releasing what the peer held down", self.inner.id());
+            self.release_pressed_modifiers();
+            self.let_go_of_held_mouse_buttons("the input path broke");
+        }
         if !ev.moves(Role::Server, Direction::ServerToClient) {
             return;
         }

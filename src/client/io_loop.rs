@@ -415,8 +415,12 @@ impl<T: InvokeUiSession> Remote<T> {
                             self.on_mux_event(ev, &mut peer).await;
                         }
                         Some(a) = self.attached_rx.recv() => {
-                            peer.ensure_multipath(Role::Client, self.primary_kind, self.mux_events_tx.clone());
-                            if peer.add_path(a.id, a.kind, a.io, None) {
+                            let init = crate::session::mux::MuxInit {
+                                role: Role::Client,
+                                initial: self.primary_kind,
+                                events: self.mux_events_tx.clone(),
+                            };
+                            if peer.add_path(init, a.id, a.kind, a.io, None) {
                                 log::info!("[CONN-MP] path {} attached", a.id.0);
                             }
                         }

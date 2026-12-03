@@ -12,6 +12,10 @@
 //!   (`RecvOrder`); the peer's marker on the current path releases it, in order, and moves the
 //!   direction; the ack goes back on the old path.
 //!
+//! - Giving up: when no ack comes, the sender writes an abort for that epoch on the old path
+//!   right behind its marker, so a marker that arrives late is undone at the receiver, and both
+//!   ends count the epoch as spent.
+//!
 //! A path that breaks frees its place, and the directions it carried fall back to a path that is
 //! left. After both directions are on the new path for a grace period, the old relay is closed.
 
@@ -36,10 +40,10 @@ use hbb_common::{
 
 use super::{
     mux::{
-        spawn_path, Ctl, Inbound, Knob, MuxEvent, Outbound, PathHandle, PathIo, Role, Shared,
-        INITIAL_PATH, PATH_PENDING_LIMIT,
+        spawn_path, Ctl, Inbound, Knob, Life, MuxEvent, Outbound, PathEvent, PathHandle, PathIo,
+        Role, Shared, INITIAL_PATH, PATH_PENDING_LIMIT,
     },
-    order::{Delivery, RecvOrder},
+    order::{Aborted, Delivery, RecvOrder},
     path::{Direction, PathId, PathKind, PathState},
     state::{SessionCore, SwitchPlan, DEFAULT_MAX_PATHS},
     wire,
@@ -54,15 +58,19 @@ const HOLD_CAP: usize = 1024;
 /// Most markers kept for a path the peer named before this side has it.
 const DEFERRED_CAP: usize = 4;
 
+/// Most bytes held while a switch is in flight.
+pub const HOLD_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Timing {
     pub ack_timeout: Duration,
     pub grace: Duration,
+    pub hold_bytes: usize,
 }
 
 impl Default for Timing {
     fn default() -> Self {
-        Self { ack_timeout: ACK_TIMEOUT, grace: GRACE }
+        Self { ack_timeout: ACK_TIMEOUT, grace: GRACE, hold_bytes: HOLD_BYTES }
     }
 }
 
@@ -110,10 +118,18 @@ struct Entry {
     _guard: Option<Box<dyn Any + Send>>,
 }
 
+impl Drop for Entry {
+    fn drop(&mut self) {
+        // A task stuck in a write must not keep its stream alive past the path.
+        self.h.abort();
+    }
+}
+
 /// This side's sending direction mid-switch.
 struct OutSwitch {
     plan: SwitchPlan,
     held: VecDeque<Outbound>,
+    held_bytes: usize,
     deadline: Instant,
 }
 
@@ -122,8 +138,21 @@ struct Actor {
     timing: Timing,
     core: SessionCore,
     paths: HashMap<PathId, Entry>,
-    events: mpsc::Receiver<super::mux::PathEvent>,
-    events_tx: mpsc::Sender<super::mux::PathEvent>,
+    events: mpsc::Receiver<PathEvent>,
+    events_tx: mpsc::Sender<PathEvent>,
+    /// Told by a path's task when its writer has room again (the actor may be waiting on that).
+    wake: std::sync::Arc<tokio::sync::Notify>,
+    life: mpsc::UnboundedReceiver<Life>,
+    life_tx: mpsc::UnboundedSender<Life>,
+    /// Messages taken from each path so far.
+    received: HashMap<PathId, u64>,
+    /// Paths that ended with messages of theirs still on the way: (owed, the entry, kept so its
+    /// task is not cut short). Gone when all arrived.
+    dead: HashMap<PathId, (u64, Entry)>,
+    /// The inbound path ended while its last messages were on the way: the fall-back waits for them.
+    inbound_fallback_after: Option<PathId>,
+    /// How the last path ended, while its messages are still on the way.
+    last_reason: Option<super::mux::CloseReason>,
     inbound: mpsc::Sender<Inbound>,
     /// What the session has no room for yet; paths are not read while it is not empty.
     overflow: VecDeque<Inbound>,
@@ -143,6 +172,7 @@ struct Actor {
 
 pub(super) async fn run(mut p: Parts) {
     let (events_tx, events) = mpsc::channel(64);
+    let (life_tx, life) = mpsc::unbounded_channel();
     let core = SessionCore::new(
         super::auth::SessionId([0; 16]),
         String::new(),
@@ -155,6 +185,13 @@ pub(super) async fn run(mut p: Parts) {
         paths: HashMap::new(),
         events,
         events_tx,
+        wake: Default::default(),
+        life,
+        life_tx,
+        received: HashMap::new(),
+        dead: HashMap::new(),
+        inbound_fallback_after: None,
+        last_reason: None,
         inbound: p.inbound_tx,
         overflow: VecDeque::new(),
         recv: RecvOrder::new(INITIAL_PATH, HOLD_CAP),
@@ -173,17 +210,23 @@ pub(super) async fn run(mut p: Parts) {
     a.sync_in_progress();
 
     enum Step {
-        Event(Option<super::mux::PathEvent>),
+        Event(Option<PathEvent>),
+        Life(Option<Life>),
         Ctl(Option<Ctl>),
         Out(Option<Outbound>),
         Room(bool),
         Timer,
+        Wake,
     }
     loop {
         let out_ready = a.out_ready();
         let deadline = a.next_deadline();
         let overflowing = !a.overflow.is_empty();
         let step = tokio::select! {
+            // The end of a path is read whatever else is stuck: a session that takes no messages
+            // must still learn that its path is dead.
+            l = a.life.recv() => Step::Life(l),
+            _ = a.wake.notified() => Step::Wake,
             ev = a.events.recv(), if !overflowing => Step::Event(ev),
             ctl = p.ctl_rx.recv() => Step::Ctl(ctl),
             out = p.out_rx.recv(), if out_ready => Step::Out(out),
@@ -194,6 +237,7 @@ pub(super) async fn run(mut p: Parts) {
         };
         match step {
             Step::Event(Some(ev)) => a.on_event(ev),
+            Step::Life(Some(l)) => a.on_closed(l),
             Step::Ctl(Some(c)) => a.on_ctl(c),
             Step::Out(Some(o)) => a.on_outbound(o),
             Step::Room(true) => {
@@ -205,8 +249,9 @@ pub(super) async fn run(mut p: Parts) {
                 }
             }
             Step::Timer => a.on_timer(),
+            Step::Wake => {}
             // The session dropped its handle, or the session's queue is gone.
-            Step::Event(None) | Step::Ctl(None) | Step::Out(None) | Step::Room(false) => break,
+            Step::Event(None) | Step::Life(None) | Step::Ctl(None) | Step::Out(None) | Step::Room(false) => break,
         }
         if a.ended {
             break;
@@ -241,7 +286,7 @@ impl Actor {
         io: Box<dyn PathIo>,
         guard: Option<Box<dyn Any + Send>>,
     ) {
-        let h = spawn_path(id, io, self.events_tx.clone());
+        let h = spawn_path(id, io, self.events_tx.clone(), self.life_tx.clone(), self.wake.clone());
         for k in &self.knobs {
             h.knob(*k);
         }
@@ -260,7 +305,7 @@ impl Actor {
     /// nor while the messages held for a switch are at their cap.
     fn out_ready(&self) -> bool {
         match &self.out {
-            Some(sw) => sw.held.len() < HOLD_CAP,
+            Some(sw) => sw.held.len() < HOLD_CAP && sw.held_bytes < self.timing.hold_bytes,
             None => self
                 .core
                 .active_path(self.out_dir())
@@ -299,7 +344,12 @@ impl Actor {
 
     fn on_outbound(&mut self, o: Outbound) {
         match &mut self.out {
-            Some(sw) => sw.held.push_back(o),
+            Some(sw) => {
+                if let Outbound::Data(b) = &o {
+                    sw.held_bytes += b.len();
+                }
+                sw.held.push_back(o)
+            }
             None => {
                 if let Some(p) = self.core.active_path(self.role.out_dir()) {
                     self.write_to(p, o);
@@ -359,34 +409,60 @@ impl Actor {
 
     // ---- what the paths read ----
 
-    fn on_event(&mut self, ev: super::mux::PathEvent) {
-        use super::mux::PathEvent;
-        match ev {
-            PathEvent::Message { path, data } => {
-                if is_control(&data) {
-                    if let Ok(m) = Message::parse_from_bytes(&data) {
-                        if let Some(mp) = wire::multipath(&m) {
-                            self.on_control(path, mp);
-                            return;
-                        }
-                    }
-                }
-                match self.recv.on_message(path, data) {
-                    Ok(Delivery::Deliver(d)) => self.deliver(Ok(d)),
-                    Ok(Delivery::Held) | Ok(Delivery::Dropped) => {}
-                    Err(e) => log::warn!("[CONN-MP] message on path {} not kept: {e:?}", path.0),
+    fn on_event(&mut self, ev: PathEvent) {
+        let PathEvent { path, data } = ev;
+        *self.received.entry(path).or_insert(0) += 1;
+        self.on_message(path, data);
+        self.check_drained(path);
+    }
+
+    fn on_message(&mut self, path: PathId, data: BytesMut) {
+        if is_control(&data) {
+            if let Ok(m) = Message::parse_from_bytes(&data) {
+                if let Some(mp) = wire::multipath(&m) {
+                    self.on_control(path, mp);
+                    return;
                 }
             }
-            PathEvent::Closed { path, reason } => self.on_closed(path, reason),
+        }
+        match self.recv.on_message(path, data) {
+            Ok(Delivery::Deliver(d)) => self.deliver(Ok(d)),
+            Ok(Delivery::Held) | Ok(Delivery::Dropped) => {}
+            Err(e) => log::warn!("[CONN-MP] message on path {} not kept: {e:?}", path.0),
+        }
+    }
+
+    /// A path that ended is finished with once all it had read has been taken.
+    fn check_drained(&mut self, path: PathId) {
+        let Some((owed, _)) = self.dead.get(&path) else {
+            return;
+        };
+        if self.received.get(&path).copied().unwrap_or(0) < *owed {
+            return;
+        }
+        self.dead.remove(&path);
+        self.received.remove(&path);
+        if self.inbound_fallback_after == Some(path) {
+            self.inbound_fallback_after = None;
+            self.finish_inbound_fallback();
+        }
+        if self.paths.is_empty() && self.dead.is_empty() {
+            self.finish_session();
         }
     }
 
     fn on_control(&mut self, path: PathId, mp: &base::message_proto::MultipathMessage) {
         match &mp.union {
-            Some(Union::SwitchMarker(m)) => self.on_marker(path, m.clone()),
+            Some(Union::SwitchMarker(m)) => {
+                if m.abort {
+                    self.on_abort(path, m);
+                } else {
+                    self.on_marker(path, m.clone());
+                }
+            }
             Some(Union::SwitchMarkerAck(a)) => {
                 if Direction::from_proto(a.direction) == Some(self.out_dir()) {
-                    self.on_ack(a.epoch);
+                    self.on_ack(path, a.epoch);
                 }
             }
             _ => {}
@@ -395,6 +471,11 @@ impl Actor {
 
     fn on_marker(&mut self, path: PathId, m: MpSwitchMarker) {
         if Direction::from_proto(m.direction) != Some(self.in_dir()) {
+            return;
+        }
+        // It must say what it is: written on the path it names as old, going to another one.
+        if m.from_path != path.0 || m.to_path == path.0 {
+            log::warn!("[CONN-MP] marker refused: it names path {} but came on {}", m.from_path, path.0);
             return;
         }
         let to = PathId(m.to_path);
@@ -431,18 +512,42 @@ impl Actor {
         }
     }
 
+    /// The peer gave a switch up: undo it if it was taken, else only spend its epoch.
+    fn on_abort(&mut self, path: PathId, m: &MpSwitchMarker) {
+        let in_dir = self.in_dir();
+        if Direction::from_proto(m.direction) != Some(in_dir) {
+            return;
+        }
+        self.deferred.retain(|(_, d)| d.epoch != m.epoch);
+        match self.recv.on_abort(path, m.epoch) {
+            Aborted::Reverted => {
+                let _ = self.core.fallback(in_dir, path);
+                self.sync_in_progress();
+                log::info!("[CONN-MP] switch {} abandoned by the peer: inbound back on {}", m.epoch, path.0);
+                self.update_grace();
+            }
+            Aborted::Spent => {
+                self.core.spend_epoch(in_dir, m.epoch);
+                log::info!("[CONN-MP] switch {} abandoned by the peer before it was taken", m.epoch);
+            }
+            Aborted::Ignored => {}
+        }
+    }
+
     fn retry_deferred(&mut self) {
         for (path, m) in std::mem::take(&mut self.deferred) {
             self.on_marker(path, m);
         }
     }
 
-    fn on_ack(&mut self, epoch: u64) {
+    fn on_ack(&mut self, path: PathId, epoch: u64) {
         let out_dir = self.out_dir();
         let Some(sw) = &self.out else {
             return;
         };
-        if sw.plan.epoch != epoch {
+        // The ack comes back on the path the marker went out on, for this very switch.
+        if sw.plan.epoch != epoch || sw.plan.from != path {
+            log::warn!("[CONN-MP] ack for epoch {epoch} on path {} does not match the switch", path.0);
             return;
         }
         let Ok(plan) = self.core.commit_switch(out_dir, epoch) else {
@@ -498,6 +603,7 @@ impl Actor {
                 self.out = Some(OutSwitch {
                     plan,
                     held: VecDeque::new(),
+                    held_bytes: 0,
                     deadline: Instant::now() + self.timing.ack_timeout,
                 });
             }
@@ -548,16 +654,24 @@ impl Actor {
         }
     }
 
-    /// The old path stays; the target is closed; what was held goes out on the old path.
+    /// The old path stays; the target is closed; what was held goes out on the old path. The
+    /// marker is already on the old path and may arrive at the peer later: an abort for its
+    /// epoch is written right behind it, so the peer undoes it, and both ends count the epoch
+    /// as spent.
     fn give_up_switch(&mut self, why: &str) {
         let Some(sw) = self.out.take() else {
             return;
         };
-        self.core.abort_switch(self.out_dir());
+        let out_dir = self.out_dir();
+        self.core.abort_switch(out_dir);
         log::warn!(
             "[CONN-MP] switch {} -> {} given up: {why}",
             sw.plan.from.0,
             sw.plan.to.0
+        );
+        self.write_control(
+            sw.plan.from,
+            &wire::switch_abort(out_dir, sw.plan.epoch, sw.plan.from, sw.plan.to),
         );
         if let Some(e) = self.paths.get(&sw.plan.to) {
             e.h.close();
@@ -569,18 +683,29 @@ impl Actor {
 
     // ---- paths that end ----
 
-    fn on_closed(&mut self, id: PathId, reason: super::mux::CloseReason) {
+    fn on_closed(&mut self, life: Life) {
         use super::mux::CloseReason;
+        let Life { path: id, reason, total } = life;
         let Some(entry) = self.paths.remove(&id) else {
             return;
         };
-        drop(entry);
         self.shared
             .path_count
             .store(self.paths.len(), std::sync::atomic::Ordering::Release);
+        // What the path read is still on its way to this task: it is not lost, and it is not
+        // reordered past what the direction falls back to.
+        let got = self.received.get(&id).copied().unwrap_or(0);
+        let owed = got < total;
+        if owed {
+            self.dead.insert(id, (total, entry));
+        } else {
+            self.received.remove(&id);
+            drop(entry);
+        }
         self.recv.forget_path(id);
         self.deferred.retain(|(p, m)| *p != id && PathId(m.to_path) != id);
         log::info!("[CONN-MP] path {} ended: {reason:?}", id.0);
+        let was_inbound = self.recv.current() == id;
         let removal = self.core.remove_path(id).unwrap_or_default();
         if self.grace.map_or(false, |g| g.0 == id) {
             self.grace = None;
@@ -589,29 +714,41 @@ impl Actor {
             self.old_path = None;
         }
         if self.paths.is_empty() {
-            match reason {
-                CloseReason::Eof | CloseReason::Requested => {}
-                CloseReason::ReadError(e) | CloseReason::WriteError(e) => {
-                    self.deliver(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))
-                }
+            self.last_reason = Some(reason.clone());
+            if !owed && self.dead.is_empty() {
+                self.finish_session();
             }
-            self.ended = true;
+            let _ = (CloseReason::Eof, was_inbound);
             return;
         }
         // The directions that were on it go to a path that is left.
         let fallback = self.paths.keys().copied().min();
         if let Some(to) = fallback {
-            for dir in removal.lost_active {
+            for dir in &removal.lost_active {
+                let dir = *dir;
                 let _ = self.core.fallback(dir, to);
-                if dir == self.in_dir() {
-                    self.recv.fall_back(to);
-                    self.sync_in_progress();
-                }
                 log::warn!("[CONN-MP] {:?} fell back to path {}", dir, to.0);
                 self.emit(MuxEvent::FellBack { dir, to });
             }
+            if was_inbound {
+                if owed {
+                    self.inbound_fallback_after = Some(id);
+                } else {
+                    self.finish_inbound_fallback();
+                }
+            }
         }
-        // A switch that lost a path cannot finish: what it held goes out on the path left.
+        // A switch that lost a path cannot finish. The peer may have taken its marker: it is told
+        // on the path that is left that the epoch is spent, and what was held goes out there.
+        for plan in removal.aborted.iter().filter(|p| p.dir == self.out_dir()) {
+            let target = [plan.from, plan.to].into_iter().find(|p| self.paths.contains_key(p));
+            if let Some(t) = target {
+                self.write_control(
+                    t,
+                    &wire::switch_abort(plan.dir, plan.epoch, plan.from, plan.to),
+                );
+            }
+        }
         if self.out.is_some() && self.core.switch_in_flight(self.out_dir()).is_none() {
             if let Some(sw) = self.out.take() {
                 for o in sw.held {
@@ -621,5 +758,29 @@ impl Actor {
         }
         self.update_grace();
         self.maybe_begin_switch();
+    }
+
+    /// The inbound path ended and all it had read has been taken: what `to` held is released.
+    fn finish_inbound_fallback(&mut self) {
+        let Some(to) = self.paths.keys().copied().min() else {
+            return;
+        };
+        for m in self.recv.fall_back(to) {
+            self.deliver(Ok(m));
+        }
+        self.sync_in_progress();
+    }
+
+    /// No path is left and nothing more is on its way: the session's stream ends, with the
+    /// error of the last path if it ended in one.
+    fn finish_session(&mut self) {
+        use super::mux::CloseReason;
+        match self.last_reason.take() {
+            Some(CloseReason::ReadError(e)) | Some(CloseReason::WriteError(e)) => {
+                self.deliver(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))
+            }
+            _ => {}
+        }
+        self.ended = true;
     }
 }

@@ -76,6 +76,17 @@ pub enum Delivery<T> {
     Dropped,
 }
 
+/// What an abort of a switch did here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Aborted {
+    /// The marker had been taken; the direction is on the old path again.
+    Reverted,
+    /// The marker was not taken; its epoch is spent.
+    Spent,
+    /// Nothing to do (old news).
+    Ignored,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Released<T> {
     /// Messages to hand over now, in order: the new path's held messages.
@@ -92,6 +103,8 @@ pub struct RecvOrder<T> {
     held: BoundedQueue<(PathId, T)>,
     /// Paths switched away from; their late messages are dropped.
     retired: Vec<PathId>,
+    /// (from, to, epoch) of the last marker taken, until it is aborted or superseded.
+    last_switch: Option<(PathId, PathId, u64)>,
 }
 
 impl<T> RecvOrder<T> {
@@ -101,6 +114,7 @@ impl<T> RecvOrder<T> {
             epoch: 0,
             held: BoundedQueue::new(hold_cap),
             retired: Vec::new(),
+            last_switch: None,
         }
     }
 
@@ -152,6 +166,7 @@ impl<T> RecvOrder<T> {
         let old = self.current;
         self.current = to;
         self.epoch = epoch;
+        self.last_switch = Some((old, to, epoch));
         self.retired.retain(|p| *p != to);
         self.retired.push(old);
         let mut msgs = Vec::new();
@@ -166,15 +181,45 @@ impl<T> RecvOrder<T> {
         Ok(Released { msgs, dropped })
     }
 
-    /// A path is gone: forget what it held and stop tracking it as retired.
-    /// The current path is gone: take `to` as current, with no marker. What was held is dropped
-    /// (it waited for a marker that will not come) and the epoch stays.
-    pub fn fall_back(&mut self, to: PathId) {
+    /// The current path is gone: take `to` as current, with no marker. What `to` had delivered
+    /// while it was held is released, in order, for it is the path the peer goes on with; what
+    /// other paths held is dropped. The epoch stays.
+    pub fn fall_back(&mut self, to: PathId) -> Vec<T> {
         self.current = to;
-        self.held.drain_all();
         self.retired.retain(|p| *p != to);
+        self.last_switch = None;
+        self.held
+            .drain_all()
+            .into_iter()
+            .filter_map(|(p, m)| (p == to).then_some(m))
+            .collect()
     }
 
+    /// The sender gave up the switch of `epoch` (its marker was written on `on_path`): when this
+    /// side took that marker, it goes back to `on_path`; when it did not (deferred, refused), the
+    /// epoch is spent all the same, so the next switch is `epoch + 1` on both ends.
+    pub fn on_abort(&mut self, on_path: PathId, epoch: u64) -> Aborted {
+        if let Some((from, to, e)) = self.last_switch {
+            if e == epoch && from == on_path && self.current == to {
+                self.current = from;
+                self.retired.retain(|p| *p != from);
+                self.last_switch = None;
+                return Aborted::Reverted;
+            }
+        }
+        if epoch == self.epoch + 1 {
+            self.epoch = epoch;
+            return Aborted::Spent;
+        }
+        Aborted::Ignored
+    }
+
+    /// Marks `epoch` spent without a switch.
+    pub fn spend_epoch(&mut self, epoch: u64) {
+        self.epoch = self.epoch.max(epoch);
+    }
+
+    /// A path is gone: forget what it held and stop tracking it as retired.
     pub fn forget_path(&mut self, path: PathId) {
         self.retired.retain(|p| *p != path);
         let kept: Vec<_> = self
@@ -295,5 +340,41 @@ mod tests {
         q.push(3).unwrap();
         assert_eq!(q.drain_all(), vec![2, 3]);
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn fall_back_releases_what_the_target_held_in_order() {
+        let mut o = RecvOrder::<u32>::new(A, 8);
+        assert_eq!(o.on_message(B, 1).unwrap(), Delivery::Held);
+        assert_eq!(o.on_message(C, 7).unwrap(), Delivery::Held);
+        assert_eq!(o.on_message(B, 2).unwrap(), Delivery::Held);
+        // A is gone; the peer went on with B: B's messages are released, C's are dropped.
+        assert_eq!(o.fall_back(B), vec![1, 2]);
+        assert_eq!(o.on_message(B, 3).unwrap(), Delivery::Deliver(3));
+        assert_eq!(o.held_len(), 0);
+    }
+
+    #[test]
+    fn an_abort_after_the_marker_reverts_and_spends_the_epoch() {
+        let mut o = RecvOrder::<u32>::new(A, 8);
+        o.on_marker(A, 1, B).unwrap();
+        assert_eq!(o.on_message(A, 5).unwrap(), Delivery::Dropped);
+        assert_eq!(o.on_abort(A, 1), Aborted::Reverted);
+        // Back on A, in order; B's messages wait; the next marker is epoch 2.
+        assert_eq!(o.on_message(A, 6).unwrap(), Delivery::Deliver(6));
+        assert_eq!(o.on_message(B, 9).unwrap(), Delivery::Held);
+        assert_eq!(o.on_marker(A, 1, B), Err(OrderError::DuplicateMarker));
+        assert!(o.on_marker(A, 2, B).is_ok());
+        assert_eq!(o.epoch(), 2);
+    }
+
+    #[test]
+    fn an_abort_without_a_taken_marker_spends_the_epoch() {
+        let mut o = RecvOrder::<u32>::new(A, 8);
+        assert_eq!(o.on_abort(A, 1), Aborted::Spent);
+        assert_eq!(o.epoch(), 1);
+        assert_eq!(o.on_abort(A, 1), Aborted::Ignored);
+        assert_eq!(o.on_abort(A, 5), Aborted::Ignored);
+        assert!(o.on_marker(A, 2, B).is_ok());
     }
 }

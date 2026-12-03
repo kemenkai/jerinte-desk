@@ -1225,6 +1225,9 @@ message MpSwitchMarker {
   uint64 epoch = 2;
   uint32 from_path = 3;
   uint32 to_path = 4;
+  // The sender gave this switch up (no ack in time): written on `from_path` after the marker it
+  // cancels, in order. The receiver goes back to `from_path`; the epoch is spent on both ends.
+  bool abort = 5;
 }
 
 message MpSwitchMarkerAck {

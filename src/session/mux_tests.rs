@@ -22,7 +22,7 @@ use hbb_common::{
 };
 
 use super::{
-    actor::Timing,
+    actor::{self, Timing},
     mux::*,
     path::{PathId, PathKind},
 };
@@ -33,9 +33,22 @@ struct Log {
     written: Mutex<Vec<Bytes>>,
     events: Mutex<Vec<String>>,
     swallow_control: AtomicBool,
+    /// Reading stalls while set (a link that holds everything back, in order).
+    stall: AtomicBool,
+    /// Writes hang until `fail` is notified, and then fail.
+    block_writes: AtomicBool,
+    fail: tokio::sync::Notify,
+    /// Set when the end is dropped (its path task ended).
+    dropped: AtomicBool,
     send_timeouts: Mutex<Vec<u64>>,
     progress: Mutex<Option<u64>>,
     lingers: AtomicUsize,
+}
+
+impl Drop for End {
+    fn drop(&mut self) {
+        self.log.dropped.store(true, Ordering::SeqCst);
+    }
 }
 
 struct End {
@@ -61,6 +74,10 @@ fn is_control(b: &[u8]) -> bool {
 impl PathIo for End {
     fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>> {
         Box::pin(async move {
+            if self.log.block_writes.load(Ordering::SeqCst) {
+                self.log.fail.notified().await;
+                return Err(anyhow!("write timed out"));
+            }
             self.log.written.lock().unwrap().push(bytes.clone());
             self.tx.send(BytesMut::from(&bytes[..])).map_err(|_| anyhow!("peer gone"))
         })
@@ -69,6 +86,9 @@ impl PathIo for End {
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
         Box::pin(async move {
             loop {
+                while self.log.stall.load(Ordering::SeqCst) {
+                    sleep(Duration::from_millis(5)).await;
+                }
                 let m = self.rx.recv().await?;
                 // The peer asked for its control frames to be lost on this link (our log tells).
                 if self.log.swallow_control.load(Ordering::SeqCst) && is_control(&m) {
@@ -97,7 +117,11 @@ impl PathIo for End {
 }
 
 fn fast() -> Timing {
-    Timing { ack_timeout: Duration::from_millis(300), grace: Duration::from_millis(150) }
+    Timing {
+        ack_timeout: Duration::from_millis(300),
+        grace: Duration::from_millis(150),
+        hold_bytes: actor::HOLD_BYTES,
+    }
 }
 
 struct Duo {
@@ -359,9 +383,9 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     let (accepted, addr) = listener.accept().await.unwrap();
     let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
     assert!(io.single_mut().is_some());
-    io.ensure_multipath(Role::Server, PathKind::Tcp, mpsc::unbounded_channel().0);
     let ((extra, _), _x) = pair();
-    assert!(io.add_path(PathId(2), PathKind::Tcp, extra, None));
+    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, events: mpsc::unbounded_channel().0 };
+    assert!(io.add_path(init, PathId(2), PathKind::Tcp, extra, None));
     assert!(io.single_mut().is_none());
     // The login path goes on carrying the session, now through the mux.
     peer.send_raw(b"hello".to_vec()).await.unwrap();
@@ -486,4 +510,209 @@ async fn the_server_event_for_the_video_direction_arrives_after_the_commit() {
     // Everything sent after it is on the new path, in order.
     d.s.send_bytes(Bytes::from("key-frame")).await.unwrap();
     assert_eq!(recv_n(&mut d.c, 1).await, ["key-frame"]);
+}
+
+
+// ---- review fixes ----
+
+/// A pair of muxes on one relay path of the given kind, with a second path of `kind2` added.
+fn duo_kind(kind: PathKind, t: Timing) -> (Duo, (Arc<Log>, Arc<Log>)) {
+    let ((ca, la), (sa, lb)) = pair();
+    let ((etc, ec), (ets, es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    let d = Duo {
+        c: SessionMux::with_timing(Role::Client, kind, ca, etc, t),
+        s: SessionMux::with_timing(Role::Server, kind, sa, ets, t),
+        ec,
+        es,
+        relay_logs: (la, lb),
+    };
+    let ((ca, l2a), (sa, l2b)) = pair();
+    d.c.add_path(PathId(2), PathKind::Tcp, ca, None);
+    d.s.add_path(PathId(2), PathKind::Tcp, sa, None);
+    (d, (l2a, l2b))
+}
+
+#[tokio::test]
+async fn a_marker_that_arrives_after_the_sender_gave_up_is_undone_and_nothing_is_lost() {
+    let mut d = duo(fast());
+    // The server's reading of the relay stalls: the marker (and all behind it) is late.
+    d.relay_logs.1.stall.store(true, Ordering::SeqCst);
+    let _ = add_direct(&d);
+    sleep(Duration::from_millis(20)).await;
+    for i in 0..5 {
+        d.c.send_bytes(Bytes::from(format!("k{i}"))).await.unwrap();
+    }
+    sleep(Duration::from_millis(500)).await; // the client gives the switch up (300 ms)
+    d.c.send_bytes(Bytes::from("k5")).await.unwrap();
+    // Now the link delivers: marker, abort, then the held messages and k5, in order.
+    d.relay_logs.1.stall.store(false, Ordering::SeqCst);
+    assert_eq!(recv_n(&mut d.s, 6).await, ["k0", "k1", "k2", "k3", "k4", "k5"]);
+    // Both ends are on the relay; a later switch (epoch 2) works.
+    sleep(Duration::from_millis(100)).await;
+    let ((ca, _), (sa, _)) = pair();
+    d.c.add_path(PathId(3), PathKind::Tcp, ca, None);
+    d.s.add_path(PathId(3), PathKind::Tcp, sa, None);
+    loop {
+        if matches!(event(&mut d.ec).await, MuxEvent::OutSwitched { to: PathId(3), .. }) {
+            break;
+        }
+    }
+    d.c.send_bytes(Bytes::from("after")).await.unwrap();
+    assert_eq!(recv_n(&mut d.s, 1).await, ["after"]);
+}
+
+#[tokio::test]
+async fn when_the_old_path_dies_mid_switch_what_the_new_path_held_is_not_lost() {
+    let mut d = duo(fast());
+    // The server never sees the marker; the client's relay goes away mid-switch.
+    d.relay_logs.1.swallow_control.store(true, Ordering::SeqCst);
+    let _ = add_direct(&d);
+    sleep(Duration::from_millis(20)).await;
+    for i in 0..3 {
+        d.c.send_bytes(Bytes::from(format!("k{i}"))).await.unwrap();
+    }
+    sleep(Duration::from_millis(30)).await;
+    d.c.close_path_for_test(PathId(1));
+    // The held messages go out on the new path and arrive while the server still has the relay
+    // as its inbound path: they are held there, and released when it falls back.
+    assert_eq!(recv_n(&mut d.s, 3).await, ["k0", "k1", "k2"]);
+}
+
+#[test]
+fn the_controlled_side_lets_go_of_input_when_its_input_path_broke() {
+    use super::path::Direction::*;
+    let fell = |d| MuxEvent::FellBack { dir: d, to: PathId(1) };
+    let sw = MuxEvent::OutSwitched { to: PathId(2), kind: PathKind::Tcp };
+    let isw = MuxEvent::InSwitched { to: PathId(2), kind: PathKind::Tcp };
+    assert!(fell(ClientToServer).may_have_lost_input(Role::Server));
+    assert!(!fell(ServerToClient).may_have_lost_input(Role::Server), "that is the video");
+    assert!(!sw.may_have_lost_input(Role::Server));
+    assert!(!isw.may_have_lost_input(Role::Server), "a clean switch loses nothing");
+    assert!(fell(ServerToClient).may_have_lost_input(Role::Client));
+}
+
+#[tokio::test]
+async fn a_dead_path_is_noticed_while_the_session_takes_no_messages() {
+    let (mut d, (_l2a, _l2b)) = duo_kind(PathKind::Tcp, fast());
+    // The client's path 1 will not write: what it is given piles up.
+    d.relay_logs.0.block_writes.store(true, Ordering::SeqCst);
+    let big = Bytes::from(vec![7u8; 1024 * 1024]);
+    let mut sent = 0;
+    while timeout(Duration::from_millis(200), d.c.send_bytes(big.clone())).await.is_ok() {
+        sent += 1;
+        assert!(sent < 500, "the writer's limit must stop the session's sends");
+    }
+    // The server sends more than the client's queue holds, and the client does not read it:
+    // the actor has an overflow and stops reading messages.
+    for i in 0..150 {
+        d.s.send_bytes(Bytes::from(format!("s{i}"))).await.unwrap();
+    }
+    sleep(Duration::from_millis(100)).await;
+    // The write times out: the path ends. The end must be seen in spite of all that.
+    d.relay_logs.0.fail.notify_one();
+    let mut fell = false;
+    for _ in 0..10 {
+        if matches!(event(&mut d.ec).await, MuxEvent::FellBack { dir, to: PathId(2) } if dir == Role::Client.out_dir()) {
+            fell = true;
+            break;
+        }
+    }
+    assert!(fell, "the client fell back to path 2 while its inbound side was backed up");
+    // And the session is usable again: sends flow on path 2 and reach the server.
+    timeout(Duration::from_secs(2), d.c.send_bytes(Bytes::from("alive"))).await.unwrap().unwrap();
+    // What was queued behind the dead writer comes first (on path 2), then this.
+    loop {
+        let m = recv_n(&mut d.s, 1).await;
+        if m[0] == "alive" {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn dropping_the_mux_ends_a_path_task_stuck_in_a_write() {
+    let ((a, la), (_b, _)) = pair();
+    la.block_writes.store(true, Ordering::SeqCst);
+    let mut m = SessionMux::new(Role::Client, PathKind::Tcp, a, mpsc::unbounded_channel().0);
+    m.send_bytes(Bytes::from("stuck")).await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert!(!la.dropped.load(Ordering::SeqCst), "the stream is held by the stuck write");
+    drop(m);
+    sleep(Duration::from_millis(100)).await;
+    assert!(la.dropped.load(Ordering::SeqCst), "the stream was released with the mux");
+}
+
+#[tokio::test]
+async fn the_switch_hold_is_capped_in_bytes() {
+    let mut t = fast();
+    t.hold_bytes = 2_000;
+    let mut d = duo(t);
+    d.relay_logs.1.stall.store(true, Ordering::SeqCst); // no ack comes
+    let _ = add_direct(&d);
+    sleep(Duration::from_millis(20)).await;
+    let msg = Bytes::from(vec![1u8; 600]);
+    let mut accepted = 0;
+    while timeout(Duration::from_millis(50), d.c.send_bytes(msg.clone())).await.is_ok() {
+        accepted += 1;
+        assert!(accepted < 400);
+    }
+    // Held: the cap's worth, and what the session's own queue (64) takes; not unbounded.
+    assert!(accepted < 100, "{accepted}");
+    // The switch is given up: the rest is let in and everything is delivered.
+    sleep(Duration::from_millis(400)).await;
+    d.relay_logs.1.stall.store(false, Ordering::SeqCst);
+    d.c.send_bytes(Bytes::from("end")).await.unwrap();
+    let got = recv_n(&mut d.s, accepted + 1).await;
+    assert_eq!(got.last().unwrap(), "end");
+}
+
+/// An injector into what a link end reads, to hand the mux frames no honest peer would write.
+fn injectable() -> (End, Arc<Log>, mpsc::UnboundedSender<BytesMut>, End, Arc<Log>) {
+    let (a_tx, b_rx) = mpsc::unbounded_channel();
+    let (b_tx, a_rx) = mpsc::unbounded_channel();
+    let inject_a = b_tx.clone();
+    let (la, lb) = (Arc::new(Log::default()), Arc::new(Log::default()));
+    (
+        End { tx: a_tx, rx: a_rx, log: la.clone() },
+        la,
+        inject_a,
+        End { tx: b_tx, rx: b_rx, log: lb.clone() },
+        lb,
+    )
+}
+
+#[tokio::test]
+async fn a_marker_that_names_another_path_than_it_came_on_is_refused() {
+    use super::{path::Direction, wire};
+    let (a, _, inject, _peer_end, _) = injectable();
+    let mut m = SessionMux::new(Role::Server, PathKind::Tcp, a, mpsc::unbounded_channel().0);
+    let (x, _, inject_x, _px, _) = injectable();
+    m.add_path(PathId(2), PathKind::Tcp, x, None);
+    sleep(Duration::from_millis(30)).await;
+    // A marker on path 1 that says it was written on path 7.
+    let bad = wire::switch_marker(Direction::ClientToServer, 1, PathId(7), PathId(2));
+    inject.send(BytesMut::from(&bad.write_to_bytes().unwrap()[..])).unwrap();
+    inject_x.send(BytesMut::from(&b"on-two"[..])).unwrap();
+    inject.send(BytesMut::from(&b"on-one"[..])).unwrap();
+    assert_eq!(recv_n(&mut m, 1).await, ["on-one"]);
+    assert!(timeout(Duration::from_millis(100), m.next()).await.is_err(), "path 2 stays held");
+}
+
+#[tokio::test]
+async fn an_ack_on_the_wrong_path_does_not_commit_the_switch() {
+    use super::wire;
+    let mut d = duo(fast());
+    d.relay_logs.1.stall.store(true, Ordering::SeqCst); // the real ack never comes
+    let ((ca, _), _y) = pair();
+    // Path 2 of the client is one we can inject into.
+    let (x, _, inject_x, _px, _) = injectable();
+    let _ = ca;
+    d.c.add_path(PathId(2), PathKind::Tcp, x, None);
+    sleep(Duration::from_millis(30)).await;
+    let ack = wire::switch_marker_ack(Role::Client.out_dir(), 1);
+    inject_x.send(BytesMut::from(&ack.write_to_bytes().unwrap()[..])).unwrap();
+    sleep(Duration::from_millis(100)).await;
+    while let Ok(e) = d.ec.try_recv() {
+        assert!(!matches!(e, MuxEvent::OutSwitched { .. }), "committed on a forged ack: {e:?}");
+    }
 }

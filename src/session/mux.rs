@@ -158,12 +158,22 @@ pub enum CloseReason {
     Requested,
 }
 
-/// What a path task reports to the actor.
+/// A message a path task read.
 #[derive(Debug)]
-pub enum PathEvent {
-    Message { path: PathId, data: BytesMut },
-    /// The last event of a path; its task has ended.
-    Closed { path: PathId, reason: CloseReason },
+pub struct PathEvent {
+    pub path: PathId,
+    pub data: BytesMut,
+}
+
+/// The end of a path task. It travels on a channel of its own that is always read, so that a
+/// session that is not taking messages can still learn a path is dead. `total` is how many
+/// messages the task has handed over or will (the one it still holds included): the actor takes
+/// the end only after it has had them all.
+#[derive(Debug)]
+pub struct Life {
+    pub path: PathId,
+    pub reason: CloseReason,
+    pub total: u64,
 }
 
 const NO_PROGRESS: u64 = u64::MAX;
@@ -177,6 +187,9 @@ pub struct PathHandle {
     pending: Arc<AtomicUsize>,
     /// The transport's `rx_progress`, refreshed by the task (`NO_PROGRESS` for none).
     progress: Arc<AtomicU64>,
+    /// Messages the task has handed to the actor.
+    sent: Arc<AtomicU64>,
+    abort: tokio::task::AbortHandle,
 }
 
 impl PathHandle {
@@ -202,6 +215,16 @@ impl PathHandle {
         self.pending.load(Ordering::Acquire)
     }
 
+    /// Ends the task now, whatever it is doing (a write that never returns included).
+    pub fn abort(&self) {
+        self.abort.abort();
+    }
+
+    /// Messages the task has handed to the actor so far.
+    pub fn sent_count(&self) -> u64 {
+        self.sent.load(Ordering::Acquire)
+    }
+
     pub fn progress(&self) -> Option<u64> {
         match self.progress.load(Ordering::Acquire) {
             NO_PROGRESS => None,
@@ -210,20 +233,24 @@ impl PathHandle {
     }
 }
 
-/// Starts the task that owns `io`. It ends, after one `Closed` event, when the path ends or fails,
+/// Starts the task that owns `io`. It ends, after reporting `Life`, when the path ends or fails,
 /// when asked to close, or when every handle is dropped. Reading never holds up writing: a message
 /// the actor has no room for yet waits in the task while commands go on.
 pub fn spawn_path(
     id: PathId,
     mut io: impl PathIo,
     events: mpsc::Sender<PathEvent>,
+    life: mpsc::UnboundedSender<Life>,
+    wake: Arc<tokio::sync::Notify>,
 ) -> PathHandle {
     let (cmd, mut cmd_rx) = mpsc::unbounded_channel();
     let pending = Arc::new(AtomicUsize::new(0));
     let progress = Arc::new(AtomicU64::new(NO_PROGRESS));
-    let handle = PathHandle { id, cmd, pending: pending.clone(), progress: progress.clone() };
-    tokio::spawn(async move {
-        let mut stash: Option<PathEvent> = None;
+    let sent = Arc::new(AtomicU64::new(0));
+    let (p2, pr2, s2) = (pending.clone(), progress.clone(), sent.clone());
+    let join = tokio::spawn(async move {
+        let (pending, progress, sent) = (p2, pr2, s2);
+        let mut stash: Option<BytesMut> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let reason = loop {
             tokio::select! {
@@ -233,7 +260,11 @@ pub fn spawn_path(
                     Some(PathCommand::Send(b)) => {
                         let n = b.len();
                         let r = io.send_message(b).await;
-                        pending.fetch_sub(n, Ordering::AcqRel);
+                        let before = pending.fetch_sub(n, Ordering::AcqRel);
+                        // The writer has room again: whoever waited for that is told.
+                        if before >= PATH_PENDING_LIMIT && before - n < PATH_PENDING_LIMIT {
+                            wake.notify_one();
+                        }
                         if let Err(e) = r {
                             break CloseReason::WriteError(e.to_string());
                         }
@@ -255,14 +286,15 @@ pub fn spawn_path(
                 },
                 permit = events.reserve(), if stash.is_some() => match permit {
                     Ok(p) => {
-                        if let Some(ev) = stash.take() {
-                            p.send(ev);
+                        if let Some(data) = stash.take() {
+                            p.send(PathEvent { path: id, data });
+                            sent.fetch_add(1, Ordering::AcqRel);
                         }
                     }
                     Err(_) => return, // the actor is gone
                 },
                 m = io.next_message(), if stash.is_none() => match m {
-                    Some(Ok(data)) => stash = Some(PathEvent::Message { path: id, data }),
+                    Some(Ok(data)) => stash = Some(data),
                     Some(Err(e)) => break CloseReason::ReadError(e.to_string()),
                     None => break CloseReason::Eof,
                 },
@@ -271,15 +303,17 @@ pub fn spawn_path(
                 }
             }
         };
-        // What was read comes before the end.
-        if let Some(ev) = stash.take() {
-            if events.send(ev).await.is_err() {
-                return;
+        // The end is told first, at once (that channel never fills), with the count of what is
+        // owed; then what was read but not handed over goes.
+        let total = sent.load(Ordering::Acquire) + stash.is_some() as u64;
+        let _ = life.send(Life { path: id, reason, total });
+        if let Some(data) = stash.take() {
+            if events.send(PathEvent { path: id, data }).await.is_ok() {
+                sent.fetch_add(1, Ordering::AcqRel);
             }
         }
-        let _ = events.send(PathEvent::Closed { path: id, reason }).await;
     });
-    handle
+    PathHandle { id, cmd, pending, progress, sent, abort: join.abort_handle() }
 }
 
 /// What the session hands the actor to send.
@@ -287,6 +321,14 @@ pub(super) enum Outbound {
     Data(Bytes),
     /// A flush or linger, kept in order with the data before it.
     Drain { within: Duration, linger: bool, done: oneshot::Sender<()> },
+}
+
+/// What the session says about itself when it first gets a second path.
+pub struct MuxInit {
+    pub role: Role,
+    /// What kind of path the login path is.
+    pub initial: PathKind,
+    pub events: mpsc::UnboundedSender<MuxEvent>,
 }
 
 /// What the actor needs besides data.
@@ -309,6 +351,12 @@ pub enum MuxEvent {
 }
 
 impl MuxEvent {
+    /// Whether messages of the direction this side receives may have been lost with a path that
+    /// broke: what the controlled side has to answer by letting go of what the peer held down.
+    pub fn may_have_lost_input(&self, role: Role) -> bool {
+        matches!(*self, MuxEvent::FellBack { dir, .. } if dir == role.in_dir())
+    }
+
     /// Whether `dir` (as seen by the side that has `role`) is on another path because of this.
     pub fn moves(&self, role: Role, dir: Direction) -> bool {
         match *self {
@@ -479,34 +527,26 @@ impl base::msg_sink::MsgSink for SessionIo {
 }
 
 impl SessionIo {
-    /// Turns a `Single` session into a `Multipath` one over the same stream, which becomes
-    /// `INITIAL_PATH` (of `initial`). Only a session that really gets a second path pays for the
-    /// mux. Does nothing to a session that is one already.
-    pub fn ensure_multipath(
-        &mut self,
-        role: Role,
-        initial: PathKind,
-        events: mpsc::UnboundedSender<MuxEvent>,
-    ) {
-        if !matches!(self, SessionIo::Single(_)) {
-            return;
-        }
-        // `Multipath` needs a mux, and the mux needs the stream: make it from a stream taken out
-        // of the enum, with a throwaway in its place that is replaced at once.
-        let placeholder = SessionIo::Multipath(SessionMux::closed());
-        if let SessionIo::Single(first) = std::mem::replace(self, placeholder) {
-            *self = SessionIo::Multipath(SessionMux::new(role, initial, first, events));
-        }
-    }
-
-    /// Adds a further path to a `Multipath` session; `false` when it is not one.
+    /// Adds a further path. A `Single` session becomes a `Multipath` one here, over the same
+    /// stream, which turns into `INITIAL_PATH` (as `init` says): this is the only way into the mux,
+    /// so a session pays for it only when it really gets a second path. `false` when the actor
+    /// takes no more.
     pub fn add_path(
         &mut self,
+        init: MuxInit,
         id: PathId,
         kind: PathKind,
         io: impl PathIo,
         guard: Option<Box<dyn Any + Send>>,
     ) -> bool {
+        if matches!(self, SessionIo::Single(_)) {
+            // `Multipath` needs a mux, and the mux needs the stream: make it from a stream taken
+            // out of the enum, with a throwaway in its place that is replaced at once.
+            let placeholder = SessionIo::Multipath(SessionMux::closed());
+            if let SessionIo::Single(first) = std::mem::replace(self, placeholder) {
+                *self = SessionIo::Multipath(SessionMux::new(init.role, init.initial, first, init.events));
+            }
+        }
         match self {
             SessionIo::Multipath(m) => m.add_path(id, kind, io, guard),
             SessionIo::Single(_) => false,

@@ -235,8 +235,18 @@ impl SessionCore {
     }
 
     /// Give up a switch (timeout, bad ack); the old path stays active.
+    /// The epoch of the plan is spent: the marker went out, so the next switch is `epoch + 1`
+    /// whatever became of this one.
     pub fn abort_switch(&mut self, dir: Direction) -> Option<SwitchPlan> {
-        self.switching[dir.index()].take()
+        let plan = self.switching[dir.index()].take()?;
+        self.epoch[dir.index()] = self.epoch[dir.index()].max(plan.epoch);
+        Some(plan)
+    }
+
+    /// Marks `epoch` of `dir` spent without a switch (the peer aborted a marker not taken).
+    pub fn spend_epoch(&mut self, dir: Direction, epoch: u64) {
+        let i = dir.index();
+        self.epoch[i] = self.epoch[i].max(epoch);
     }
 
     pub fn remove_path(&mut self, id: PathId) -> Result<Removal, SessionError> {
@@ -253,6 +263,7 @@ impl SessionCore {
             if let Some(plan) = self.switching[i] {
                 if plan.from == id || plan.to == id {
                     self.switching[i] = None;
+                    self.epoch[i] = self.epoch[i].max(plan.epoch);
                     out.aborted.push(plan);
                 }
             }
@@ -411,8 +422,8 @@ mod tests {
         assert!(c.abort_switch(S2C).is_some());
         assert!(c.abort_switch(S2C).is_none());
         assert_eq!(c.active_path(S2C), Some(A));
-        // The epoch was not spent.
-        assert_eq!(c.begin_switch(S2C, B).unwrap().epoch, 1);
+        // The epoch is spent (the marker went out): the next switch is 2 on both ends.
+        assert_eq!(c.begin_switch(S2C, B).unwrap().epoch, 2);
     }
 
     #[test]

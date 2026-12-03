@@ -140,6 +140,19 @@ pub fn switch_marker(dir: Direction, epoch: u64, from: PathId, to: PathId) -> Me
     })
 }
 
+/// Cancels the switch of `epoch` whose marker is already on `from`: written on `from` behind it.
+pub fn switch_abort(dir: Direction, epoch: u64, from: PathId, to: PathId) -> Message {
+    wrap(|m| {
+        let mut b = MpSwitchMarker::new();
+        b.direction = dir.to_proto();
+        b.epoch = epoch;
+        b.from_path = from.0;
+        b.to_path = to.0;
+        b.abort = true;
+        m.set_switch_marker(b);
+    })
+}
+
 pub fn switch_marker_ack(dir: Direction, epoch: u64) -> Message {
     wrap(|m| {
         let mut b = MpSwitchMarkerAck::new();
