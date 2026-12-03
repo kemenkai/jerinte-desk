@@ -86,6 +86,10 @@ message LoginRequest {
   string avatar = 17;
   bytes trusted_device_v2_token = 18;
   bool trusted_device_v2_supported = 19;
+  // Fork extension: the highest multipath protocol version the controlling side speaks (see
+  // `MultipathMessage`); 0 or absent = none. Multipath is on only when `Features.multipath_version`
+  // of the controlled side is also set; the session then runs at the lower of the two.
+  uint32 multipath_version = 100;
 }
 
 message Terminal {
@@ -109,6 +113,9 @@ message Features {
   // controlling side asks a peer through the relay for more than the best preset only if it says
   // so; one from before the field jumps to whatever it is asked.
   bool measured_qos = 100;
+  // Fork extension: the highest multipath protocol version the controlled side speaks; 0 = none.
+  // Counterpart of `LoginRequest.multipath_version`.
+  uint32 multipath_version = 101;
 }
 
 message CodecAbility {
@@ -1097,5 +1104,157 @@ message Message {
     PortForwardChannel port_forward_channel = 33;
     // Auto Login: the peer types the password only if it is at its logon or lock screen.
     OSLogin os_login = 34;
+    // Fork extension (high range, an old peer ignores it): multipath session control, see
+    // `MultipathMessage`. Tags used here: 100.
+    MultipathMessage multipath = 100;
   }
+}
+
+// ---- Fork extension: multipath sessions -------------------------------------------------------
+// One login session that can run over several transport paths. The first path logs in as usual;
+// then the client sends `MpBind` over it (encrypted, authenticated), and every later path proves
+// it belongs to the same session with `MpAttachHello` instead of logging in again.
+//
+// Only sent when both sides advertise `multipath_version` (LoginRequest 100 / Features 101).
+// Everything here travels inside `Message.multipath` (tag 100); an old peer ignores that tag.
+//
+// Attach flow on a new path, after the usual identity handshake:
+//   client -> MpAttachInit -> server -> MpAttachChallenge -> client -> MpAttachHello
+//   -> server -> MpAttachAck (accepted, or refused with a reason).
+// Path switch, per direction (the sender of that direction drives it):
+//   sender writes MpSwitchMarker on the old path, receiver answers MpSwitchMarkerAck,
+//   then the sender continues on the new path.
+message MultipathMessage {
+  // Field numbers of the oneof (the wrapper itself is `Message` tag 100):
+  //  1 bind, 2 bind_ack, 3 attach_init, 4 attach_challenge, 5 attach_hello, 6 attach_ack,
+  //  7 switch_marker, 8 switch_marker_ack, 9 path_ping, 10 path_pong, 11 path_event.
+  oneof union {
+    MpBind bind = 1;
+    MpBindAck bind_ack = 2;
+    MpAttachInit attach_init = 3;
+    MpAttachChallenge attach_challenge = 4;
+    MpAttachHello attach_hello = 5;
+    MpAttachAck attach_ack = 6;
+    MpSwitchMarker switch_marker = 7;
+    MpSwitchMarkerAck switch_marker_ack = 8;
+    MpPathPing path_ping = 9;
+    MpPathPong path_pong = 10;
+    MpPathEvent path_event = 11;
+  }
+}
+
+// What kind of transport a path is; part of the attach proof.
+enum MpPathKind {
+  MpPathUnknown = 0;
+  MpPathTcp = 1;
+  MpPathUdp = 2;
+  MpPathRelay = 3;
+  MpPathWebrtc = 4;
+  MpPathWebsocket = 5;
+}
+
+// Which way the data flows: from the controlling side, or to it.
+enum MpDirection {
+  MpClientToServer = 0;
+  MpServerToClient = 1;
+}
+
+// Sent once over the first (authenticated, encrypted) path. `secret` is 32 random bytes the client
+// made; it is never sent again and never logged. `session_id` is 16 random bytes.
+message MpBind {
+  bytes session_id = 1;
+  bytes secret = 2;
+  uint32 version = 3;
+}
+
+message MpBindAck {
+  bytes session_id = 1;
+  bool accepted = 2;
+  // How many paths the controlled side allows in all, when accepted.
+  uint32 max_paths = 3;
+}
+
+// First message on a new path: asks for a challenge.
+message MpAttachInit {
+  bytes session_id = 1;
+  uint32 version = 2;
+}
+
+// One-use, short-lived. `ttl_ms` tells the client how long it may take.
+message MpAttachChallenge {
+  bytes challenge = 1;
+  uint32 ttl_ms = 2;
+}
+
+// proof = HMAC-SHA256(key derived from the secret, challenge, session_id, client_id, path_kind,
+// nonce, version); see src/session/auth.rs.
+message MpAttachHello {
+  bytes session_id = 1;
+  string client_id = 2;
+  MpPathKind path_kind = 3;
+  bytes nonce = 4;
+  bytes proof = 5;
+  uint32 version = 6;
+  // The challenge being answered, echoed so the verifier needs no per-connection state.
+  bytes challenge = 7;
+}
+
+message MpAttachAck {
+  bool accepted = 1;
+  // Set when accepted: the id the controlled side gave this path.
+  uint32 path_id = 2;
+  // Set when refused: MpRefusal.
+  MpRefusal reason = 3;
+}
+
+enum MpRefusal {
+  MpRefusalNone = 0;
+  MpRefusalUnsupported = 1;
+  MpRefusalUnknownSession = 2;
+  MpRefusalBadProof = 3;
+  MpRefusalExpired = 4;
+  MpRefusalReplay = 5;
+  MpRefusalLimit = 6;
+  MpRefusalRateLimited = 7;
+}
+
+// Written on the old path by the sender of `direction`, after its last message there; messages of
+// that direction after this go on `to_path`.
+message MpSwitchMarker {
+  MpDirection direction = 1;
+  uint64 epoch = 2;
+  uint32 from_path = 3;
+  uint32 to_path = 4;
+}
+
+message MpSwitchMarkerAck {
+  MpDirection direction = 1;
+  uint64 epoch = 2;
+}
+
+// RTT probe on one path; `pong` echoes `seq` and `sent_at_ms` unchanged.
+message MpPathPing {
+  uint32 path_id = 1;
+  uint64 seq = 2;
+  uint64 sent_at_ms = 3;
+}
+
+message MpPathPong {
+  uint32 path_id = 1;
+  uint64 seq = 2;
+  uint64 sent_at_ms = 3;
+}
+
+message MpPathEvent {
+  enum Kind {
+    Unknown = 0;
+    Attached = 1;
+    Warm = 2;
+    Active = 3;
+    Closed = 4;
+    Failed = 5;
+  }
+  uint32 path_id = 1;
+  Kind kind = 2;
+  string reason = 3;
 }

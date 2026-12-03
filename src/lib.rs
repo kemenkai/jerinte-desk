@@ -17,6 +17,8 @@ mod client;
 // Fork: the quality monitor's channel table.
 mod channel_monitor;
 mod lan;
+// Fork: multipath sessions (phase 0: protocol + pure session model, not wired in yet).
+mod session;
 // Fork: symmetric <-> cone UDP punch with port prediction (not wired into connections yet).
 mod sym_punch;
 #[cfg(not(any(target_os = "ios")))]
