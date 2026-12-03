@@ -888,7 +888,17 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ),
           if (!incomingOnly)
             SettingsTile.switchTile(
-              title: Text(translate('Enable WebRTC P2P connection')),
+              title: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(translate('Enable WebRTC P2P connection')),
+                  if (isOptionFixed(kOptionEnableWebrtc))
+                    Text(
+                      translate('Custom'),
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                ],
+              ),
               initialValue: _enableWebrtc,
               onToggle: isOptionFixed(kOptionEnableWebrtc)
                   ? null
@@ -912,9 +922,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 Theme.of(context).brightness == Brightness.light
                     ? 'Light Theme'
                     : 'Dark Theme')),
-            leading: Icon(Theme.of(context).brightness == Brightness.light
-                ? Icons.dark_mode
-                : Icons.light_mode),
+            leading: const Icon(Icons.brightness_6),
             onPressed: (context) {
               showThemeSettings(gFFI.dialogManager);
             },
@@ -1117,11 +1125,16 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
       ],
     );
     return isTabletLayout(context)
-        ? Align(
-            alignment: Alignment.topCenter,
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 720),
-              child: settings,
+        ? Container(
+            width: double.infinity,
+            height: double.infinity,
+            color: Theme.of(context).scaffoldBackgroundColor,
+            child: Align(
+              alignment: Alignment.topCenter,
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 720),
+                child: settings,
+              ),
             ),
           )
         : settings;

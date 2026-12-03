@@ -169,15 +169,25 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   ),
                 ),
                 const SizedBox(width: 16),
-                Obx(() => Text(
-                      translate(switch (stateGlobal.svcStatus.value) {
-                        SvcStatus.ready => 'Ready',
-                        SvcStatus.connecting => 'connecting_status',
-                        SvcStatus.notReady => 'not_ready_status',
-                      }),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    )),
+                AnimatedBuilder(
+                  animation: gFFI.serverModel,
+                  builder: (context, _) => Text(
+                    translate(gFFI.serverModel.isStart
+                        ? switch (stateGlobal.svcStatus.value) {
+                            SvcStatus.ready => 'Ready',
+                            SvcStatus.connecting => 'connecting_status',
+                            SvcStatus.notReady => 'not_ready_status',
+                          }
+                        : 'Service is not running'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: gFFI.serverModel.isStart
+                          ? null
+                          : Theme.of(context).disabledColor,
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
