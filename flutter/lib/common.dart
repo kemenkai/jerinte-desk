@@ -1175,9 +1175,6 @@ class CustomAlertDialog extends StatelessWidget {
         return KeyEventResult.ignored;
       },
       child: AlertDialog(
-          constraints: isTabletLayout(context)
-              ? const BoxConstraints(maxWidth: 560)
-              : null,
           scrollable: true,
           title: title,
           content: ConstrainedBox(
