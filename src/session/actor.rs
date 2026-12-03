@@ -147,6 +147,9 @@ impl PathIo for Box<dyn PathIo> {
     fn rx_progress(&self) -> Option<u64> {
         (**self).rx_progress()
     }
+    fn pending_rx_bytes(&self) -> usize {
+        (**self).pending_rx_bytes()
+    }
 }
 
 struct Entry {
@@ -158,6 +161,9 @@ struct Entry {
     /// is not judged by how long it has been idle.
     active_since: Instant,
     last_ping: Instant,
+    /// When something was last written to the path: a path that has been written to for a while
+    /// is pinged, so the peer hears from this side even when it has nothing to read.
+    last_write: std::cell::Cell<Instant>,
     /// While the session is suspect (a path that carries a direction went quiet) a standby is
     /// being asked whether it is there: since when. Its silence counts from then.
     probe_since: Option<Instant>,
@@ -340,7 +346,7 @@ impl Actor {
             h.knob(*k);
         }
         let now = Instant::now();
-        self.paths.insert(id, Entry { h, kind, _guard: guard, active_since: now, last_ping: now, probe_since: None });
+        self.paths.insert(id, Entry { h, kind, _guard: guard, active_since: now, last_ping: now, last_write: std::cell::Cell::new(now), probe_since: None });
         self.shared
             .path_count
             .store(self.paths.len(), std::sync::atomic::Ordering::Release);
@@ -419,6 +425,7 @@ impl Actor {
         let Some(e) = self.paths.get(&path) else {
             return;
         };
+        e.last_write.set(Instant::now());
         match o {
             Outbound::Data(b) => {
                 if !e.h.send(b) {
@@ -431,6 +438,7 @@ impl Actor {
 
     fn write_control(&self, path: PathId, m: &Message) {
         if let (Some(e), Ok(b)) = (self.paths.get(&path), m.write_to_bytes()) {
+            e.last_write.set(Instant::now());
             e.h.send(Bytes::from(b));
         }
     }
@@ -772,7 +780,11 @@ impl Actor {
             let silent = now.saturating_duration_since(base);
             if silent > dead_after {
                 dead.push((*id, silent));
-            } else if silent >= quiet && now.saturating_duration_since(e.last_ping) >= every {
+            } else if (silent >= quiet
+                || (carrying.contains(id)
+                    && now.saturating_duration_since(e.last_write.get()) >= t.ping_after))
+                && now.saturating_duration_since(e.last_ping) >= every
+            {
                 e.last_ping = now;
                 pings.push(*id);
             }

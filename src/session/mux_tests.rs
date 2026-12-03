@@ -35,6 +35,9 @@ struct Log {
     swallow_control: AtomicBool,
     /// After this long without traffic either way the link is closed (a relay server's idle timeout).
     idle_limit: Mutex<Option<Duration>>,
+    /// A message arriving slowly: its bytes show in `pending_rx_bytes`, and it is delivered at the
+    /// end (never, if there is none).
+    trickle: Mutex<Option<Trickle>>,
     /// Writes are accepted and go nowhere (a path whose packets are dropped).
     mute_writes: AtomicBool,
     /// Switch markers (not acks) are lost on reading.
@@ -58,6 +61,16 @@ impl Drop for End {
     fn drop(&mut self) {
         self.log.dropped.store(true, Ordering::SeqCst);
     }
+}
+
+struct Trickle {
+    start: tokio::time::Instant,
+    bytes_per_s: u64,
+    /// The bytes stop coming after this long.
+    stop_after: Option<Duration>,
+    /// The message is whole at this time after the start.
+    deliver_at: Option<Duration>,
+    frame_len: usize,
 }
 
 struct End {
@@ -114,6 +127,18 @@ impl PathIo for End {
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
         Box::pin(async move {
             loop {
+                // A message that is still coming in.
+                let tr = self.log.trickle.lock().unwrap().as_ref().map(|t| (t.start, t.deliver_at, t.frame_len));
+                if let Some((start, deliver_at, len)) = tr {
+                    match deliver_at {
+                        Some(at) => {
+                            tokio::time::sleep_until(start + at).await;
+                            *self.log.trickle.lock().unwrap() = None;
+                            return Some(Ok(BytesMut::from(&vec![0u8; len][..])));
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                }
                 while self.log.stall.load(Ordering::SeqCst) {
                     sleep(Duration::from_millis(5)).await;
                 }
@@ -145,6 +170,17 @@ impl PathIo for End {
 
     fn set_send_timeout(&mut self, ms: u64) {
         self.log.send_timeouts.lock().unwrap().push(ms);
+    }
+
+    fn pending_rx_bytes(&self) -> usize {
+        match &*self.log.trickle.lock().unwrap() {
+            Some(t) => {
+                let el = t.start.elapsed();
+                let el = t.stop_after.map_or(el, |s| el.min(s));
+                (el.as_secs_f64() * t.bytes_per_s as f64) as usize
+            }
+            None => 0,
+        }
     }
 
     fn linger(&mut self, _: Duration) -> BoxFuture<'_, ()> {
@@ -906,7 +942,7 @@ async fn a_marker_that_comes_before_the_mux_exists_is_kept_and_the_switch_comple
         server.add_path(PathId(2), PathKind::Tcp, sa, None); // the server switches at once
         let mut early = EarlyControl::default();
         let frame = timeout(Duration::from_secs(2), client.next()).await.unwrap().unwrap().unwrap();
-        assert!(early.offer(&frame), "it is a control frame");
+        assert_eq!(early.offer(&frame), Offered::Kept, "it is a control frame");
         // The client has the second path now and becomes a mux.
         let (ect, mut ec) = mpsc::unbounded_channel();
         let init = MuxInit {
@@ -1079,5 +1115,64 @@ async fn a_single_session_sends_nothing_of_its_own() {
     // Longer than the first ping would take (1 s) if there were a mux.
     assert!(timeout(Duration::from_millis(2500), peer.next()).await.is_err(), "nothing was sent");
     assert!(matches!(io, SessionIo::Single(_)));
+}
+
+// ---- liveness counts bytes arriving, not only whole messages ----
+
+#[tokio::test(start_paused = true)]
+async fn a_large_message_that_takes_six_seconds_does_not_make_a_healthy_path_look_dead() {
+    let mut d = duo(fast());
+    *d.relay_logs.0.trickle.lock().unwrap() = Some(Trickle {
+        start: tokio::time::Instant::now(),
+        bytes_per_s: 1_700_000,
+        stop_after: None,
+        deliver_at: Some(Duration::from_secs(6)),
+        frame_len: 10_000_000,
+    });
+    // The only path is busy taking a 10 MB frame for 6 s (pongs wait behind it).
+    let r = timeout(Duration::from_secs(10), d.c.next()).await.expect("in time").unwrap().unwrap();
+    assert_eq!(r.len(), 10_000_000);
+    assert_eq!(d.c.path_count(), 1, "the path was not given up on");
+    d.s.send_bytes(Bytes::from("after")).await.unwrap();
+    assert_eq!(recv_n(&mut d.c, 1).await, ["after"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_path_whose_bytes_stop_for_three_seconds_is_dead_all_the_same() {
+    let mut d = duo(fast());
+    let t = tokio::time::Instant::now();
+    *d.relay_logs.0.trickle.lock().unwrap() = Some(Trickle {
+        start: t,
+        bytes_per_s: 1_000_000,
+        stop_after: Some(Duration::from_secs(1)), // bytes for a second, then nothing
+        deliver_at: None,
+        frame_len: 10_000_000,
+    });
+    let r = timeout(Duration::from_secs(10), d.c.next()).await.expect("the stream ends");
+    assert!(matches!(r, Some(Err(_)) | None), "{r:?}");
+    let el = t.elapsed();
+    assert!(el >= Duration::from_secs(3) && el <= Duration::from_secs(6), "ended after {el:?}");
+}
+
+#[test]
+fn the_early_control_buffer_is_bounded_and_says_so() {
+    use super::wire;
+    let marker = |e: u64| {
+        wire::switch_marker(Role::Server.out_dir(), e, PathId(1), PathId(2)).write_to_bytes().unwrap()
+    };
+    let mut b = EarlyControl::default();
+    for e in 1..=16 {
+        assert_eq!(b.offer(&marker(e)), Offered::Kept);
+    }
+    assert_eq!(b.offer(&marker(17)), Offered::Dropped, "the count is capped");
+    assert_eq!(b.take().len(), 16);
+    // By bytes: a frame that is mostly text.
+    let big = wire::path_event(PathId(2), base::message_proto::mp_path_event::Kind::Closed, &"x".repeat(70_000))
+        .write_to_bytes()
+        .unwrap();
+    assert_eq!(b.offer(&big), Offered::Dropped);
+    // What is not for the buffer is not claimed.
+    assert_eq!(b.offer(b"plain business message"), Offered::NotControl);
+    assert_eq!(b.offer(&marker(1)), Offered::Kept, "and it has room again");
 }
 

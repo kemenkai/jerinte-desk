@@ -92,6 +92,12 @@ pub trait PathIo: Send + 'static {
     fn rx_progress(&self) -> Option<u64> {
         None
     }
+    /// Bytes of a message that have arrived and wait for the rest of it: how a large message that
+    /// is still coming in shows. For liveness, with `rx_progress`; 0 where the transport does
+    /// not tell.
+    fn pending_rx_bytes(&self) -> usize {
+        0
+    }
 }
 
 impl PathIo for Stream {
@@ -128,6 +134,15 @@ impl PathIo for Stream {
 
     fn rx_progress(&self) -> Option<u64> {
         Stream::rx_progress(self)
+    }
+
+    fn pending_rx_bytes(&self) -> usize {
+        match self {
+            // What the codec has read of the message it is still waiting to complete (TCP, and
+            // KCP, which is framed the same way).
+            Stream::Tcp(s) => s.0.read_buffer().len(),
+            _ => 0,
+        }
     }
 }
 
@@ -269,6 +284,11 @@ pub fn spawn_path(
         let last_read_ms = lr2;
         let mut stash: Option<BytesMut> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
+        // Liveness is bytes arriving, not only whole messages: a key frame of megabytes on a slow
+        // link is a long time between messages. What the transport has taken of one in progress
+        // (`completed` + the part waiting) is a counter that advances while the peer is sending.
+        let mut completed: u64 = 0;
+        let mut seen = (0u64, None::<u64>);
         let reason = loop {
             tokio::select! {
                 // Commands first, so a close is not starved by a busy reader.
@@ -312,6 +332,7 @@ pub fn spawn_path(
                 },
                 m = io.next_message(), if stash.is_none() => match m {
                     Some(Ok(data)) => {
+                        completed += data.len() as u64;
                         last_read_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
                         stash = Some(data)
                     }
@@ -319,12 +340,15 @@ pub fn spawn_path(
                     None => break CloseReason::Eof,
                 },
                 _ = tick.tick() => {
-                    progress.store(io.rx_progress().unwrap_or(NO_PROGRESS), Ordering::Release);
-                    // A message waiting for the actor is the transport alive, and no read
-                    // happens until it is taken.
-                    if stash.is_some() {
+                    let rx = io.rx_progress();
+                    progress.store(rx.unwrap_or(NO_PROGRESS), Ordering::Release);
+                    let now_seen = (completed + io.pending_rx_bytes() as u64, rx);
+                    // A message waiting for the actor is the transport alive (no read happens
+                    // until it is taken); so is a transport whose byte counters advance.
+                    if stash.is_some() || now_seen != seen {
                         last_read_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
                     }
+                    seen = now_seen;
                 }
             }
         };
@@ -361,35 +385,66 @@ pub struct MuxInit {
 
 /// Mux control frames (switch marker, ack, abort, path event) that arrive on a session that is
 /// still a plain stream: kept, in order, for the mux to take as its first input. Dropping them
-/// is what loses a peer's switch that began before this side had the second path.
+/// is what loses a peer's switch that began before this side had the second path. Bounded by
+/// count and bytes; what does not fit is dropped, and said so once.
 #[derive(Default)]
-pub struct EarlyControl(Vec<BytesMut>);
+pub struct EarlyControl {
+    frames: Vec<BytesMut>,
+    bytes: usize,
+    warned: bool,
+}
 
 /// Most frames kept: a few switches' worth.
 const EARLY_CONTROL_CAP: usize = 16;
+/// Most bytes kept (a marker is tens of bytes).
+const EARLY_CONTROL_BYTES: usize = 64 * 1024;
+
+/// What `EarlyControl::offer` did with a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offered {
+    /// Not a mux control frame (or a bind ack): not for this buffer.
+    NotControl,
+    Kept,
+    /// A control frame that did not fit.
+    Dropped,
+}
 
 impl EarlyControl {
-    /// Keeps `data` if it is a mux control frame other than a bind ack; `true` when it was one.
-    pub fn offer(&mut self, data: &[u8]) -> bool {
+    /// Keeps `data` if it is a mux control frame other than a bind ack and there is room.
+    pub fn offer(&mut self, data: &[u8]) -> Offered {
         if !actor::is_control(data) {
-            return false;
+            return Offered::NotControl;
         }
         let Ok(msg) = base::message_proto::Message::parse_from_bytes(data) else {
-            return false;
+            return Offered::NotControl;
         };
         use base::message_proto::multipath_message::Union;
-        let keep = matches!(
+        let wanted = matches!(
             super::wire::multipath(&msg).and_then(|m| m.union.as_ref()),
             Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_))
         );
-        if keep && self.0.len() < EARLY_CONTROL_CAP {
-            self.0.push(BytesMut::from(data));
+        if !wanted {
+            return Offered::NotControl;
         }
-        keep
+        if self.frames.len() >= EARLY_CONTROL_CAP || self.bytes + data.len() > EARLY_CONTROL_BYTES {
+            if !self.warned {
+                self.warned = true;
+                hbb_common::log::warn!(
+                    "[CONN-MP] early control buffer full ({} frames, {} bytes): further frames are dropped",
+                    self.frames.len(),
+                    self.bytes
+                );
+            }
+            return Offered::Dropped;
+        }
+        self.bytes += data.len();
+        self.frames.push(BytesMut::from(data));
+        Offered::Kept
     }
 
     pub fn take(&mut self) -> Vec<BytesMut> {
-        std::mem::take(&mut self.0)
+        self.bytes = 0;
+        std::mem::take(&mut self.frames)
     }
 }
 

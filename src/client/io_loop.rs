@@ -291,6 +291,9 @@ impl<T: InvokeUiSession> Remote<T> {
         {
             Ok((((peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server)), legs)) => {
                 self.legs = legs;
+                // Nothing of an earlier connection is carried into this one (a `Remote` serves
+                // one, but what is kept for a mux is cleared all the same).
+                self.early_control = Default::default();
                 self.primary_kind = if direct {
                     leg_kind(direct, stream_type).unwrap_or(PathKind::Tcp)
                 } else {
@@ -2879,7 +2882,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => None,
                     }) {
                         self.on_bind_ack(ack);
-                    } else if self.early_control.offer(data) {
+                    } else if self.early_control.offer(data) == crate::session::mux::Offered::Kept {
                         // A switch of the peer's began before this side has the second path
                         // (or a mux): kept for the mux to take first.
                         log::info!("[CONN-MP] control frame before the mux, kept");

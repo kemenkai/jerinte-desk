@@ -3400,7 +3400,7 @@ impl Connection {
                 let mut msg = Message::new();
                 msg.set_multipath(m);
                 if let Ok(bytes) = msg.write_to_bytes() {
-                    if self.early_control.offer(&bytes) {
+                    if self.early_control.offer(&bytes) == crate::session::mux::Offered::Kept {
                         log::info!("#{} [CONN-MP] control frame before the mux, kept", self.inner.id());
                     }
                 }

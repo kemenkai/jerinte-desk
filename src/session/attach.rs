@@ -74,6 +74,34 @@ impl PathIo for LegIo {
     ) -> BoxFuture<'_, Option<Result<hbb_common::bytes::BytesMut, std::io::Error>>> {
         self.stream.next_message()
     }
+
+    fn set_send_timeout(&mut self, ms: u64) {
+        PathIo::set_send_timeout(&mut self.stream, ms)
+    }
+
+    fn set_raw(&mut self) {
+        PathIo::set_raw(&mut self.stream)
+    }
+
+    fn set_max_packet_length(&mut self, n: usize) {
+        PathIo::set_max_packet_length(&mut self.stream, n)
+    }
+
+    fn flush(&mut self, within: Duration) -> BoxFuture<'_, ()> {
+        PathIo::flush(&mut self.stream, within)
+    }
+
+    fn linger(&mut self, within: Duration) -> BoxFuture<'_, ()> {
+        PathIo::linger(&mut self.stream, within)
+    }
+
+    fn rx_progress(&self) -> Option<u64> {
+        PathIo::rx_progress(&self.stream)
+    }
+
+    fn pending_rx_bytes(&self) -> usize {
+        PathIo::pending_rx_bytes(&self.stream)
+    }
 }
 
 async fn send(io: &mut impl PathIo, msg: &Message) -> Result<(), AttachFailure> {
