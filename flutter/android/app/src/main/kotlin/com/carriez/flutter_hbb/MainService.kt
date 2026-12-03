@@ -65,6 +65,9 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int) {
+        if (shouldBlockRemoteInput(mediaProjectionRequestPending, mediaProjection != null)) {
+            return
+        }
         // turn on screen with LEFT_DOWN when screen off
         if (!powerManager.isInteractive && (kind == 0 || mask == LEFT_DOWN)) {
             if (wakeLock.isHeld) {
@@ -90,6 +93,9 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustKeyEventInput(input: ByteArray) {
+        if (shouldBlockRemoteInput(mediaProjectionRequestPending, mediaProjection != null)) {
+            return
+        }
         InputService.ctx?.onKeyEvent(input)
     }
 
@@ -192,12 +198,21 @@ class MainService : Service() {
         private var _isReady = false // media permission ready status
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
+        @Volatile private var mediaProjectionRequestPending = false
         val isReady: Boolean
             get() = _isReady
         val isStart: Boolean
             get() = _isStart
         val isAudioStart: Boolean
             get() = _isAudioStart
+
+        internal fun setMediaProjectionRequestPending(pending: Boolean) {
+            mediaProjectionRequestPending = pending
+        }
+
+        internal fun shouldBlockRemoteInput(requestPending: Boolean, projectionAvailable: Boolean): Boolean {
+            return !projectionAvailable && requestPending
+        }
     }
 
     private val logTag = "LOG_SERVICE"
@@ -211,7 +226,6 @@ class MainService : Service() {
     private var mediaProjectionCallback: MediaProjection.Callback? = null
     private var captureRestartPending = false
     private var captureRestartInVoiceCall = false
-    private var mediaProjectionRequestPending = false
     private val mediaProjectionResultReceiver =
         object : ResultReceiver(Handler(Looper.getMainLooper())) {
             override fun onReceiveResult(resultCode: Int, resultData: Bundle?) {
@@ -493,7 +507,6 @@ class MainService : Service() {
             }
             return
         }
-        mediaProjectionRequestPending = false
         if (wasCapturing) {
             stopCapture()
         }
@@ -510,6 +523,7 @@ class MainService : Service() {
         mediaProjection = projection
         mediaProjectionCallback = callback
         _isReady = true
+        mediaProjectionRequestPending = false
         checkMediaPermission()
         if (restartCapture) {
             captureRestartPending = false
