@@ -210,6 +210,30 @@ impl SessionCore {
         Ok(plan)
     }
 
+    /// Puts `dir` on `to` without a marker: the path that carried it is gone (see `Removal`).
+    /// A switch of `dir` in flight is dropped.
+    pub fn fallback(&mut self, dir: Direction, to: PathId) -> Result<(), SessionError> {
+        if !self.paths.contains_key(&to) {
+            return Err(SessionError::UnknownPath);
+        }
+        let i = dir.index();
+        let was = self.active[i];
+        self.active[i] = Some(to);
+        self.switching[i] = None;
+        if let Some(p) = self.paths.get_mut(&to) {
+            if p.state == PathState::Pending {
+                p.state = PathState::Warm;
+            }
+        }
+        self.refresh_state(to);
+        if let Some(w) = was {
+            if self.paths.contains_key(&w) {
+                self.refresh_state(w);
+            }
+        }
+        Ok(())
+    }
+
     /// Give up a switch (timeout, bad ack); the old path stays active.
     pub fn abort_switch(&mut self, dir: Direction) -> Option<SwitchPlan> {
         self.switching[dir.index()].take()

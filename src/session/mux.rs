@@ -3,31 +3,73 @@
 //!
 //! - `SessionIo::Single` forwards every call to the one `Stream`, nothing else: no task, no
 //!   channel, no buffer. A session that did not negotiate multipath is always this.
-//! - `SessionIo::Multipath` is the skeleton of the multi-path mux: one task per path owns its
-//!   stream (through `PathIo`), the mux gets their messages and close events over one channel and
-//!   sends through one point. Ordering across paths (`order.rs`) and the switch are not wired yet.
+//! - `SessionIo::Multipath` is a `SessionMux`: a handle on an actor task (`actor.rs`) that owns
+//!   the session's paths. Every path is a task of its own that owns its stream (through
+//!   `PathIo`), reading and writing; the actor is the one ordering point for what goes out and
+//!   what comes in, runs the switch protocol and keeps the path table.
 
-use std::{collections::HashMap, io, time::Duration};
+use std::{
+    any::Any,
+    io,
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use hbb_common::{
     anyhow::anyhow,
     bytes::{Bytes, BytesMut},
     futures::future::BoxFuture,
     protobuf::Message as _,
-    tokio::{self, sync::mpsc},
+    tokio::{
+        self,
+        sync::{mpsc, oneshot},
+        task::JoinHandle,
+    },
     ResultType, Stream,
 };
 
-use super::path::PathId;
+use super::{
+    actor,
+    path::{Direction, PathId, PathKind},
+};
 
 /// The path every session starts on: the one it logged in over. `MpBindAck` carries no path id,
 /// so both sides rely on this constant.
 pub const INITIAL_PATH: PathId = PathId(1);
 
-/// Messages a path may have queued towards its writer before senders wait.
-const PATH_QUEUE: usize = 64;
-/// Events (messages, closes) the paths may have queued towards the mux before they wait.
+/// Events (messages, closes) the paths may have queued towards the actor before they wait.
 const EVENT_QUEUE: usize = 64;
+/// Messages the session may have queued towards the actor, and the actor towards the session.
+const SESSION_QUEUE: usize = 64;
+/// Bytes queued on one path's writer before the actor stops taking more from the session.
+pub(super) const PATH_PENDING_LIMIT: usize = 4 * 1024 * 1024;
+
+/// Which end of the session this is. The controlling side sends client-to-server data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Client,
+    Server,
+}
+
+impl Role {
+    /// The direction this side sends in.
+    pub fn out_dir(self) -> Direction {
+        match self {
+            Role::Client => Direction::ClientToServer,
+            Role::Server => Direction::ServerToClient,
+        }
+    }
+
+    pub fn in_dir(self) -> Direction {
+        match self {
+            Role::Client => Direction::ServerToClient,
+            Role::Server => Direction::ClientToServer,
+        }
+    }
+}
 
 /// One transport path as the mux sees it. Production: a `Stream`; tests: a fake.
 pub trait PathIo: Send + 'static {
@@ -35,6 +77,21 @@ pub trait PathIo: Send + 'static {
     fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>>;
     /// The next message; `None` when the path ended.
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>>;
+
+    // What the `Stream` knobs mean here: each path has its own, the mux applies one setting to
+    // every path. The defaults are for transports (and fakes) that have none.
+    fn set_send_timeout(&mut self, _ms: u64) {}
+    fn set_raw(&mut self) {}
+    fn set_max_packet_length(&mut self, _n: usize) {}
+    fn flush(&mut self, _within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn linger(&mut self, _within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn rx_progress(&self) -> Option<u64> {
+        None
+    }
 }
 
 impl PathIo for Stream {
@@ -45,13 +102,48 @@ impl PathIo for Stream {
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
         Box::pin(self.next())
     }
+
+    fn set_send_timeout(&mut self, ms: u64) {
+        Stream::set_send_timeout(self, ms)
+    }
+
+    fn set_raw(&mut self) {
+        Stream::set_raw(self)
+    }
+
+    fn set_max_packet_length(&mut self, n: usize) {
+        Stream::set_max_packet_length(self, n)
+    }
+
+    fn flush(&mut self, within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(Stream::flush(self, within))
+    }
+
+    fn linger(&mut self, within: Duration) -> BoxFuture<'_, ()> {
+        Box::pin(Stream::linger(self, within))
+    }
+
+    fn rx_progress(&self) -> Option<u64> {
+        Stream::rx_progress(self)
+    }
 }
 
-/// What the mux asks of a path task.
-#[derive(Debug)]
+/// A setting every path gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Knob {
+    SendTimeout(u64),
+    Raw,
+    MaxPacket(usize),
+}
+
+/// What the actor asks of a path task.
 pub enum PathCommand {
     Send(Bytes),
     Close,
+    Knob(Knob),
+    /// Waits (after everything sent before it) for the transport to have taken the data in, or
+    /// for the peer to have read it when `linger`.
+    Drain { within: Duration, linger: bool, done: oneshot::Sender<()> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +158,7 @@ pub enum CloseReason {
     Requested,
 }
 
-/// What a path task reports to the mux.
+/// What a path task reports to the actor.
 #[derive(Debug)]
 pub enum PathEvent {
     Message { path: PathId, data: BytesMut },
@@ -74,135 +166,271 @@ pub enum PathEvent {
     Closed { path: PathId, reason: CloseReason },
 }
 
-/// The mux's handle on a running path task.
+const NO_PROGRESS: u64 = u64::MAX;
+
+/// The actor's handle on a running path task.
 #[derive(Debug, Clone)]
 pub struct PathHandle {
     pub id: PathId,
-    cmd: mpsc::Sender<PathCommand>,
+    cmd: mpsc::UnboundedSender<PathCommand>,
+    /// Bytes handed to the writer and not yet written.
+    pending: Arc<AtomicUsize>,
+    /// The transport's `rx_progress`, refreshed by the task (`NO_PROGRESS` for none).
+    progress: Arc<AtomicU64>,
 }
 
 impl PathHandle {
     /// `false` when the path is gone.
-    pub async fn send(&self, bytes: Bytes) -> bool {
-        self.cmd.send(PathCommand::Send(bytes)).await.is_ok()
+    pub fn send(&self, bytes: Bytes) -> bool {
+        self.pending.fetch_add(bytes.len(), Ordering::AcqRel);
+        self.cmd.send(PathCommand::Send(bytes)).is_ok()
     }
 
-    pub async fn close(&self) {
-        let _ = self.cmd.send(PathCommand::Close).await;
+    pub fn close(&self) {
+        let _ = self.cmd.send(PathCommand::Close);
+    }
+
+    pub fn knob(&self, k: Knob) {
+        let _ = self.cmd.send(PathCommand::Knob(k));
+    }
+
+    pub fn drain(&self, within: Duration, linger: bool, done: oneshot::Sender<()>) {
+        let _ = self.cmd.send(PathCommand::Drain { within, linger, done });
+    }
+
+    pub fn pending_bytes(&self) -> usize {
+        self.pending.load(Ordering::Acquire)
+    }
+
+    pub fn progress(&self) -> Option<u64> {
+        match self.progress.load(Ordering::Acquire) {
+            NO_PROGRESS => None,
+            n => Some(n),
+        }
     }
 }
 
 /// Starts the task that owns `io`. It ends, after one `Closed` event, when the path ends or fails,
-/// when asked to close, or when every handle is dropped.
+/// when asked to close, or when every handle is dropped. Reading never holds up writing: a message
+/// the actor has no room for yet waits in the task while commands go on.
 pub fn spawn_path(
     id: PathId,
     mut io: impl PathIo,
     events: mpsc::Sender<PathEvent>,
 ) -> PathHandle {
-    let (cmd, mut cmd_rx) = mpsc::channel(PATH_QUEUE);
+    let (cmd, mut cmd_rx) = mpsc::unbounded_channel();
+    let pending = Arc::new(AtomicUsize::new(0));
+    let progress = Arc::new(AtomicU64::new(NO_PROGRESS));
+    let handle = PathHandle { id, cmd, pending: pending.clone(), progress: progress.clone() };
     tokio::spawn(async move {
+        let mut stash: Option<PathEvent> = None;
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
         let reason = loop {
             tokio::select! {
                 // Commands first, so a close is not starved by a busy reader.
                 biased;
                 c = cmd_rx.recv() => match c {
                     Some(PathCommand::Send(b)) => {
-                        if let Err(e) = io.send_message(b).await {
+                        let n = b.len();
+                        let r = io.send_message(b).await;
+                        pending.fetch_sub(n, Ordering::AcqRel);
+                        if let Err(e) = r {
                             break CloseReason::WriteError(e.to_string());
                         }
                     }
+                    Some(PathCommand::Knob(k)) => match k {
+                        Knob::SendTimeout(ms) => io.set_send_timeout(ms),
+                        Knob::Raw => io.set_raw(),
+                        Knob::MaxPacket(n) => io.set_max_packet_length(n),
+                    },
+                    Some(PathCommand::Drain { within, linger, done }) => {
+                        if linger {
+                            io.linger(within).await;
+                        } else {
+                            io.flush(within).await;
+                        }
+                        let _ = done.send(());
+                    }
                     Some(PathCommand::Close) | None => break CloseReason::Requested,
                 },
-                m = io.next_message() => match m {
-                    Some(Ok(data)) => {
-                        if events.send(PathEvent::Message { path: id, data }).await.is_err() {
-                            return; // the mux is gone
+                permit = events.reserve(), if stash.is_some() => match permit {
+                    Ok(p) => {
+                        if let Some(ev) = stash.take() {
+                            p.send(ev);
                         }
                     }
+                    Err(_) => return, // the actor is gone
+                },
+                m = io.next_message(), if stash.is_none() => match m {
+                    Some(Ok(data)) => stash = Some(PathEvent::Message { path: id, data }),
                     Some(Err(e)) => break CloseReason::ReadError(e.to_string()),
                     None => break CloseReason::Eof,
                 },
+                _ = tick.tick() => {
+                    progress.store(io.rx_progress().unwrap_or(NO_PROGRESS), Ordering::Release);
+                }
             }
         };
+        // What was read comes before the end.
+        if let Some(ev) = stash.take() {
+            if events.send(ev).await.is_err() {
+                return;
+            }
+        }
         let _ = events.send(PathEvent::Closed { path: id, reason }).await;
     });
-    PathHandle { id, cmd }
+    handle
 }
 
-/// The multi-path side of a session. Skeleton: it sends on the active path and delivers what the
-/// paths deliver, in arrival order; per-direction switching and ordering come with the later tasks.
+/// What the session hands the actor to send.
+pub(super) enum Outbound {
+    Data(Bytes),
+    /// A flush or linger, kept in order with the data before it.
+    Drain { within: Duration, linger: bool, done: oneshot::Sender<()> },
+}
+
+/// What the actor needs besides data.
+pub(super) enum Ctl {
+    AddPath { id: PathId, kind: PathKind, io: Box<dyn PathIo>, guard: Option<Box<dyn Any + Send>> },
+    Knob(Knob),
+    #[cfg(test)]
+    ClosePath(PathId),
+}
+
+/// What the session may want to react to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuxEvent {
+    /// This side's sending direction moved to another path (the switch committed).
+    OutSwitched { to: PathId, kind: PathKind },
+    /// The peer's sending direction moved: its marker came in.
+    InSwitched { to: PathId, kind: PathKind },
+    /// The path that carried a direction broke and the direction went to a path that was left.
+    FellBack { dir: Direction, to: PathId },
+}
+
+pub(super) type Inbound = Result<BytesMut, io::Error>;
+
+/// State the actor shares with the handle.
+#[derive(Default)]
+pub(super) struct Shared {
+    /// `rx_progress` of the path the inbound direction is on.
+    pub(super) in_progress: Mutex<Option<PathHandle>>,
+    pub(super) path_count: AtomicUsize,
+}
+
+/// The multi-path side of a session.
 pub struct SessionMux {
-    events: mpsc::Receiver<PathEvent>,
-    events_tx: mpsc::Sender<PathEvent>,
-    paths: HashMap<PathId, PathHandle>,
-    active: PathId,
+    out_tx: mpsc::Sender<Outbound>,
+    ctl_tx: mpsc::UnboundedSender<Ctl>,
+    inbound: mpsc::Receiver<Inbound>,
+    events: mpsc::UnboundedReceiver<MuxEvent>,
+    shared: Arc<Shared>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drop for SessionMux {
+    fn drop(&mut self) {
+        // The paths end with the actor: their handles go, their tasks close the streams.
+        if let Some(t) = &self.task {
+            t.abort();
+        }
+    }
 }
 
 impl SessionMux {
-    /// A mux over the path the session logged in over, which becomes `INITIAL_PATH`.
-    pub fn new(first: impl PathIo) -> Self {
-        let mut mux = Self::empty();
-        mux.add_path(INITIAL_PATH, first);
-        mux
+    /// A mux over the path the session logged in over, which becomes `INITIAL_PATH` (of `kind`).
+    pub fn new(role: Role, kind: PathKind, first: impl PathIo) -> Self {
+        Self::with_timing(role, kind, first, actor::Timing::default())
     }
 
-    fn empty() -> Self {
-        let (events_tx, events) = mpsc::channel(EVENT_QUEUE);
-        Self { events, events_tx, paths: HashMap::new(), active: INITIAL_PATH }
+    pub fn with_timing(role: Role, kind: PathKind, first: impl PathIo, timing: actor::Timing) -> Self {
+        let (out_tx, out_rx) = mpsc::channel(SESSION_QUEUE);
+        let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+        let (inbound_tx, inbound) = mpsc::channel(SESSION_QUEUE);
+        let (ev_tx, events) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared::default());
+        let task = tokio::spawn(actor::run(actor::Parts {
+            role,
+            first: (kind, Box::new(first)),
+            out_rx,
+            ctl_rx,
+            inbound_tx,
+            events: ev_tx,
+            shared: shared.clone(),
+            timing,
+        }));
+        Self { out_tx, ctl_tx, inbound, events, shared, task: Some(task) }
     }
 
-    /// Adds a path; the caller picked an id not in use. Returns `false` (and drops `io`) when it is.
-    pub fn add_path(&mut self, id: PathId, io: impl PathIo) -> bool {
-        if self.paths.contains_key(&id) {
-            return false;
-        }
-        let h = spawn_path(id, io, self.events_tx.clone());
-        self.paths.insert(id, h);
-        true
-    }
-
-    pub fn active(&self) -> PathId {
-        self.active
+    /// A mux with nothing behind it: every send fails and nothing comes in. Only a stand-in while
+    /// a session is being turned from `Single` into `Multipath`.
+    fn closed() -> Self {
+        let (out_tx, _) = mpsc::channel(1);
+        let (ctl_tx, _) = mpsc::unbounded_channel();
+        let (_, inbound) = mpsc::channel(1);
+        let (_, events) = mpsc::unbounded_channel();
+        Self { out_tx, ctl_tx, inbound, events, shared: Default::default(), task: None }
     }
 
     pub fn path_count(&self) -> usize {
-        self.paths.len()
+        self.shared.path_count.load(Ordering::Acquire)
+    }
+
+    /// Adds a further path; the actor refuses (and closes) one whose id is in use or that does not
+    /// fit. `guard` lives as long as the path does.
+    pub fn add_path(
+        &self,
+        id: PathId,
+        kind: PathKind,
+        io: impl PathIo,
+        guard: Option<Box<dyn Any + Send>>,
+    ) -> bool {
+        self.ctl_tx.send(Ctl::AddPath { id, kind, io: Box::new(io), guard }).is_ok()
     }
 
     pub async fn send_bytes(&mut self, bytes: Bytes) -> ResultType<()> {
-        let h = self.paths.get(&self.active).ok_or_else(|| anyhow!("no active path"))?;
-        if h.send(bytes).await {
-            Ok(())
-        } else {
-            Err(anyhow!("path {} is closed", self.active.0))
-        }
+        self.out_tx
+            .send(Outbound::Data(bytes))
+            .await
+            .map_err(|_| anyhow!("session closed"))
     }
 
     pub async fn send(&mut self, msg: &impl hbb_common::protobuf::Message) -> ResultType<()> {
         self.send_bytes(Bytes::from(msg.write_to_bytes()?)).await
     }
 
-    /// The next message from any path. The end of the active path ends the session's stream (a
-    /// failure as `Err`); an extra path closing is only dropped from the table.
-    pub async fn next(&mut self) -> Option<Result<BytesMut, io::Error>> {
-        loop {
-            // `events_tx` lives in `self`, so the channel never closes while we wait.
-            match self.events.recv().await? {
-                PathEvent::Message { data, .. } => return Some(Ok(data)),
-                PathEvent::Closed { path, reason } => {
-                    self.paths.remove(&path);
-                    if path != self.active {
-                        continue;
-                    }
-                    return match reason {
-                        CloseReason::Eof | CloseReason::Requested => None,
-                        CloseReason::ReadError(e) | CloseReason::WriteError(e) => {
-                            Some(Err(io::Error::new(io::ErrorKind::ConnectionReset, e)))
-                        }
-                    };
-                }
-            }
+    /// The next message from the session's inbound path; `None` when no path is left.
+    pub async fn next(&mut self) -> Option<Inbound> {
+        self.inbound.recv().await
+    }
+
+    /// The next thing worth reacting to (a switch committed, a fall-back).
+    pub async fn next_event(&mut self) -> Option<MuxEvent> {
+        self.events.recv().await
+    }
+
+    pub fn set_knob(&self, k: Knob) {
+        let _ = self.ctl_tx.send(Ctl::Knob(k));
+    }
+
+    /// Waits until what was sent before has been taken in by the transport of the path that
+    /// carries it (`linger`: until the peer read it), at most `within` (plus a little).
+    pub async fn drain(&mut self, within: Duration, linger: bool) {
+        let (done, wait) = oneshot::channel();
+        if self.out_tx.send(Outbound::Drain { within, linger, done }).await.is_err() {
+            return;
         }
+        let _ = tokio::time::timeout(within + Duration::from_millis(500), wait).await;
+    }
+
+    /// Test helper: closes one path from this side.
+    #[cfg(test)]
+    pub(super) fn close_path_for_test(&self, id: PathId) {
+        let _ = self.ctl_tx.send(Ctl::ClosePath(id));
+    }
+
+    pub fn rx_progress(&self) -> Option<u64> {
+        self.shared.in_progress.lock().unwrap().as_ref().and_then(|h| h.progress())
     }
 }
 
@@ -219,27 +447,37 @@ impl From<Stream> for SessionIo {
 }
 
 impl SessionIo {
-    /// Adds a further path. A `Single` session turns into a `Multipath` one here, with its stream
-    /// as `INITIAL_PATH`: only a session that really gets a second path pays for the mux.
-    /// `false` when the id is in use.
-    pub fn add_path(&mut self, id: PathId, io: impl PathIo) -> bool {
-        if matches!(self, SessionIo::Single(_)) {
-            if let SessionIo::Single(first) =
-                std::mem::replace(self, SessionIo::Multipath(SessionMux::empty()))
-            {
-                if let SessionIo::Multipath(m) = self {
-                    m.add_path(INITIAL_PATH, first);
-                }
-            }
+    /// Turns a `Single` session into a `Multipath` one over the same stream, which becomes
+    /// `INITIAL_PATH` (of `initial`). Only a session that really gets a second path pays for the
+    /// mux. Does nothing to a session that is one already.
+    pub fn ensure_multipath(&mut self, role: Role, initial: PathKind) {
+        if !matches!(self, SessionIo::Single(_)) {
+            return;
         }
+        // `Multipath` needs a mux, and the mux needs the stream: make it from a stream taken out
+        // of the enum, with a throwaway in its place that is replaced at once.
+        let placeholder = SessionIo::Multipath(SessionMux::closed());
+        if let SessionIo::Single(first) = std::mem::replace(self, placeholder) {
+            *self = SessionIo::Multipath(SessionMux::new(role, initial, first));
+        }
+    }
+
+    /// Adds a further path to a `Multipath` session; `false` when it is not one.
+    pub fn add_path(
+        &mut self,
+        id: PathId,
+        kind: PathKind,
+        io: impl PathIo,
+        guard: Option<Box<dyn Any + Send>>,
+    ) -> bool {
         match self {
-            SessionIo::Multipath(m) => m.add_path(id, io),
+            SessionIo::Multipath(m) => m.add_path(id, kind, io, guard),
             SessionIo::Single(_) => false,
         }
     }
 
-    /// The plain stream: for the calls that still take `&mut Stream` (login helpers, port
-    /// forwarding). `None` once the session runs over the mux.
+    /// The plain stream: for the calls that still take `&mut Stream` (port forwarding). `None`
+    /// once the session runs over the mux.
     #[inline]
     pub fn single_mut(&mut self) -> Option<&mut Stream> {
         match self {
@@ -280,51 +518,59 @@ impl SessionIo {
         }
     }
 
-    /// Runs the file-transfer read jobs, which write to the stream themselves (`base::fs`).
-    #[inline]
+    /// Runs the file-transfer read jobs, which write to the session themselves (`base::fs`).
     pub async fn handle_read_jobs(&mut self, jobs: &mut Vec<base::fs::TransferJob>) -> ResultType<String> {
         match self {
             SessionIo::Single(s) => base::fs::handle_read_jobs(jobs, s).await,
-            // `base::fs` takes a `Stream`; it is made generic with the mux task.
             SessionIo::Multipath(_) => Err(anyhow!("file jobs over the mux are not wired yet")),
         }
     }
 
-    // The per-stream knobs below belong to a path, not to the session: the mux leaves them alone
-    // until the tasks that need them (raw mode, per-path timeouts) are written.
+    /// The next mux event; never on a `Single` session.
+    pub async fn next_event(&mut self) -> Option<MuxEvent> {
+        match self {
+            SessionIo::Single(_) => std::future::pending().await,
+            SessionIo::Multipath(m) => m.next_event().await,
+        }
+    }
 
     #[inline]
     pub fn set_send_timeout(&mut self, ms: u64) {
-        if let SessionIo::Single(s) = self {
-            s.set_send_timeout(ms);
+        match self {
+            SessionIo::Single(s) => s.set_send_timeout(ms),
+            SessionIo::Multipath(m) => m.set_knob(Knob::SendTimeout(ms)),
         }
     }
 
     #[inline]
     pub fn set_raw(&mut self) {
-        if let SessionIo::Single(s) = self {
-            s.set_raw();
+        match self {
+            SessionIo::Single(s) => s.set_raw(),
+            SessionIo::Multipath(m) => m.set_knob(Knob::Raw),
         }
     }
 
     #[inline]
     pub fn set_max_packet_length(&mut self, n: usize) {
-        if let SessionIo::Single(s) = self {
-            s.set_max_packet_length(n);
+        match self {
+            SessionIo::Single(s) => s.set_max_packet_length(n),
+            SessionIo::Multipath(m) => m.set_knob(Knob::MaxPacket(n)),
         }
     }
 
     #[inline]
     pub async fn flush(&mut self, within: Duration) {
-        if let SessionIo::Single(s) = self {
-            s.flush(within).await;
+        match self {
+            SessionIo::Single(s) => s.flush(within).await,
+            SessionIo::Multipath(m) => m.drain(within, false).await,
         }
     }
 
     #[inline]
     pub async fn linger(&mut self, within: Duration) {
-        if let SessionIo::Single(s) = self {
-            s.linger(within).await;
+        match self {
+            SessionIo::Single(s) => s.linger(within).await,
+            SessionIo::Multipath(m) => m.drain(within, true).await,
         }
     }
 
@@ -332,7 +578,7 @@ impl SessionIo {
     pub fn rx_progress(&self) -> Option<u64> {
         match self {
             SessionIo::Single(s) => s.rx_progress(),
-            SessionIo::Multipath(_) => None,
+            SessionIo::Multipath(m) => m.rx_progress(),
         }
     }
 
@@ -340,6 +586,7 @@ impl SessionIo {
     pub fn webrtc_disconnected(&self) -> bool {
         match self {
             SessionIo::Single(s) => s.webrtc_disconnected(),
+            // A path that broke is told by its close event, and the session falls back.
             SessionIo::Multipath(_) => false,
         }
     }
@@ -362,169 +609,3 @@ impl SessionIo {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{Arc, Mutex};
-
-    /// A fake path: what the mux writes lands in `sent`; what the test pushes into `inbox` is read.
-    struct Fake {
-        sent: Arc<Mutex<Vec<Bytes>>>,
-        inbox: mpsc::UnboundedReceiver<Result<BytesMut, io::Error>>,
-        fail_writes: bool,
-    }
-
-    fn fake() -> (Fake, Arc<Mutex<Vec<Bytes>>>, mpsc::UnboundedSender<Result<BytesMut, io::Error>>) {
-        let sent = Arc::new(Mutex::new(Vec::new()));
-        let (tx, rx) = mpsc::unbounded_channel();
-        (Fake { sent: sent.clone(), inbox: rx, fail_writes: false }, sent, tx)
-    }
-
-    impl PathIo for Fake {
-        fn send_message(&mut self, bytes: Bytes) -> BoxFuture<'_, ResultType<()>> {
-            Box::pin(async move {
-                if self.fail_writes {
-                    return Err(anyhow!("write refused"));
-                }
-                self.sent.lock().unwrap().push(bytes);
-                Ok(())
-            })
-        }
-
-        fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
-            Box::pin(self.inbox.recv())
-        }
-    }
-
-    #[test]
-    fn initial_path_is_one() {
-        // Both sides assume it; `MpBindAck` does not carry it.
-        assert_eq!(INITIAL_PATH, PathId(1));
-    }
-
-    #[tokio::test]
-    async fn duplicate_path_id_is_refused() {
-        let (a, _, _ka) = fake();
-        let mut mux = SessionMux::new(a);
-        let (b, _, _kb) = fake();
-        assert!(!mux.add_path(INITIAL_PATH, b));
-        let (c, _, _kc) = fake();
-        assert!(mux.add_path(PathId(2), c));
-        assert_eq!(mux.path_count(), 2);
-        assert_eq!(mux.active(), INITIAL_PATH);
-    }
-
-    #[tokio::test]
-    async fn send_goes_to_the_active_path_and_messages_come_back() {
-        let (a, sent, tx) = fake();
-        let mut mux = SessionMux::new(a);
-        mux.send_bytes(Bytes::from_static(b"hi")).await.unwrap();
-        tx.send(Ok(BytesMut::from(&b"yo"[..]))).unwrap();
-        assert_eq!(&mux.next().await.unwrap().unwrap()[..], b"yo");
-        assert_eq!(sent.lock().unwrap().as_slice(), [Bytes::from_static(b"hi")]);
-    }
-
-    #[tokio::test]
-    async fn eof_emits_one_closed_event() {
-        let (f, _, tx) = fake();
-        let (etx, mut erx) = mpsc::channel(8);
-        let _h = spawn_path(PathId(7), f, etx);
-        drop(tx);
-        match erx.recv().await.unwrap() {
-            PathEvent::Closed { path, reason } => {
-                assert_eq!(path, PathId(7));
-                assert_eq!(reason, CloseReason::Eof);
-            }
-            e => panic!("unexpected {e:?}"),
-        }
-        assert!(erx.recv().await.is_none(), "task ended: nothing after Closed");
-    }
-
-    #[tokio::test]
-    async fn read_error_and_write_error_are_reported() {
-        let (f, _, tx) = fake();
-        let (etx, mut erx) = mpsc::channel(8);
-        let _h = spawn_path(PathId(2), f, etx);
-        tx.send(Err(io::Error::new(io::ErrorKind::Other, "boom"))).unwrap();
-        match erx.recv().await.unwrap() {
-            PathEvent::Closed { reason: CloseReason::ReadError(e), .. } => assert!(e.contains("boom")),
-            e => panic!("unexpected {e:?}"),
-        }
-
-        let (mut f, _, _tx) = fake();
-        f.fail_writes = true;
-        let (etx, mut erx) = mpsc::channel(8);
-        let h = spawn_path(PathId(3), f, etx);
-        assert!(h.send(Bytes::from_static(b"x")).await);
-        match erx.recv().await.unwrap() {
-            PathEvent::Closed { path, reason: CloseReason::WriteError(_) } => assert_eq!(path, PathId(3)),
-            e => panic!("unexpected {e:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn close_command_and_dropped_handle_end_the_task() {
-        let (f, _, _tx) = fake();
-        let (etx, mut erx) = mpsc::channel(8);
-        let h = spawn_path(PathId(4), f, etx);
-        h.close().await;
-        assert!(matches!(
-            erx.recv().await.unwrap(),
-            PathEvent::Closed { reason: CloseReason::Requested, .. }
-        ));
-
-        let (f, _, _tx) = fake();
-        let (etx, mut erx) = mpsc::channel(8);
-        let h = spawn_path(PathId(5), f, etx);
-        drop(h);
-        assert!(matches!(
-            erx.recv().await.unwrap(),
-            PathEvent::Closed { reason: CloseReason::Requested, .. }
-        ));
-    }
-
-    #[tokio::test]
-    async fn extra_path_closing_is_not_the_end_but_the_active_one_is() {
-        let (a, _, ta) = fake();
-        let mut mux = SessionMux::new(a);
-        let (b, _, tb) = fake();
-        assert!(mux.add_path(PathId(2), b));
-        drop(tb); // the extra path ends
-        tokio::time::sleep(Duration::from_millis(50)).await; // its Closed event is queued first
-        ta.send(Ok(BytesMut::from(&b"m"[..]))).unwrap();
-        assert_eq!(&mux.next().await.unwrap().unwrap()[..], b"m");
-        assert_eq!(mux.path_count(), 1, "closed extra path leaves the table");
-        drop(ta); // the active one ends
-        assert!(mux.next().await.is_none());
-        assert!(mux.send_bytes(Bytes::from_static(b"late")).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
-        // A real Stream pair stands for the login path.
-        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
-        let host = listener.local_addr().unwrap().to_string();
-        let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
-        let (accepted, addr) = listener.accept().await.unwrap();
-        let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
-        assert!(io.single_mut().is_some());
-        let (extra, _, _tx) = fake();
-        assert!(io.add_path(PathId(2), extra));
-        assert!(io.single_mut().is_none());
-        // The login path goes on carrying the session, now through the mux.
-        peer.send_raw(b"hello".to_vec()).await.unwrap();
-        assert_eq!(&io.next().await.unwrap().unwrap()[..], b"hello");
-        io.send_raw(b"back".to_vec()).await.unwrap();
-        assert_eq!(&peer.next().await.unwrap().unwrap()[..], b"back");
-        let (dup, _, _tx2) = fake();
-        assert!(!io.add_path(PathId(2), dup), "id in use");
-    }
-
-    #[tokio::test]
-    async fn active_path_error_surfaces_as_err() {
-        let (a, _, ta) = fake();
-        let mut mux = SessionMux::new(a);
-        ta.send(Err(io::Error::new(io::ErrorKind::Other, "gone"))).unwrap();
-        assert!(mux.next().await.unwrap().is_err());
-    }
-}

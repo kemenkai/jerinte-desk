@@ -33,6 +33,20 @@ pub struct AttachedPath {
     pub id: PathId,
     pub kind: PathKind,
     pub stream: Stream,
+    /// Frees the path's place in the session when dropped (with the path).
+    pub slot: PathSlot,
+}
+
+/// A place a path holds in its session; dropping it gives the place back.
+pub struct PathSlot {
+    handle: Arc<AttachHandle>,
+    id: PathId,
+}
+
+impl Drop for PathSlot {
+    fn drop(&mut self) {
+        self.handle.release(self.id);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +96,13 @@ impl AttachHandle {
 
     /// Gives a reserved path's stream to the connection. Gives it back (as `Err`) when the
     /// connection is gone, with the place released.
-    pub fn deliver(&self, id: PathId, kind: PathKind, stream: Stream) -> Result<(), Stream> {
-        let mut core = self.core.lock().unwrap();
-        let _ = core.mark_warm(id);
-        match self.to_connection.send(AttachedPath { id, kind, stream }) {
+    pub fn deliver(self: &Arc<Self>, id: PathId, kind: PathKind, stream: Stream) -> Result<(), Stream> {
+        let _ = self.core.lock().unwrap().mark_warm(id);
+        let slot = PathSlot { handle: self.clone(), id };
+        match self.to_connection.send(AttachedPath { id, kind, stream, slot }) {
             Ok(()) => Ok(()),
-            Err(e) => {
-                let _ = core.remove_path(id);
-                Err(e.0.stream)
-            }
+            // The slot of the failed send is dropped with it: the place is given back.
+            Err(e) => Err(e.0.stream),
         }
     }
 

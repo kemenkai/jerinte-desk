@@ -66,8 +66,8 @@ use crate::session::{
     attach::{attach_client, leg_kind, LegIo, STEP_TIMEOUT},
     bind::ClientBind,
     legs::LegSet,
-    mux::SessionIo,
-    path::PathId,
+    mux::{Role, SessionIo},
+    path::{PathId, PathKind},
 };
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
 use hbb_common::{tokio::sync::Mutex as TokioMutex, ResultType};
@@ -130,6 +130,8 @@ pub struct Remote<T: InvokeUiSession> {
     legs: Option<LegSet<client::Leg>>,
     /// Attaches in progress, one task per leg; dropped with the session, which ends them.
     attaches: tokio::task::JoinSet<()>,
+    /// What kind of path the login path is (the mux's initial path).
+    primary_kind: PathKind,
     attached_tx: mpsc::UnboundedSender<AttachedLeg>,
     attached_rx: mpsc::UnboundedReceiver<AttachedLeg>,
 }
@@ -137,6 +139,7 @@ pub struct Remote<T: InvokeUiSession> {
 /// A leg that passed the attach handshake, on its way to the session's mux.
 struct AttachedLeg {
     id: PathId,
+    kind: PathKind,
     io: LegIo,
 }
 
@@ -212,6 +215,7 @@ impl<T: InvokeUiSession> Remote<T> {
             multipath: None,
             legs: None,
             attaches: Default::default(),
+            primary_kind: PathKind::Relay,
             attached_tx,
             attached_rx,
         }
@@ -278,6 +282,11 @@ impl<T: InvokeUiSession> Remote<T> {
         {
             Ok((((peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server)), legs)) => {
                 self.legs = legs;
+                self.primary_kind = if direct {
+                    leg_kind(direct, stream_type).unwrap_or(PathKind::Tcp)
+                } else {
+                    PathKind::Relay
+                };
                 let mut peer = SessionIo::from(peer);
                 self.handler
                     .connection_round_state
@@ -396,7 +405,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(a) = self.attached_rx.recv() => {
-                            if peer.add_path(a.id, a.io) {
+                            peer.ensure_multipath(Role::Client, self.primary_kind);
+                            if peer.add_path(a.id, a.kind, a.io, None) {
                                 log::info!("[CONN-MP] path {} attached", a.id.0);
                             }
                         }
@@ -2879,7 +2889,7 @@ impl<T: InvokeUiSession> Remote<T> {
             let mut io = LegIo::new(stream, kcp);
             match attach_client(&mut io, &params, kind, STEP_TIMEOUT).await {
                 Ok(id) => {
-                    let _ = tx.send(AttachedLeg { id, io });
+                    let _ = tx.send(AttachedLeg { id, kind, io });
                 }
                 Err(e) => log::info!("[CONN-MP] attach of {stream_type} failed: {e:?}"),
             }

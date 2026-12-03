@@ -167,6 +167,14 @@ impl<T> RecvOrder<T> {
     }
 
     /// A path is gone: forget what it held and stop tracking it as retired.
+    /// The current path is gone: take `to` as current, with no marker. What was held is dropped
+    /// (it waited for a marker that will not come) and the epoch stays.
+    pub fn fall_back(&mut self, to: PathId) {
+        self.current = to;
+        self.held.drain_all();
+        self.retired.retain(|p| *p != to);
+    }
+
     pub fn forget_path(&mut self, path: PathId) {
         self.retired.retain(|p| *p != path);
         let kept: Vec<_> = self

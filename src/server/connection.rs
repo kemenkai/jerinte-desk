@@ -10,7 +10,7 @@ use crate::clipboard::try_empty_clipboard_files;
 use crate::clipboard::{update_clipboard, ClipboardSide};
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 use crate::clipboard_file::*;
-use crate::session::mux::SessionIo;
+use crate::session::mux::{Role, SessionIo};
 #[cfg(target_os = "android")]
 use crate::keyboard::client::map_key_to_control_key;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -1422,7 +1422,13 @@ impl Connection {
                 },
                 Some(path) = next_attached(&mut conn.attach_rx) => {
                     // A further path of this session: it joins the mux, no second connection.
-                    if conn.stream.add_path(path.id, path.stream) {
+                    let initial = if conn.relayed {
+                        crate::session::path::PathKind::Relay
+                    } else {
+                        crate::session::path::PathKind::Tcp
+                    };
+                    conn.stream.ensure_multipath(Role::Server, initial);
+                    if conn.stream.add_path(path.id, path.kind, path.stream, Some(Box::new(path.slot))) {
                         log::info!("#{} path {} ({:?}) joined", id, path.id.0, path.kind);
                     }
                 }

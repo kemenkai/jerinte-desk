@@ -8,6 +8,7 @@
 //! - `state`: the session's path table and per-direction switch state machine
 //! - `order`: bounded queue and the ordering buffer that holds new-path messages until the
 //!   switch marker arrives
+//! - `actor`: the task behind a `SessionMux`: ordering point, switch protocol, path table
 //! - `attach`: requests of further paths (a stub until the attach task)
 //! - `first_frame`: the first frame of a new connection: login or attach
 //! - `legs`: connection legs that keep running after the race (client)
@@ -19,12 +20,15 @@
 
 #![allow(dead_code)] // not wired into the connection code until phase 1
 
+pub mod actor;
 pub mod attach;
 pub mod auth;
 pub mod bind;
 pub mod first_frame;
 pub mod legs;
 pub mod mux;
+#[cfg(test)]
+mod mux_tests;
 pub mod negotiate;
 pub mod order;
 pub mod path;
