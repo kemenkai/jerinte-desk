@@ -84,6 +84,9 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         // core_main's init_log does not work for flutter since it is only applied to its load_library in main.c
         hbb_common::init_log(false, "flutter_ffi");
     }
+    // Fork: the connections run in this process, which never runs `test_nat_type` on a desktop:
+    // the symmetric punch's NAT class is measured from the start, so the first connection has it.
+    crate::sym_punch::plan::network_changed();
 }
 
 #[inline]

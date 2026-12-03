@@ -697,6 +697,8 @@ impl Drop for CheckTestNatType {
 static TEST_NAT_AGAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn test_nat_type() {
+    // Fork: the symmetric punch's NAT class is measured again whenever the NAT may have changed.
+    crate::sym_punch::plan::network_changed();
     test_ipv6_sync();
     use std::sync::atomic::{AtomicBool, Ordering};
     std::thread::spawn(move || {
@@ -1485,6 +1487,14 @@ pub const PUNCH_HOLE_LAN_RACE: u32 = 1003;
 
 /// Fork: private `RelayResponse` field carrying the one-shot LAN listener address.
 pub const RELAY_RESPONSE_LAN_ADDR: u32 = 1004;
+
+/// Fork: private `RegisterPk` field (varint): capability bits of the symmetric punch.
+pub const REGISTER_PK_SYM_CAP: u32 = 1005;
+
+/// Fork: private 1006 on `PunchHoleRequest`, `PunchHole`, `PunchHoleSent` and `PunchHoleResponse`
+/// (bytes): the symmetric punch's request, as hbbs rebuilds it, and the answers
+/// (see `sym_punch::wire`).
+pub const PUNCH_SYM: u32 = 1006;
 
 pub fn mark_punch_direct_only(req: &mut PunchHoleRequest) {
     use hbb_common::protobuf::Message as _;
@@ -3214,6 +3224,12 @@ fn punch_packet(tag: &[u8; 4], tid: u64) -> [u8; PUNCH_PACKET_LEN] {
     packet
 }
 
+/// Fork: the acknowledgement of `packet` if it is a UDP punch probe (the `punch_udp` handshake's,
+/// not the symmetric punch's own packets), else `None`.
+pub fn punch_ack_for(packet: &[u8]) -> Option<[u8; PUNCH_PACKET_LEN]> {
+    punch_tid(packet, &PUNCH_PROBE).map(|tid| punch_packet(&PUNCH_ACK, tid))
+}
+
 fn punch_tid(packet: &[u8], tag: &[u8; 4]) -> Option<u64> {
     if packet.len() != PUNCH_PACKET_LEN || packet[..4] != tag[..] {
         return None;
@@ -3303,6 +3319,10 @@ pub async fn punch_udp(
                     } else if let Some(peer_tid) = punch_tid(&data[..n], &PUNCH_PROBE) {
                         probes_seen += 1;
                         socket.send(&punch_packet(&PUNCH_ACK, peer_tid)).await.ok();
+                    } else if crate::sym_punch::packet::Packet::decode(&data[..n]).is_some() {
+                        // Fork: the symmetric punch's own packet still in flight from the hit
+                        // (a duplicate SPRAY or ACK), not the peer's KCP: taking it for that
+                        // would end a listener's handshake with nothing left to answer probes.
                     } else if ack.is_none() && n > 0 {
                         log::debug!(
                             "UDP punch confirmed by {n} bytes of peer data in {:?}, {probes_sent} probes sent",

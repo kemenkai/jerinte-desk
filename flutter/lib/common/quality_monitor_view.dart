@@ -171,6 +171,22 @@ const kChannelDetailCodes = {
   'proxy': 'Disabled because a proxy is set',
   'timeout': 'Timed out',
   'http_5xx': 'Server error (HTTP 5xx)',
+  'sym_class_unknown': 'NAT type not determined yet',
+  'sym_cgnat': 'Carrier-grade NAT, no hole punching',
+  'sym_ip_varies': 'Several exit IPs, no hole punching',
+  'sym_ip_mismatch': 'Exit IP differs from the one the server sees',
+  'sym_peer_old': 'Peer does not support port-prediction punching',
+  'sym_peer_not_cone': 'Peer is also behind a symmetric NAT',
+  'sym_stun_fail': 'STUN did not answer',
+  'sym_miss_r1': 'Port prediction missed (round 1)',
+  'sym_miss_r2': 'Port prediction missed (round 2)',
+  'sym_miss_r3': 'Port prediction missed (round 3)',
+  'sym_hit_r1': 'Port prediction hit (round 1)',
+  'sym_hit_r2': 'Port prediction hit (round 2)',
+  'sym_hit_r3': 'Port prediction hit (round 3)',
+  'sym_deadline': 'Port prediction timed out',
+  'sym_kcp_fail': 'Punched through, but the connection failed',
+  'sym_cooldown': 'Skipped after recent failures',
 };
 
 String channelName(String id, Translate tr) =>
