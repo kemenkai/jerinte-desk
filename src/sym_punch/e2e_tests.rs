@@ -870,16 +870,22 @@ async fn a_near_exit_is_hit_by_a_hint_moved_up_and_missed_without_it() {
     .await;
     hit.leg.expect("the near leg hits");
     hit.served.expect("the target is hit");
-    let missed = run_timed(
-        Answer::Vouch,
-        scattered_stun(3),
-        false,
-        Duration::ZERO,
-        Duration::from_millis(5000),
-        Duration::from_millis(2400),
-    )
-    .await;
-    assert!(missed.leg.is_err(), "the same exit is a miss for the easy hint");
+    // The miss without the move is checked on the plan, not by a second run: that run keeps
+    // every round's sockets open, and the OS may hand an earlier round a port that a later,
+    // wider round happens to spray.
+    let sprayed = |port: u16| {
+        let hint = super::t_side::Hint { port, round: 1, window: 16 };
+        super::t_side::plan_hint(NatClass::EasyInc, &hint)
+            .into_iter()
+            .map(|(_, p)| p)
+            .collect::<std::collections::HashSet<_>>()
+    };
+    let (p, socket) = (40_000u16, 40_003u16);
+    assert!(!sprayed(p).contains(&socket), "the easy hint at P misses a socket 3 above it");
+    assert!(
+        sprayed(super::s_side::near_hint_port(p, 16)).contains(&socket),
+        "moved up by half the window it is hit"
+    );
 }
 
 #[tokio::test]
