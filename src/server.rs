@@ -279,21 +279,6 @@ pub async fn create_tcp_connection(
         }
     }
 
-    // The first frame tells a login from an attach request of a further path. A login goes on
-    // unchanged (the frame is handed to the connection); an attach is none, and gets no
-    // `Connection`.
-    let waited_from = hbb_common::tokio::time::Instant::now();
-    let Some((stream, first)) = admit_first_frame(
-        stream,
-        &unauthorized,
-        crate::session::registry::global(),
-        FIRST_FRAME_TIMEOUT,
-    )
-    .await?
-    else {
-        return Ok(());
-    };
-
     #[cfg(target_os = "macos")]
     {
         use std::process::Command;
@@ -313,52 +298,9 @@ pub async fn create_tcp_connection(
         Arc::downgrade(&server),
         meta,
         unauthorized,
-        Some(first),
-        waited_from,
     )
     .await;
     Ok(())
-}
-
-/// Reads a new connection's first frame and routes it (see `session::first_frame`). A login
-/// (anything that is not an attach request) comes back, with the stream and the frame unchanged,
-/// for `Connection::start`. An attach request is served here, to its refusal or to the hand-over
-/// of the stream to the session's existing connection; then there is nothing to start (`None`).
-/// Both stages end early when the connection is evicted.
-async fn admit_first_frame(
-    mut stream: Stream,
-    unauthorized: &UnauthorizedID,
-    registry: &crate::session::registry::Registry,
-    first_wait: Duration,
-) -> ResultType<Option<(Stream, bytes::BytesMut)>> {
-    use crate::session::{
-        attach,
-        first_frame::{read_first_frame, FirstFrame},
-    };
-    let first = tokio::select! {
-        first = read_first_frame(&mut stream, first_wait) => first,
-        _ = unauthorized.evicted() => {
-            bail!("evicted to make room for a newer unauthenticated connection");
-        }
-    };
-    match first {
-        FirstFrame::Ordinary(bytes) => Ok(Some((stream, bytes))),
-        FirstFrame::Attach(init) => {
-            let reserved = tokio::select! {
-                r = attach::serve(&mut stream, &init, registry, attach::STEP_TIMEOUT) => r?,
-                _ = unauthorized.evicted() => {
-                    bail!("evicted to make room for a newer unauthenticated connection");
-                }
-            };
-            if let Some(reserved) = reserved {
-                reserved.complete(stream)?;
-            }
-            Ok(None)
-        }
-        FirstFrame::Closed => bail!("closed before the first frame"),
-        FirstFrame::Failed(e) => bail!("first frame failed: {}", e),
-        FirstFrame::TimedOut => bail!("no first frame within {:?}", first_wait),
-    }
 }
 
 /// Our signed identity goes out and, when `secure`, the controller's reply keys `stream`.
@@ -1257,8 +1199,8 @@ mod accept_tests {
 }
 
 #[cfg(test)]
-mod first_frame_tests {
-    use super::{admit_first_frame, admit_unauthorized, Stream};
+mod accept_path_tests {
+    use super::Stream;
     use crate::session::{
         attach::{attach_client, AttachFailure, STEP_TIMEOUT},
         auth::{AttachLimits, SessionId},
@@ -1319,7 +1261,7 @@ mod first_frame_tests {
     }
 
     fn slot(n: i32) -> crate::server::UnauthorizedID {
-        admit_unauthorized(n, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap()
+        super::admit_unauthorized(n, IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap()
     }
 
     /// What the owning `Connection` does with a path handed to it: takes it in (`join`, which
@@ -1338,31 +1280,23 @@ mod first_frame_tests {
         out
     }
 
-    /// Runs the server's first-frame handling on `served` while the peer does `peer_side`.
+    /// Runs the attach handling the connection does once it has seen the peer's init, on
+    /// `served`, while the peer does `peer_side`. `true` when it ended without an error.
     async fn run_attach(
         reg: &Arc<Registry>,
-        n: i32,
+        _n: i32,
         peer_side: impl std::future::Future<Output = Stream>,
         served: Stream,
     ) -> (bool, Stream) {
-        let u = slot(n);
-        let (out, peer) = hbb_common::tokio::join!(admit_first_frame(served, &u, reg, super::FIRST_FRAME_TIMEOUT), peer_side);
-        (out.unwrap().is_none(), peer)
-    }
-
-    #[tokio::test]
-    async fn ordinary_first_frame_reaches_the_login_handling_unchanged() {
-        let _serial = serial();
-        let (served, mut peer) = pair().await;
-        let msg = login();
-        peer.send(&msg).await.unwrap();
-        let reg = Registry::new();
-        let u = slot(9_001);
-        let (mut served, bytes) = admit_first_frame(served, &u, &reg, super::FIRST_FRAME_TIMEOUT).await.unwrap().expect("a login");
-        assert_eq!(&bytes[..], &msg.write_to_bytes().unwrap()[..]);
-        // A frame behind it is still on the stream for the connection to read.
-        peer.send(&msg).await.unwrap();
-        assert!(served.next().await.is_some());
+        let server = async move {
+            let mut served = served;
+            let first = served.next().await.expect("the init").expect("readable");
+            let msg = Message::parse_from_bytes(&first).unwrap();
+            let init = wire::multipath(&msg).unwrap().attach_init().clone();
+            crate::session::attach::serve_stream(served, &init, reg, STEP_TIMEOUT).await
+        };
+        let (out, peer) = hbb_common::tokio::join!(server, peer_side);
+        (out.is_ok(), peer)
     }
 
     #[tokio::test]
@@ -1544,37 +1478,6 @@ mod first_frame_tests {
     }
 
     #[tokio::test]
-    async fn silent_peer_times_out_and_closed_peer_is_an_error() {
-        let _serial = serial();
-        let reg = Registry::new();
-        let (served, _peer) = pair().await;
-        let u = slot(9_010);
-        // The wait is `FIRST_FRAME_TIMEOUT` (minutes); a closed peer ends at once instead.
-        drop(_peer);
-        assert!(admit_first_frame(served, &u, &reg, super::FIRST_FRAME_TIMEOUT).await.is_err());
-    }
-
-    // What `Connection` allowed a connection that sends nothing, it still does: the first-frame
-    // wait is that idle timeout, not the 180 s login grace, and the pre-read does not extend the
-    // grace (`Connection::start` is given the instant the wait began).
-    #[test]
-    fn the_first_frame_wait_is_the_old_idle_timeout() {
-        assert_eq!(super::FIRST_FRAME_TIMEOUT, Duration::from_secs(30));
-    }
-
-    #[tokio::test]
-    async fn a_silent_connection_is_dropped_at_the_bound_it_is_given() {
-        let _serial = serial();
-        let reg = Registry::new();
-        let (served, _peer) = pair().await;
-        let u = slot(9_011);
-        let t = std::time::Instant::now();
-        let r = admit_first_frame(served, &u, &reg, Duration::from_millis(150)).await;
-        assert!(r.is_err());
-        assert!(t.elapsed() >= Duration::from_millis(140) && t.elapsed() < Duration::from_secs(5));
-    }
-
-    #[tokio::test]
     async fn an_attach_that_goes_quiet_is_bounded_and_leaves_nothing_behind() {
         use crate::session::attach::serve;
         let _serial = serial();
@@ -1583,10 +1486,8 @@ mod first_frame_tests {
         let (mut served, mut peer) = pair().await;
         // The peer sends init and then nothing: the hello never comes.
         peer.send(&wire::attach_init(&params.session_id, params.version)).await.unwrap();
-        let init = match crate::session::first_frame::read_first_frame(&mut served, Duration::from_secs(1)).await {
-            crate::session::first_frame::FirstFrame::Attach(i) => i,
-            other => panic!("{other:?}"),
-        };
+        let first = served.next().await.unwrap().unwrap();
+        let init = wire::multipath(&Message::parse_from_bytes(&first).unwrap()).unwrap().attach_init().clone();
         let t = std::time::Instant::now();
         let r = serve(&mut served, &init, &reg, Duration::from_millis(150)).await;
         assert!(r.is_err(), "no hello in time");
@@ -1626,5 +1527,160 @@ mod first_frame_tests {
         assert!(handle.deliver(id, PathKind::Tcp, served).is_err());
         assert_eq!(handle.reserve(PathKind::Tcp), Err(crate::session::auth::AttachError::SessionMismatch));
         assert_eq!(handle.path_count(), 1, "the failed hand-over freed its place");
+    }
+
+    // ---- the real accept path, from the controller's side ----
+
+    use base::message_proto::{message, login_response};
+    use hbb_common::sodiumoxide::crypto::sign;
+
+    /// The real server accept path (`create_tcp_connection`: identity handshake, then the
+    /// connection) on one end of a loopback pair; the other end is the controller's stream.
+    async fn accepted(secure: bool) -> (Stream, hbb_common::tokio::task::JoinHandle<()>) {
+        let (served, peer) = pair().await;
+        let server = super::new_for_test();
+        let addr: std::net::SocketAddr = "127.0.0.1:50999".parse().unwrap();
+        let task = hbb_common::tokio::spawn(async move {
+            let _ = super::create_tcp_connection(server, served, addr, secure, Default::default()).await;
+        });
+        (peer, task)
+    }
+
+    /// A controller's login for a peer id that is not this one: answered at once by the
+    /// connection's login handling with "Offline", which is how the test sees it arrived.
+    fn login_for_nobody() -> Message {
+        let mut lr = LoginRequest::new();
+        lr.username = "999999999".into();
+        lr.my_id = "controller".into();
+        let mut m = Message::new();
+        m.set_login_request(lr);
+        m
+    }
+
+    async fn first_message(peer: &mut Stream) -> Message {
+        message_within(peer, 5000).await
+    }
+
+    /// The Hash is sent as soon as the connection opens: it must not wait on anything the
+    /// controller sends (a controller sends its login only after it).
+    async fn the_hash(peer: &mut Stream) {
+        assert!(
+            matches!(message_within(peer, 700).await.union, Some(message::Union::Hash(_))),
+            "the Hash comes first, at once"
+        );
+    }
+
+    async fn message_within(peer: &mut Stream, ms: u64) -> Message {
+        let b = hbb_common::timeout(ms, peer.next())
+            .await
+            .expect("the controlled side speaks first, in time")
+            .expect("not closed")
+            .expect("readable");
+        Message::parse_from_bytes(&b).unwrap()
+    }
+
+    /// The login's answer, past the probes the connection sends on its own.
+    async fn login_answer(peer: &mut Stream) -> String {
+        for _ in 0..10 {
+            match first_message(peer).await.union {
+                Some(message::Union::LoginResponse(lr)) => {
+                    return match lr.union {
+                        Some(login_response::Union::Error(e)) => e,
+                        other => panic!("{other:?}"),
+                    }
+                }
+                Some(message::Union::TestDelay(_)) => continue,
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("no answer to the login");
+    }
+
+    // The case the field test found: the controlled side's connection speaks first (its Hash),
+    // and the controller sends its login only after it. Nothing on the accept path may wait for
+    // the controller's first message.
+    #[tokio::test]
+    async fn an_unsecured_controller_gets_the_hash_first_and_its_login_arrives() {
+        let _serial = serial();
+        let (mut peer, task) = accepted(false).await;
+        the_hash(&mut peer).await;
+        peer.send(&login_for_nobody()).await.unwrap();
+        assert_eq!(login_answer(&mut peer).await, crate::client::LOGIN_MSG_OFFLINE);
+        drop(peer);
+        let _ = hbb_common::timeout(5000, task).await;
+    }
+
+    #[tokio::test]
+    async fn a_secured_controller_gets_the_hash_first_and_its_login_arrives() {
+        let _serial = serial();
+        // A root that vouches for this machine's key, as the rendezvous server does.
+        let (root_pk, root_sk) = sign::gen_keypair();
+        let (_, my_pk) = hbb_common::config::Config::get_key_pair();
+        let signed = sign::sign(
+            &hbb_common::rendezvous_proto::IdPk {
+                id: hbb_common::config::Config::get_id(),
+                pk: hbb_common::bytes::Bytes::from(my_pk),
+                ..Default::default()
+            }
+            .write_to_bytes()
+            .unwrap(),
+            &root_sk,
+        );
+        let (mut peer, task) = accepted(true).await;
+        let pk = crate::client::Client::secure_connection(
+            &hbb_common::config::Config::get_id(),
+            signed,
+            &crate::common::encode64(root_pk.0),
+            &mut peer,
+        )
+        .await
+        .expect("the handshake");
+        assert!(pk.is_some() && peer.is_secured(), "the stream is keyed");
+        the_hash(&mut peer).await;
+        peer.send(&login_for_nobody()).await.unwrap();
+        assert_eq!(login_answer(&mut peer).await, crate::client::LOGIN_MSG_OFFLINE);
+        drop(peer);
+        let _ = hbb_common::timeout(5000, task).await;
+    }
+
+    // A further path says it is one instead of logging in; the connection that took it hands the
+    // stream to the session, whatever the controlled side said first.
+    #[tokio::test]
+    async fn an_attach_through_the_real_accept_path_reaches_the_session() {
+        let _serial = serial();
+        let (_reg, rx, params) = {
+            // The global registry, as the real connection uses.
+            let client = ClientBind::start(1, 1).unwrap();
+            let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+            let bound = server_accept(1, 1, false, &bind).unwrap();
+            let (g, rx) = crate::session::registry::global()
+                .register(bound, "me".into(), 7, 4, PathKind::Tcp, AttachLimits::default())
+                .unwrap();
+            (g, rx, client.attach_params("me".into()))
+        };
+        let mut rx = standin(rx);
+        let (mut peer, task) = accepted(false).await;
+        // The Hash is in front of the attach reply; the client passes it over.
+        let id = attach_client(&mut peer, &params, PathKind::Tcp, STEP_TIMEOUT).await.unwrap();
+        assert_eq!(id, PathId(2));
+        let got = rx.recv().await.expect("handed to the session");
+        assert_eq!((got.id, got.kind), (PathId(2), PathKind::Tcp));
+        drop(peer);
+        let _ = hbb_common::timeout(5000, task).await;
+    }
+
+    // Anything that is not an attach request is a login connection, however it starts.
+    #[tokio::test]
+    async fn only_an_attach_init_before_login_is_an_attach() {
+        let _serial = serial();
+        let (mut peer, task) = accepted(false).await;
+        the_hash(&mut peer).await;
+        // A bind (a multipath message, but not an attach) before login does not hand anything over.
+        let bind = wire::bind(&SessionId::random(), &crate::session::auth::SessionSecret::random(), 1);
+        peer.send(&bind).await.unwrap();
+        peer.send(&login_for_nobody()).await.unwrap();
+        assert_eq!(login_answer(&mut peer).await, crate::client::LOGIN_MSG_OFFLINE);
+        drop(peer);
+        let _ = hbb_common::timeout(5000, task).await;
     }
 }

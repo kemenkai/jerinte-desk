@@ -10,7 +10,6 @@
 //!   switch marker arrives
 //! - `actor`: the task behind a `SessionMux`: ordering point, switch protocol, path table
 //! - `attach`: requests of further paths (a stub until the attach task)
-//! - `first_frame`: the first frame of a new connection: login or attach
 //! - `legs`: connection legs that keep running after the race (client)
 //! - `bind`: the bind handshake decisions of both sides
 //! - `registry`: the controlled side's table of bound sessions (what an attach looks up)
@@ -24,7 +23,6 @@ pub mod actor;
 pub mod attach;
 pub mod auth;
 pub mod bind;
-pub mod first_frame;
 pub mod legs;
 pub mod mux;
 #[cfg(test)]

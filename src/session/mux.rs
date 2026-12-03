@@ -553,6 +553,20 @@ impl SessionIo {
         }
     }
 
+    /// Takes the stream out of a `Single` session (what is left is a closed stand-in).
+    pub fn take_single(&mut self) -> Option<Stream> {
+        if !matches!(self, SessionIo::Single(_)) {
+            return None;
+        }
+        match std::mem::replace(self, SessionIo::Multipath(SessionMux::closed())) {
+            SessionIo::Single(s) => Some(s),
+            other => {
+                *self = other;
+                None
+            }
+        }
+    }
+
     /// The plain stream: for the calls that still take `&mut Stream` (port forwarding). `None`
     /// once the session runs over the mux.
     #[inline]

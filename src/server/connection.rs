@@ -88,9 +88,6 @@ const ID_WHITELIST_FAILURE_DECAY_MINUTES: i32 = 10;
 /// credential prompt still unanswered. The controller reconnects on its own and the prompt
 /// comes back. A connection that says nothing at all goes at the 30 s idle timeout already.
 const LOGIN_GRACE: Duration = Duration::from_secs(180);
-/// How long a new connection may take to send its first frame (a login, or an attach request):
-/// what `Connection` always allowed a connection that sends nothing (`last_recv_time`).
-pub const FIRST_FRAME_TIMEOUT: Duration = SEC30;
 /// Connections between accept and authorization, across every transport: the resource bound.
 /// At this many a further arrival is refused and the oldest is told to go, one at a time.
 const MAX_UNAUTHORIZED_CONNS: usize = 64;
@@ -188,18 +185,6 @@ async fn next_attached(
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,
     }
-}
-
-/// The next frame: the one read ahead, if still there, else the stream's.
-async fn next_or_prefetched(
-    stream: &mut SessionIo,
-    prefetched: &mut Option<bytes::BytesMut>,
-) -> Option<Result<bytes::BytesMut, std::io::Error>> {
-    // `take` and the return happen in one poll, so dropping this future loses nothing.
-    if let Some(first) = prefetched.take() {
-        return Some(Ok(first));
-    }
-    stream.next().await
 }
 
 /// Resolves at the login deadline of a connection started at `started`; never once it has
@@ -453,9 +438,6 @@ pub struct Connection {
     attach_rx: Option<mpsc::UnboundedReceiver<crate::session::registry::AttachedPath>>,
     /// Where the mux reports a switch or a fall-back (the loop holds the receiving end).
     mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
-    /// The first frame, already read by `create_tcp_connection` to tell a login from an attach;
-    /// handled before anything else is read from the stream.
-    prefetched: Option<bytes::BytesMut>,
     // Authentication retries may update credentials, but not the requested session scope.
     // A digest, so no peer-controlled strings are retained.
     login_scope: Option<[u8; 32]>,
@@ -907,8 +889,6 @@ impl Connection {
         server: super::ServerPtrWeak,
         meta: super::ConnectionMeta,
         unauthorized: UnauthorizedID,
-        prefetched: Option<bytes::BytesMut>,
-        started: Instant,
     ) {
         let super::ConnectionMeta {
             control_permissions,
@@ -1009,7 +989,6 @@ impl Connection {
             multipath: None,
             attach_rx: None,
             mux_events_tx,
-            prefetched,
             login_scope: None,
             peer_argb: 0u32,
             session_last_recv_time: None,
@@ -1097,8 +1076,7 @@ impl Connection {
         let probe_between = time::sleep_until(Instant::now());
         tokio::pin!(probe_between);
         let mut last_recv_time = Instant::now();
-        // `started` is when the connection was accepted, not when this loop began: the first
-        // frame's wait before it counts against the login grace.
+        let started = Instant::now();
 
         // The connection type is not known until the login request arrives;
         // `on_message` picks the type-specific timeout then.
@@ -1130,6 +1108,8 @@ impl Connection {
             (_tx_clip, rx_clip) = mpsc::unbounded_channel::<i32>();
         }
 
+        // Set when the peer turns out to be a further path of a session, not a login.
+        let mut attach: Option<(Stream, base::message_proto::MpAttachInit)> = None;
         loop {
             tokio::select! {
                 // biased; // video has higher priority // causing test_delay_timer failed while transferring big file
@@ -1452,7 +1432,7 @@ impl Connection {
                         Err(e) => log::info!("#{} a path could not join: {e}", id),
                     }
                 }
-                res = next_or_prefetched(&mut conn.stream, &mut conn.prefetched) => {
+                res = conn.stream.next() => {
                     if let Some(res) = res {
                         match res {
                             Err(err) => {
@@ -1463,6 +1443,13 @@ impl Connection {
                                 last_recv_time = Instant::now();
                                 conn.session_last_recv_time.as_mut().map(|t| *t.lock().unwrap() = Instant::now());
                                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
+                                    // A further path of a session, which says so instead of
+                                    // logging in: this connection is none, it hands its stream
+                                    // over (after the usual teardown, below).
+                                    if let Some(init) = conn.attach_request(&msg_in) {
+                                        attach = conn.stream.take_single().map(|s| (s, init));
+                                        break;
+                                    }
                                     if !conn.on_message(msg_in).await {
                                         break;
                                     }
@@ -1705,6 +1692,37 @@ impl Connection {
             conn.stream.flush(CLOSE_FLUSH_LIMIT).await;
         }
         log::info!("#{} connection loop exited", id);
+        // The attach is served last, with this connection's place among the unauthorized ones
+        // still held, so a peer that stalls in it can be evicted like any other.
+        if let Some((stream, init)) = attach {
+            tokio::select! {
+                r = crate::session::attach::serve_stream(
+                    stream,
+                    &init,
+                    crate::session::registry::global(),
+                    crate::session::attach::STEP_TIMEOUT,
+                ) => {
+                    if let Err(e) = r {
+                        log::info!("#{} attach not completed: {e}", id);
+                    }
+                }
+                _ = unauthorized_evicted(&conn.unauthorized_id) => {
+                    log::info!("#{} attach cut short: evicted", id);
+                }
+            }
+        }
+    }
+
+    /// The attach request a not yet logged-in peer sends in place of its login.
+    fn attach_request(&self, msg: &Message) -> Option<base::message_proto::MpAttachInit> {
+        use base::message_proto::multipath_message::Union;
+        if self.authorized {
+            return None;
+        }
+        match crate::session::wire::multipath(msg)?.union.as_ref()? {
+            Union::AttachInit(init) => Some(init.clone()),
+            _ => None,
+        }
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -8894,26 +8912,3 @@ mod probe_tests {
     }
 }
 
-#[cfg(test)]
-mod prefetched_tests {
-    use super::{next_or_prefetched, SessionIo};
-    use hbb_common::Stream;
-
-    #[tokio::test]
-    async fn the_frame_read_ahead_comes_first_then_the_stream() {
-        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
-        let host = listener.local_addr().unwrap().to_string();
-        let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
-        let (accepted, addr) = listener.accept().await.unwrap();
-        let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
-
-        peer.send_raw(b"from-the-wire".to_vec()).await.unwrap();
-        let mut ahead = Some(bytes::BytesMut::from(&b"read-ahead"[..]));
-        assert_eq!(&next_or_prefetched(&mut io, &mut ahead).await.unwrap().unwrap()[..], b"read-ahead");
-        assert!(ahead.is_none());
-        assert_eq!(&next_or_prefetched(&mut io, &mut ahead).await.unwrap().unwrap()[..], b"from-the-wire");
-        // Nothing ahead: the stream's end is the end.
-        drop(peer);
-        assert!(next_or_prefetched(&mut io, &mut ahead).await.is_none());
-    }
-}

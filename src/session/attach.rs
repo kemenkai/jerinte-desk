@@ -1,7 +1,8 @@
 //! Attach requests of further paths.
 //!
 //! Client: `attach_client` runs on a leg's stream that has done the transport's own secure
-//! handshake already, proves the session secret and gets a path id; no login is made.
+//! handshake already (and has been answered by the controlled side's connection like any
+//! other: its `Hash` is passed over), says it is no login, proves the session secret and gets a path id; no login is made.
 //! Server: `serve` checks an attach that opened a connection and `Reserved::complete` hands the
 //! stream to the session's existing `Connection`.
 
@@ -86,17 +87,35 @@ async fn read_mp(
     io: &mut impl PathIo,
     wait: Duration,
 ) -> Result<base::message_proto::MultipathMessage, AttachFailure> {
-    let bytes = match tokio::time::timeout(wait, io.next_message()).await {
-        Err(_) => return Err(AttachFailure::TimedOut),
-        Ok(None) => return Err(AttachFailure::Io("closed".into())),
-        Ok(Some(Err(e))) => return Err(AttachFailure::Io(e.to_string())),
-        Ok(Some(Ok(b))) => b,
-    };
-    match Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union) {
-        Some(base::message_proto::message::Union::Multipath(mp)) => Ok(mp),
-        _ => Err(AttachFailure::Unexpected),
+    read_mp_skipping(io, wait, 0).await
+}
+
+/// Like `read_mp`, passing over up to `skip` messages that are valid but not multipath: the
+/// controlled side's connection speaks first (its `Hash`) on every path, an attach included.
+async fn read_mp_skipping(
+    io: &mut impl PathIo,
+    wait: Duration,
+    skip: usize,
+) -> Result<base::message_proto::MultipathMessage, AttachFailure> {
+    let mut skipped = 0;
+    loop {
+        let bytes = match tokio::time::timeout(wait, io.next_message()).await {
+            Err(_) => return Err(AttachFailure::TimedOut),
+            Ok(None) => return Err(AttachFailure::Io("closed".into())),
+            Ok(Some(Err(e))) => return Err(AttachFailure::Io(e.to_string())),
+            Ok(Some(Ok(b))) => b,
+        };
+        match Message::parse_from_bytes(&bytes).ok().and_then(|m| m.union) {
+            Some(base::message_proto::message::Union::Multipath(mp)) => return Ok(mp),
+            Some(_) if skipped < skip => skipped += 1,
+            _ => return Err(AttachFailure::Unexpected),
+        }
     }
 }
+
+/// Most messages a client passes over (the controlled side's `Hash`, and a little more) before
+/// the first multipath reply.
+const CLIENT_SKIP: usize = 4;
 
 fn refused(a: &base::message_proto::MpAttachAck) -> AttachFailure {
     AttachFailure::Refused(a.reason.enum_value().ok())
@@ -111,7 +130,7 @@ pub async fn attach_client(
     wait: Duration,
 ) -> Result<PathId, AttachFailure> {
     send(io, &wire::attach_init(&p.session_id, p.version)).await?;
-    let challenge = match read_mp(io, wait).await?.union {
+    let challenge = match read_mp_skipping(io, wait, CLIENT_SKIP).await?.union {
         Some(Union::AttachChallenge(c)) => {
             <[u8; CHALLENGE_LEN]>::try_from(&c.challenge[..]).map_err(|_| AttachFailure::Unexpected)?
         }
@@ -120,7 +139,7 @@ pub async fn attach_client(
     };
     let hello = make_hello(&p.key, challenge, p.session_id, &p.client_id, kind, p.version);
     send(io, &wire::attach_hello(&hello)).await?;
-    match read_mp(io, wait).await?.union {
+    match read_mp_skipping(io, wait, CLIENT_SKIP).await?.union {
         Some(Union::AttachAck(a)) if a.accepted => Ok(PathId(a.path_id)),
         Some(Union::AttachAck(a)) => Err(refused(&a)),
         _ => Err(AttachFailure::Unexpected),
@@ -197,6 +216,20 @@ pub async fn serve(
         Ok(id) => Ok(Some(Reserved { handle: session, id, kind: hello.path_kind })),
         Err(e) => refuse(io, e).await,
     }
+}
+
+/// Serves an attach on a stream whose first message (`init`) has been read: to its refusal, or
+/// to the hand-over of the stream to the session's connection.
+pub async fn serve_stream(
+    mut stream: Stream,
+    init: &MpAttachInit,
+    registry: &Registry,
+    wait: Duration,
+) -> ResultType<()> {
+    if let Some(reserved) = serve(&mut stream, init, registry, wait).await? {
+        reserved.complete(stream)?;
+    }
+    Ok(())
 }
 
 impl Reserved {
