@@ -206,26 +206,38 @@ class _ServerPageState extends State<ServerPage> {
         child: Consumer<ServerModel>(
             builder: (context, serverModel, child) => SingleChildScrollView(
                   controller: gFFI.serverModel.controller,
-                  child: Center(
-                    child: ConstrainedBox(
-                      constraints: BoxConstraints(
-                        maxWidth: isTabletLayout(context) ? 720 : double.infinity,
-                      ),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.start,
-                        children: [
-                          buildPresetPasswordWarningMobile(),
-                          gFFI.serverModel.isStart
-                              ? ServerInfo()
-                              : ServiceNotRunningNotification(),
-                          const ConnectionManager(),
-                          const PermissionChecker(),
-                          SizedBox.fromSize(size: const Size(0, 15.0)),
-                        ],
-                      ),
-                    ),
-                  ),
+                  child: isTabletLayout(context)
+                      ? Align(
+                          alignment: Alignment.topCenter,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 720),
+                            child: _buildContent(context),
+                          ),
+                        )
+                      : Center(
+                          child: _buildContent(context),
+                        ),
                 )));
+  }
+
+  Widget _buildContent(BuildContext context) {
+    return ConstrainedBox(
+      constraints: BoxConstraints(
+        maxWidth: isTabletLayout(context) ? 720 : double.infinity,
+      ),
+      child: Column(
+        mainAxisAlignment: MainAxisAlignment.start,
+        children: [
+          buildPresetPasswordWarningMobile(),
+          gFFI.serverModel.isStart
+              ? ServerInfo()
+              : ServiceNotRunningNotification(),
+          const ConnectionManager(),
+          const PermissionChecker(),
+          SizedBox.fromSize(size: const Size(0, 15.0)),
+        ],
+      ),
+    );
   }
 }
 
@@ -634,7 +646,7 @@ class _PermissionCheckerState extends State<PermissionChecker> {
     return PaddingCard(
         title: translate("Permissions"),
         child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          serverModel.mediaOk && !hideStopService
+          serverModel.isStart && !hideStopService
               ? ElevatedButton.icon(
                       style: ButtonStyle(
                           backgroundColor:
@@ -648,7 +660,9 @@ class _PermissionCheckerState extends State<PermissionChecker> {
             PermissionRow(
                 translate("Screen Capture"),
                 serverModel.mediaOk,
-                !serverModel.mediaOk &&
+                serverModel.isStart
+                    ? serverModel.requestMediaProjection
+                    : !serverModel.mediaOk &&
                         gFFI.userModel.userName.value.isEmpty &&
                         bind.mainGetLocalOption(key: "show-scam-warning") != "N"
                     ? () => showScamWarning(context, serverModel)

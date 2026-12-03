@@ -56,6 +56,7 @@ class MainActivity : FlutterActivity() {
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
+    private var keepServiceOnMediaProjectionCancel = false
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -120,7 +121,8 @@ class MainActivity : FlutterActivity() {
         return super.dispatchKeyEvent(event)
     }
 
-    private fun requestMediaProjection() {
+    private fun requestMediaProjection(keepServiceOnCancel: Boolean = false) {
+        keepServiceOnMediaProjectionCancel = keepServiceOnCancel
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
         }
@@ -241,7 +243,10 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (requestCode == REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION && resultCode == RES_FAILED) {
-            flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
+            if (!keepServiceOnMediaProjectionCancel) {
+                flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
+            }
+            keepServiceOnMediaProjectionCancel = false
         }
     }
 
@@ -299,6 +304,10 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     requestMediaProjection()
+                    result.success(true)
+                }
+                "request_media_projection" -> {
+                    requestMediaProjection(keepServiceOnCancel = true)
                     result.success(true)
                 }
                 "start_capture" -> {
