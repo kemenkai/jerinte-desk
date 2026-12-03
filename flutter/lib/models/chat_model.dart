@@ -161,7 +161,8 @@ class ChatModel with ChangeNotifier {
     // mobile check navigationBar
     final bar = navigationBarKey.currentWidget;
     if (bar != null) {
-      if ((bar as BottomNavigationBar).currentIndex == 1) {
+      if ((bar is BottomNavigationBar && bar.currentIndex == 1) ||
+          (bar is NavigationRail && bar.selectedIndex == 1)) {
         return;
       }
     }

@@ -50,6 +50,9 @@ import 'package:flutter_hbb/utils/http_service.dart' as http;
 final globalKey = GlobalKey<NavigatorState>();
 final navigationBarKey = GlobalKey();
 
+bool isTabletLayout(BuildContext context) =>
+    MediaQuery.sizeOf(context).shortestSide >= 600;
+
 final isAndroid = isAndroid_;
 final isIOS = isIOS_;
 final isWindows = isWindows_;
@@ -1172,6 +1175,9 @@ class CustomAlertDialog extends StatelessWidget {
         return KeyEventResult.ignored;
       },
       child: AlertDialog(
+          constraints: isTabletLayout(context)
+              ? const BoxConstraints(maxWidth: 560)
+              : null,
           scrollable: true,
           title: title,
           content: ConstrainedBox(

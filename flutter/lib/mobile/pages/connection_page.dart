@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:auto_size_text_field/auto_size_text_field.dart';
 import 'package:flutter/material.dart';
@@ -9,6 +10,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
+import 'package:flutter_hbb/common/service_status.dart';
 
 import '../../common.dart';
 import '../../common/widgets/peer_tab_page.dart';
@@ -47,6 +49,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
   final AllPeersLoader _allPeersLoader = AllPeersLoader();
 
   StreamSubscription? _uniLinksSubscription;
+  Timer? _idRefreshTimer;
+  Timer? _statusRefreshTimer;
 
   // https://github.com/flutter/flutter/issues/157244
   Iterable<Peer> _autocompleteOpts = [];
@@ -78,6 +82,43 @@ class _ConnectionPageState extends State<ConnectionPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (isTabletLayout(context)) {
+      _idRefreshTimer ??=
+          periodic_immediate(const Duration(seconds: 3), () async {
+        await gFFI.serverModel.fetchID();
+      });
+      _statusRefreshTimer ??=
+          periodic_immediate(const Duration(seconds: 1), _updateServiceStatus);
+    } else {
+      _idRefreshTimer?.cancel();
+      _idRefreshTimer = null;
+      _statusRefreshTimer?.cancel();
+      _statusRefreshTimer = null;
+    }
+  }
+
+  Future<void> _updateServiceStatus() async {
+    final status =
+        jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+    final statusNum = status['status_num'] as int;
+    final services = status['services'];
+    final word = serviceWord(services is Map<String, dynamic> ? services : null);
+    stateGlobal.svcStatus.value = word == 'ready'
+        ? SvcStatus.ready
+        : word == 'connecting'
+            ? SvcStatus.connecting
+            : word == 'notReady'
+                ? SvcStatus.notReady
+                : statusNum == 0
+                    ? SvcStatus.connecting
+                    : statusNum == 1
+                        ? SvcStatus.ready
+                        : SvcStatus.notReady;
+  }
+
+  @override
   Widget build(BuildContext context) {
     Provider.of<FfiModel>(context);
     return CustomScrollView(
@@ -86,7 +127,15 @@ class _ConnectionPageState extends State<ConnectionPage> {
             delegate: SliverChildListDelegate([
           if (!bind.isCustomClient() && !isIOS)
             Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
-          _buildRemoteIDTextField(),
+          if (isTabletLayout(context)) _buildTabletDeviceCard(),
+          Center(
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: isTabletLayout(context) ? 720 : double.infinity,
+              ),
+              child: _buildRemoteIDTextField(),
+            ),
+          ),
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
@@ -94,6 +143,43 @@ class _ConnectionPageState extends State<ConnectionPage> {
         )
       ],
     ).marginOnly(top: 2, left: 10, right: 10);
+  }
+
+  Widget _buildTabletDeviceCard() {
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 720),
+        child: Card(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+            child: Row(
+              children: [
+                const Icon(Icons.perm_identity),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    '${translate("ID")}: ${gFFI.serverModel.serverId.text}',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium,
+                  ),
+                ),
+                const SizedBox(width: 16),
+                Obx(() => Text(
+                      translate(switch (stateGlobal.svcStatus.value) {
+                        SvcStatus.ready => 'Ready',
+                        SvcStatus.connecting => 'connecting_status',
+                        SvcStatus.notReady => 'not_ready_status',
+                      }),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    )),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   /// Callback for the connect button.
@@ -362,6 +448,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
   @override
   void dispose() {
     _uniLinksSubscription?.cancel();
+    _idRefreshTimer?.cancel();
+    _statusRefreshTimer?.cancel();
     _idController.dispose();
     _idFocusNode.removeListener(onFocusChanged);
     _allPeersLoader.clear();

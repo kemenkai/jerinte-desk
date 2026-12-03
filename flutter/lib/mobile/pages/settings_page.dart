@@ -1116,7 +1116,15 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
         ),
       ],
     );
-    return settings;
+    return isTabletLayout(context)
+        ? Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 720),
+              child: settings,
+            ),
+          )
+        : settings;
   }
 
   Future<bool> canStartOnBoot() async {
