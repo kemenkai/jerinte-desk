@@ -10,6 +10,7 @@
   },
   "override-settings": {
     "allow-ws-lan-direct": "Y",
+    "sym-punch": "Y",
     "custom-rendezvous-server": "@secret",
     "relay-server": "@secret",
     "server-entries": "@secret",
