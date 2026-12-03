@@ -257,7 +257,7 @@ class _PeersViewState extends State<_PeersView>
                       : (tabletLayout ||
                               peerCardUiType.value == PeerUiType.grid)
                           ? SizedBox(
-                              width: 220, height: 140, child: visibilityChild)
+                              width: 220, height: 180, child: visibilityChild)
                           : SizedBox(
                               width: 220, height: 42, child: visibilityChild))
                   : Container(child: visibilityChild);
@@ -286,14 +286,27 @@ class _PeersViewState extends State<_PeersView>
                               bottom: space / 2);
                         },
                       )
-                    : DynamicGridView.builder(
-                        gridDelegate: SliverGridDelegateWithWrapping(
-                            mainAxisSpacing: space / 2,
-                            crossAxisSpacing: space),
-                        itemCount: peers.length,
-                        itemBuilder: (BuildContext context, int index) {
-                          return buildOnePeer(peers[index], false);
-                        }));
+                    : tabletLayout
+                        ? GridView.builder(
+                            gridDelegate:
+                                const SliverGridDelegateWithMaxCrossAxisExtent(
+                              maxCrossAxisExtent: 220,
+                              mainAxisExtent: 180,
+                              crossAxisSpacing: 8,
+                              mainAxisSpacing: 4,
+                            ),
+                            itemCount: peers.length,
+                            itemBuilder: (context, index) =>
+                                buildOnePeer(peers[index], false),
+                          )
+                        : DynamicGridView.builder(
+                            gridDelegate: SliverGridDelegateWithWrapping(
+                                mainAxisSpacing: space / 2,
+                                crossAxisSpacing: space),
+                            itemCount: peers.length,
+                            itemBuilder: (BuildContext context, int index) {
+                              return buildOnePeer(peers[index], false);
+                            }));
 
             if (updateEvent == UpdateEvent.load) {
               _curPeers.clear();
