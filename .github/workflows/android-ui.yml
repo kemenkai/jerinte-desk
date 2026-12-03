@@ -18,6 +18,11 @@ name: Android UI build
 # then `gh release download <draft tag> -R <owner>/<repo>`; the tag is in the run's summary.
 
 on:
+  # Until this file is on the default branch workflow_dispatch cannot find it; a push of the file to
+  # this branch runs it with the defaults below.
+  push:
+    branches: [feat/android-tabci]
+    paths: [.github/workflows/android-ui.yml]
   workflow_dispatch:
     inputs:
       lib-from:
@@ -52,9 +57,9 @@ jobs:
           fetch-depth: 0
       - name: Check the inputs
         env:
-          LIB_FROM: ${{ inputs.lib-from }}
-          ABIS: ${{ inputs.abis }}
-          VARIANT: ${{ inputs.variant }}
+          LIB_FROM: ${{ inputs.lib-from || 'v1.5.3-3' }}
+          ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+          VARIANT: ${{ inputs.variant || 'jerinte' }}
         run: |
           [[ "$LIB_FROM" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::bad lib-from"; exit 1; }
           [[ "$ABIS" =~ ^(arm64-v8a|x86_64|armeabi-v7a)(,(arm64-v8a|x86_64|armeabi-v7a))*$ ]] || { echo "::error::abis must be a comma separated subset of arm64-v8a, x86_64, armeabi-v7a"; exit 1; }
@@ -63,7 +68,7 @@ jobs:
         id: lib
         env:
           GH_TOKEN: ${{ github.token }}
-          LIB_FROM: ${{ inputs.lib-from }}
+          LIB_FROM: ${{ inputs.lib-from || 'v1.5.3-3' }}
         run: |
           # A draft release records its commit in target_commitish; a published one may carry a
           # branch name there, so then the tag decides.
@@ -112,7 +117,7 @@ jobs:
       - name: Apply custom client variant
         env:
           CUSTOM_CLIENT_SECRETS: ${{ secrets.CUSTOM_CLIENT_SECRETS }}
-          VARIANT: ${{ inputs.variant }}
+          VARIANT: ${{ inputs.variant || 'jerinte' }}
         run: bash res/custom/apply.sh "$VARIANT"
 
       - name: Install flutter
@@ -144,8 +149,8 @@ jobs:
       - name: Take the Rust libraries out of the release APKs
         env:
           GH_TOKEN: ${{ github.token }}
-          LIB_FROM: ${{ inputs.lib-from }}
-          ABIS: ${{ inputs.abis }}
+          LIB_FROM: ${{ inputs.lib-from || 'v1.5.3-3' }}
+          ABIS: ${{ inputs.abis || 'arm64-v8a' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/libapk"
@@ -182,7 +187,7 @@ jobs:
       - name: Build the apks
         env:
           JAVA_HOME: ${{ env.JAVA_HOME_17_X64 }}
-          ABIS: ${{ inputs.abis }}
+          ABIS: ${{ inputs.abis || 'arm64-v8a' }}
         run: |
           set -euo pipefail
           export PATH="$JAVA_HOME/bin:$PATH"
@@ -226,9 +231,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}
-          VARIANT: ${{ inputs.variant }}
-          ABIS: ${{ inputs.abis }}
-          LIB_FROM: ${{ inputs.lib-from }}
+          VARIANT: ${{ inputs.variant || 'jerinte' }}
+          ABIS: ${{ inputs.abis || 'arm64-v8a' }}
+          LIB_FROM: ${{ inputs.lib-from || 'v1.5.3-3' }}
           SIGNED: ${{ env.ANDROID_SIGNING_KEY != '' }}
         run: |
           set -euo pipefail
