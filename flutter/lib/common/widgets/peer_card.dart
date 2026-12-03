@@ -55,11 +55,9 @@ class _PeerCardState extends State<_PeerCard>
   @override
   Widget build(BuildContext context) {
     super.build(context);
-    return Obx(() => isTabletLayout(context)
-        ? _buildLandscape()
-        : stateGlobal.isPortrait.isTrue
-            ? _buildPortrait()
-            : _buildLandscape());
+    return Obx(() => stateGlobal.isPortrait.isTrue && !isTabletLayout(context)
+        ? _buildPortrait()
+        : _buildLandscape());
   }
 
   Widget gestureDetector({required Widget child}) {
