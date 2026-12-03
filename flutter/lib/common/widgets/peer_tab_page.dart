@@ -51,9 +51,14 @@ class _PeerTabPageState extends State<PeerTabPage>
     _TabEntry(FavoritePeersView(
       menuPadding: _menuPadding(),
     )),
-    _TabEntry(DiscoveredPeersView(
-      menuPadding: _menuPadding(),
-    )),
+    _TabEntry(
+        DiscoveredPeersView(
+          menuPadding: _menuPadding(),
+        ),
+        // Showing the tab starts the discovery itself; only the button asks.
+        ({dynamic hint}) {
+      if (hint == null) discoverLanPeers();
+    }),
     _TabEntry(
         AddressBook(
           menuPadding: _menuPadding(),
@@ -576,6 +581,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = Provider.of<PeerTabModel>(context);
     return [
       const PeerSearchBar().marginOnly(right: 13),
+      _createRefresh(index: PeerTabIndex.lan, loading: RxBool(false)),
       _createRefresh(
           index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
       _createRefresh(
@@ -648,6 +654,8 @@ class _PeerTabPageState extends State<PeerTabPage>
     List<Widget> actions = [
       const PeerSearchBar(),
       if (isTabletLayout(context)) _createPeerViewTypeSwitch(context),
+      if (model.currentTab == PeerTabIndex.lan.index)
+        _createRefresh(index: PeerTabIndex.lan, loading: RxBool(false)),
       if (model.currentTab == PeerTabIndex.ab.index)
         _createRefresh(
             index: PeerTabIndex.ab, loading: gFFI.abModel.currentAbLoading),
