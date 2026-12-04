@@ -437,4 +437,137 @@ mod tests {
         assert_eq!(leg_kind(false, "WebSocket"), None);
         assert_eq!(leg_kind(false, "TCP"), None);
     }
+
+    /// A connected loopback stream: an attach that is accepted hands one over.
+    async fn loopback() -> Stream {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let far = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+        let (near, addr) = listener.accept().await.unwrap();
+        // Keep the far end alive for the test's length.
+        std::mem::forget(far);
+        Stream::Tcp(hbb_common::tcp::FramedStream::from(near, addr))
+    }
+
+    /// The controlled side of one attach connection: reads the init, serves it.
+    async fn serve_one(
+        end: &mut End,
+        registry: &Registry,
+    ) -> Option<Reserved> {
+        let init = match read_mp(end, STEP_TIMEOUT).await.unwrap().union {
+            Some(Union::AttachInit(i)) => i,
+            other => panic!("{other:?}"),
+        };
+        super::serve(end, &init, registry, STEP_TIMEOUT).await.unwrap()
+    }
+
+    fn challenge_of(m: &Message) -> Vec<u8> {
+        match &wire::multipath(m).unwrap().union {
+            Some(Union::AttachChallenge(c)) => c.challenge.to_vec(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn hello_of(m: &Message) -> base::message_proto::MpAttachHello {
+        match &wire::multipath(m).unwrap().union {
+            Some(Union::AttachHello(h)) => h.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn mp2_repeated_fresh_attach_survives_path_death() {
+        use crate::session::{auth::AttachLimits, bind::server_accept, path::PathKind};
+        // A bound session on the controlled side, its login path on a relay.
+        let client = ClientBind::start(2, 2).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let registry = Registry::new();
+        let (_reg, mut delivered) = registry
+            .register(
+                server_accept(2, 2, false, &bind).unwrap(),
+                "me".into(),
+                7,
+                4,
+                PathKind::Relay,
+                AttachLimits::default(),
+            )
+            .unwrap();
+        let handle = registry.lookup(&client.session_id).unwrap();
+        let initial = handle.take_initial_slot().unwrap();
+        let p = client.attach_params("me".into());
+        assert_eq!(handle.path_count(), 1);
+
+        let mut challenges = Vec::new();
+        let mut nonces = Vec::new();
+        let mut proofs = Vec::new();
+        let mut ids = Vec::new();
+        let mut first_hello = None;
+        let kinds = [PathKind::Udp, PathKind::Tcp, PathKind::WebRtc];
+        for round in 0..7 {
+            let kind = kinds[round % kinds.len()];
+            let (c, mut s) = pair();
+            let params = p.clone();
+            let client_task = tokio::spawn(async move {
+                let mut c = c;
+                let got = attach_client(&mut c, &params, kind, STEP_TIMEOUT).await;
+                (got, c)
+            });
+            let reserved = serve_one(&mut s, &registry).await;
+            reserved.expect("accepted").complete(loopback().await, None).unwrap();
+            let path = delivered.recv().await.expect("delivered once");
+            let path = join(path).await.expect("joined");
+            assert_eq!(handle.path_count(), 2, "the login path and this one: no slot leaks");
+            // The connection's ack (here on the in-memory end) gives the client its path id.
+            send(&mut s, &wire::attach_accepted(path.id)).await.unwrap();
+            let (got, c) = client_task.await.unwrap();
+            assert_eq!(got.unwrap(), path.id);
+            ids.push(path.id.0);
+            // Fresh challenge, nonce and proof every time.
+            challenges.push(challenge_of(&s.sent[0]));
+            let hello = hello_of(&c.sent[1]);
+            nonces.push(hello.nonce.to_vec());
+            proofs.push(hello.proof.to_vec());
+            if first_hello.is_none() {
+                first_hello = Some(c.sent[1].clone());
+            }
+            // No login anywhere: everything the client sent is multipath.
+            assert!(c.sent.iter().all(|m| wire::multipath(m).is_some()));
+            // Nothing further is delivered for a path that is there already.
+            assert!(delivered.try_recv().is_err());
+            // The path dies: its slot is given back and it is never delivered again.
+            drop(path);
+            assert_eq!(handle.path_count(), 1, "the slot is free again");
+            assert!(delivered.try_recv().is_err());
+
+            if round == 3 {
+                // An old attach, replayed on a new connection: the new challenge is not the one
+                // it answers.
+                let (mut c, mut s) = pair();
+                let old = first_hello.clone().unwrap();
+                let (_, reserved) = tokio::join!(
+                    async {
+                        send(&mut c, &wire::attach_init(&p.session_id, p.version)).await.unwrap();
+                        let _ = read_mp(&mut c, STEP_TIMEOUT).await.unwrap();
+                        send(&mut c, &old).await.unwrap();
+                        read_mp(&mut c, STEP_TIMEOUT).await.unwrap()
+                    },
+                    serve_one(&mut s, &registry)
+                );
+                assert!(reserved.is_none(), "a replayed proof is refused");
+                assert!(delivered.try_recv().is_err());
+                assert_eq!(handle.path_count(), 1);
+            }
+        }
+        let distinct = |v: &Vec<Vec<u8>>| v.iter().collect::<std::collections::HashSet<_>>().len();
+        assert_eq!(distinct(&challenges), 7);
+        assert_eq!(distinct(&nonces), 7);
+        assert_eq!(distinct(&proofs), 7);
+        // Ids are not reused, and no challenge is left behind.
+        assert!(ids.windows(2).all(|w| w[0] < w[1]), "{ids:?}");
+        assert_eq!(handle.outstanding_challenges(), 0);
+        // The login path ending frees its own place too.
+        drop(initial);
+        assert_eq!(handle.path_count(), 0);
+        assert_eq!(registry.len(), 1, "the session is still registered");
+    }
 }
