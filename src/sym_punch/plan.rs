@@ -50,6 +50,8 @@ pub mod detail {
     pub const PEER_ADDR: &str = "sym_peer_addr";
     pub const STUN_FAIL: &str = "sym_stun_fail";
     pub const DEADLINE: &str = "sym_deadline";
+    /// Only a relay answer came while waiting for the symmetric one.
+    pub const RELAY_ONLY: &str = "sym_relay_only";
     pub const KCP_FAIL: &str = "sym_kcp_fail";
     pub const COOLDOWN: &str = "sym_cooldown";
 

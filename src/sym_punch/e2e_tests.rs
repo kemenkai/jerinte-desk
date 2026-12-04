@@ -60,6 +60,8 @@ enum Answer {
     Cone,
     /// As hbbs, but a moment late: the target's hints overtake it.
     Late,
+    /// As `Vouch`, but a relay answer comes first (the target's classic handling).
+    RelayFirst,
 }
 
 #[derive(Default)]
@@ -170,6 +172,11 @@ async fn serve_conn(
                         s.requester = Some(out_tx.clone());
                         s.proof = Some(socket_addr);
                         drop(s);
+                        if answer == Answer::RelayFirst {
+                            let mut relay = RendezvousMessage::new();
+                            relay.set_relay_response(Default::default());
+                            let _ = out_tx.send(relay);
+                        }
                         let _ = holes.send(ph);
                     }
                     Some(rendezvous_message::Union::PunchHoleSent(sent)) => 'answer: {
@@ -752,6 +759,95 @@ async fn hints_that_never_land_end_the_cone_leg_with_the_round_it_reached() {
     assert!(r.served.is_err(), "the target ends without a hit as well");
     // at most 8 hints a direction are carried
     assert!(r.state.lock().unwrap().target_hints_seen <= 8);
+}
+
+#[tokio::test]
+async fn a_relay_answer_before_the_sym_answer_does_not_end_either_leg() {
+    let r = run(Answer::RelayFirst, &[]).await;
+    r.leg.expect("the leg waits on and hits");
+    r.served.expect("the target is hit");
+    let r = run_reverse(Answer::RelayFirst, &[]).await;
+    r.leg.expect("the cone leg waits on and hits");
+    r.served.expect("the target is hit");
+}
+
+/// A server that answers every request with a relay and nothing else.
+async fn relay_only_server() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((tcp, from)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut conn = Stream::Tcp(FramedStream::from(tcp, from));
+                while let Some(Ok(_)) = conn.next().await {
+                    let mut relay = RendezvousMessage::new();
+                    relay.set_relay_response(Default::default());
+                    let _ = conn.send(&relay).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn a_relay_answer_alone_is_a_transient_failure_not_an_old_peer() {
+    use crate::sym_punch::plan::FailKind;
+    let addr = relay_only_server().await;
+    let request_for = |class, port| {
+        let request =
+            SymRequest::new(class, 16, 3, Ipv4Addr::LOCALHOST, wire::new_tid(), port).unwrap();
+        let mut punch = PunchHoleRequest { id: "target".to_owned(), ..Default::default() };
+        leg::mark_request(&mut punch, &request);
+        let mut msg = RendezvousMessage::new();
+        msg.set_punch_hole_request(punch);
+        (request, msg)
+    };
+    let conn = Stream::Tcp(FramedStream::new(addr, None, 3000).await.unwrap());
+    let (request, msg) = request_for(NatClass::EasyInc, None);
+    let err = leg::run(
+        conn,
+        msg,
+        LegParams {
+            peer_id: "target".to_owned(),
+            request,
+            class: NatClass::EasyInc,
+            cfg: cfg(),
+            overall: Duration::from_millis(500),
+            servers: Vec::new(),
+            stun: Some(sequential_stun(&[])),
+            near: false,
+            progress: None,
+        },
+    )
+    .await
+    .err()
+    .expect("no answer");
+    assert_eq!(err.to_string(), detail::RELAY_ONLY);
+    assert_eq!(leg::fail_kind(&err), FailKind::Other);
+
+    let mapping: StunQuery =
+        Arc::new(|_, _| Box::pin(async { Ok(SocketAddr::from(([127, 0, 0, 1], 40000))) }));
+    let (spray, mapped) = leg::bind_spray(Vec::new(), Some(mapping)).await.unwrap();
+    let conn = Stream::Tcp(FramedStream::new(addr, None, 3000).await.unwrap());
+    let (request, msg) = request_for(NatClass::Cone, Some(mapped.port()));
+    let err = leg::run_cone(
+        conn,
+        msg,
+        ConeParams {
+            peer_id: "target".to_owned(),
+            request,
+            socket: spray,
+            deadline: Duration::from_millis(500),
+            public_only: false,
+            progress: None,
+        },
+    )
+    .await
+    .err()
+    .expect("no answer");
+    assert_eq!(err.to_string(), detail::RELAY_ONLY);
+    assert_eq!(leg::fail_kind(&err), FailKind::Other);
 }
 
 #[tokio::test]

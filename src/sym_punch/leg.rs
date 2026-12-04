@@ -172,6 +172,13 @@ fn failure_message(ph: &PunchHoleResponse) -> String {
     }
 }
 
+/// The wait for the answer ran out: transient either way, `sym_relay_only` when only a relay
+/// answer came.
+fn no_answer(relay_seen: bool) -> hbb_common::anyhow::Error {
+    let code = if relay_seen { detail::RELAY_ONLY } else { detail::DEADLINE };
+    fail(FailKind::Other, code)
+}
+
 /// The target's answer in `ph`: its 1006, or why there is none.
 fn answer_of(ph: &PunchHoleResponse) -> ResultType<SymAnswer> {
     if ph.socket_addr.is_empty() {
@@ -267,25 +274,27 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
         p.request.window,
         p.overall
     );
+    let mut relay_seen = false;
     let response = loop {
         let left = p.overall.saturating_sub(started.elapsed());
         if left.is_zero() {
             log::info!("sym punch: no answer within {:?}", p.overall);
-            return Err(fail(FailKind::Other, detail::DEADLINE));
+            return Err(no_answer(relay_seen));
         }
         let ms = (left.as_millis() as u64).max(1);
         let Some(msg) = crate::get_next_nonkeyexchange_msg(&mut conn, Some(ms)).await else {
             log::info!("sym punch: no answer within {:?}", p.overall);
-            return Err(fail(FailKind::Other, detail::DEADLINE));
+            return Err(no_answer(relay_seen));
         };
         match msg.union {
             Some(rendezvous_message::Union::PunchHoleResponse(ph)) => break ph,
-            // The target wants a relay: that is for the other legs.
+            // The classic handling answered with a relay for the other legs. It says nothing
+            // about this target's capability, and its sym answer may still come: keep waiting.
             Some(rendezvous_message::Union::RelayResponse(_)) => {
                 log::info!(
-                    "sym punch: the target answered with a relay, not with a symmetric punch"
+                    "sym punch: the target also answered with a relay, still waiting for the symmetric answer"
                 );
-                return Err(fail(FailKind::PeerOld, detail::PEER_OLD));
+                relay_seen = true;
             }
             _ => {}
         }
@@ -466,20 +475,20 @@ pub async fn run_cone(
     );
     let tid = p.request.tid;
     let mut backlog: Vec<wire::Hint> = Vec::new();
+    let mut relay_seen = false;
     let response = loop {
         let left = p.deadline.saturating_sub(started.elapsed());
         if left.is_zero() {
-            return Err(fail(FailKind::Other, detail::DEADLINE));
+            return Err(no_answer(relay_seen));
         }
         let ms = (left.as_millis() as u64).max(1);
         let Some(msg) = crate::get_next_nonkeyexchange_msg(&mut conn, Some(ms)).await else {
-            return Err(fail(FailKind::Other, detail::DEADLINE));
+            return Err(no_answer(relay_seen));
         };
         match msg.union {
             Some(rendezvous_message::Union::PunchHoleResponse(ph)) => break ph,
-            Some(rendezvous_message::Union::RelayResponse(_)) => {
-                return Err(fail(FailKind::PeerOld, detail::PEER_OLD))
-            }
+            // See `run`: a relay answer is not a verdict on the target.
+            Some(rendezvous_message::Union::RelayResponse(_)) => relay_seen = true,
             Some(rendezvous_message::Union::IceCandidate(ice)) => {
                 if let Some(h) = hint_of(&ice, tid) {
                     if backlog.len() < HINT_BACKLOG {
