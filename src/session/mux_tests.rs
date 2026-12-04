@@ -1177,3 +1177,48 @@ fn the_early_control_buffer_is_bounded_and_says_so() {
     assert_eq!(b.offer(&marker(1)), Offered::Kept, "and it has room again");
 }
 
+
+// ---- multipath phase 2 ----
+
+fn ids(s: &PathSnapshot) -> Vec<(u32, PathKind, bool, bool)> {
+    s.paths.iter().map(|p| (p.id.0, p.kind, p.out, p.inbound)).collect()
+}
+
+/// Waits (on the paused clock) until the snapshot satisfies `f`.
+async fn snapshot_until(
+    rx: &mut tokio::sync::watch::Receiver<PathSnapshot>,
+    f: impl Fn(&PathSnapshot) -> bool,
+) -> PathSnapshot {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if f(&rx.borrow_and_update()) {
+                return rx.borrow().clone();
+            }
+            rx.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("snapshot in time")
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_topology_tracks_attach_close() {
+    let d = duo(fast());
+    let mut rx = d.c.topology();
+    let s = snapshot_until(&mut rx, |s| !s.paths.is_empty()).await;
+    assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
+    assert_eq!(s.free_slots, 3);
+    // A direct path is attached: both directions move to it, the relay stays as a standby.
+    let _ = add_direct(&d);
+    let s = snapshot_until(&mut rx, |s| s.paths.iter().any(|p| p.id == PathId(2) && p.out && p.inbound)).await;
+    assert_eq!(
+        ids(&s),
+        [(1, PathKind::Relay, false, false), (2, PathKind::Tcp, true, true)]
+    );
+    assert_eq!(s.free_slots, 2);
+    // The direct path closes: the directions are back on the relay and the slot is free.
+    d.c.close_path_for_test(PathId(2));
+    let s = snapshot_until(&mut rx, |s| s.paths.len() == 1).await;
+    assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
+    assert_eq!(s.free_slots, 3);
+}

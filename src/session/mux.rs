@@ -25,7 +25,7 @@ use hbb_common::{
     protobuf::Message as _,
     tokio::{
         self,
-        sync::{mpsc, oneshot},
+        sync::{mpsc, oneshot, watch},
         task::JoinHandle,
     },
     ResultType, Stream,
@@ -498,6 +498,27 @@ pub fn drain_stale<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> usize {
 
 pub(super) type Inbound = Result<BytesMut, io::Error>;
 
+/// One path of the session as the actor holds it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathInfo {
+    pub id: PathId,
+    pub kind: PathKind,
+    /// Carries the direction this side sends.
+    pub out: bool,
+    /// Carries the direction this side receives.
+    pub inbound: bool,
+}
+
+/// A read-only picture of the session's paths, republished by the actor whenever it changes
+/// (latest value only: nothing queues, and nothing here takes part in ordering).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathSnapshot {
+    /// In id order.
+    pub paths: Vec<PathInfo>,
+    /// How many more paths the session takes.
+    pub free_slots: usize,
+}
+
 /// State the actor shares with the handle.
 #[derive(Default)]
 pub(super) struct Shared {
@@ -515,6 +536,7 @@ pub struct SessionMux {
     ctl_tx: mpsc::UnboundedSender<Ctl>,
     inbound: mpsc::Receiver<Inbound>,
     shared: Arc<Shared>,
+    topology: watch::Receiver<PathSnapshot>,
     task: Option<JoinHandle<()>>,
 }
 
@@ -575,6 +597,7 @@ impl SessionMux {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let (inbound_tx, inbound) = mpsc::channel(SESSION_QUEUE);
         let shared = Arc::new(Shared::default());
+        let (topology_tx, topology) = watch::channel(PathSnapshot::default());
         let task = tokio::spawn(actor::run(actor::Parts {
             role,
             first: (kind, Box::new(first)),
@@ -586,8 +609,9 @@ impl SessionMux {
             shared: shared.clone(),
             timing,
             version,
+            topology: topology_tx,
         }));
-        Self { out_tx, ctl_tx, inbound, shared, task: Some(task) }
+        Self { out_tx, ctl_tx, inbound, shared, topology, task: Some(task) }
     }
 
     /// A mux with nothing behind it: every send fails and nothing comes in. Only a stand-in while
@@ -596,7 +620,8 @@ impl SessionMux {
         let (out_tx, _) = mpsc::channel(1);
         let (ctl_tx, _) = mpsc::unbounded_channel();
         let (_, inbound) = mpsc::channel(1);
-        Self { out_tx, ctl_tx, inbound, shared: Default::default(), task: None }
+        let topology = watch::channel(PathSnapshot::default()).1;
+        Self { out_tx, ctl_tx, inbound, shared: Default::default(), topology, task: None }
     }
 
     pub fn path_count(&self) -> usize {
@@ -609,6 +634,11 @@ impl SessionMux {
             PathId(self.shared.out_path.load(Ordering::Acquire) as u32),
             PathId(self.shared.in_path.load(Ordering::Acquire) as u32),
         )
+    }
+
+    /// The session's paths now, and a way to wait for them to change.
+    pub fn topology(&self) -> watch::Receiver<PathSnapshot> {
+        self.topology.clone()
     }
 
     /// Adds a further path; the actor refuses (and closes) one whose id is in use or that does not

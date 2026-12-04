@@ -46,8 +46,8 @@ use hbb_common::{
 
 use super::{
     mux::{
-        spawn_path, Ctl, Inbound, Knob, Life, MuxEvent, Outbound, PathEvent, PathHandle, PathIo,
-        Role, Shared, INITIAL_PATH, PATH_PENDING_LIMIT,
+        spawn_path, Ctl, Inbound, Knob, Life, MuxEvent, Outbound, PathEvent, PathHandle, PathInfo, PathIo,
+        PathSnapshot, Role, Shared, INITIAL_PATH, PATH_PENDING_LIMIT,
     },
     order::{Aborted, Delivery, RecvOrder},
     path::{Direction, PathId, PathKind, PathState},
@@ -122,6 +122,7 @@ pub(super) struct Parts {
     pub timing: Timing,
     /// The version the session was bound at.
     pub version: u32,
+    pub topology: tokio::sync::watch::Sender<super::mux::PathSnapshot>,
 }
 
 impl PathIo for Box<dyn PathIo> {
@@ -221,6 +222,7 @@ struct Actor {
     shared: std::sync::Arc<Shared>,
     /// Set when the last path ended: how.
     ended: bool,
+    topology: tokio::sync::watch::Sender<PathSnapshot>,
 }
 
 pub(super) async fn run(mut p: Parts) {
@@ -256,12 +258,14 @@ pub(super) async fn run(mut p: Parts) {
         mux_events: p.events,
         shared: p.shared,
         ended: false,
+        topology: p.topology,
     };
     let (kind, io) = p.first;
     let _ = a.core.attach_initial(INITIAL_PATH, kind);
     a.start_path(INITIAL_PATH, kind, io, None);
     a.sync_in_progress();
     a.sync_active();
+    a.sync_topology();
     // What the login path said before there was a mux comes first (not counted as read by the
     // path's task: it was read by the session).
     for data in std::mem::take(&mut p.replay) {
@@ -313,6 +317,7 @@ pub(super) async fn run(mut p: Parts) {
             Step::Event(None) | Step::Life(None) | Step::Ctl(None) | Step::Out(None) | Step::Room(false) => break,
         }
         a.sync_active();
+        a.sync_topology();
         if a.ended {
             break;
         }
@@ -362,6 +367,25 @@ impl Actor {
         let id = |d: Direction| self.core.active_path(d).map_or(0, |p| p.0 as usize);
         self.shared.out_path.store(id(self.out_dir()), Release);
         self.shared.in_path.store(id(self.in_dir()), Release);
+    }
+
+    /// Publishes the path table when it differs from what was last published.
+    fn sync_topology(&self) {
+        let (out, inb) = (self.core.active_path(self.out_dir()), self.core.active_path(self.in_dir()));
+        let mut paths: Vec<_> = self
+            .paths
+            .iter()
+            .map(|(id, e)| PathInfo { id: *id, kind: e.kind, out: out == Some(*id), inbound: inb == Some(*id) })
+            .collect();
+        paths.sort_by_key(|p| p.id);
+        let free_slots = DEFAULT_MAX_PATHS.saturating_sub(paths.len());
+        self.topology.send_if_modified(|s| {
+            let same = s.paths == paths && s.free_slots == free_slots;
+            if !same {
+                *s = PathSnapshot { paths, free_slots };
+            }
+            !same
+        });
     }
 
     fn sync_in_progress(&self) {
