@@ -291,8 +291,17 @@ pub fn spawn_path(
         let mut seen = (0u64, None::<u64>);
         let reason = loop {
             tokio::select! {
-                // Commands first, so a close is not starved by a busy reader.
-                biased;
+                // Deliberately not `biased`: tokio picks among the ready branches at random, so no
+                // branch starves another. With commands first, a path whose outbound queue stayed
+                // non-empty (a burst after a switch) never polled the read branch or the tick:
+                // `last_read` went stale and the actor killed a healthy path as silent. A close
+                // is not starved by a busy reader either, since the command branch is ready (and
+                // wins half the turns) while a reader is busy. Order is kept regardless: all
+                // commands (sends, drain, close) come from one FIFO queue.
+                // Limit: a send in progress holds the task, reads included, until it completes;
+                // on a healthy path that is quick (and a stuck write is the send timeout's job).
+                // A write completing is not liveness (a dead peer still takes writes until the
+                // kernel buffer fills): only bytes arriving count.
                 c = cmd_rx.recv() => match c {
                     Some(PathCommand::Send(b)) => {
                         let n = b.len();

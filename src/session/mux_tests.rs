@@ -57,6 +57,8 @@ struct Log {
     /// behind it, probes included, waits its turn; the writing end is not held back).
     delay_ms: std::sync::atomic::AtomicU64,
     progress: Mutex<Option<u64>>,
+    /// Each write takes this many milliseconds (a busy writer).
+    write_delay_ms: std::sync::atomic::AtomicU64,
     lingers: AtomicUsize,
 }
 
@@ -120,6 +122,10 @@ impl PathIo for End {
             if self.log.block_writes.load(Ordering::SeqCst) {
                 self.log.fail.notified().await;
                 return Err(anyhow!("write timed out"));
+            }
+            let wd = self.log.write_delay_ms.load(Ordering::SeqCst);
+            if wd > 0 {
+                sleep(Duration::from_millis(wd)).await;
             }
             self.log.written.lock().unwrap().push(bytes.clone());
             *self.activity.lock().unwrap() = tokio::time::Instant::now();
@@ -1401,6 +1407,67 @@ async fn mp2_v1_session_pings_as_before() {
         let standby = pings_written(&d.relay_logs.0);
         assert!(standby.len() <= 1 && standby.iter().all(|(_, s)| *s == 0), "{standby:?}");
         assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_busy_writer_does_not_starve_the_reader() {
+    bounded(async {
+        let mut d = duo_v(fast(), 2);
+        // Every write on the server's relay end takes 5 ms; it is fed one message per ms, so its
+        // command queue does not empty for the whole 10 s while the client keeps pinging it.
+        d.relay_logs.1.write_delay_ms.store(5, Ordering::SeqCst);
+        let mut got = 0usize;
+        for i in 0..10_000 {
+            d.s.send_bytes(Bytes::from(format!("v{i}"))).await.unwrap();
+            sleep(Duration::from_millis(1)).await;
+            use hbb_common::futures::FutureExt;
+            while let Some(Some(Ok(_))) = d.c.next().now_or_never() {
+                got += 1;
+            }
+            while let Some(Some(Ok(_))) = d.s.next().now_or_never() {}
+            assert_eq!(d.s.path_count(), 1, "the busy side gave up its path at message {i}");
+        }
+        assert!(got > 0, "the stream flows");
+        assert!(!pings_written(&d.relay_logs.0).is_empty(), "the client pinged");
+        assert_eq!(d.s.path_count(), 1);
+        assert_eq!(d.c.path_count(), 1);
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_close_is_prompt_while_the_reader_is_busy_and_stays_behind_earlier_sends() {
+    bounded(async {
+        let ((a, la), (mut b, _lb)) = pair();
+        la.write_delay_ms.store(5, Ordering::SeqCst);
+        let (ev_tx, mut ev_rx) = mpsc::channel(1);
+        let (life_tx, mut life_rx) = mpsc::unbounded_channel();
+        let h = spawn_path(PathId(7), a, ev_tx, life_tx, Arc::new(tokio::sync::Notify::new()));
+        // The peer floods; the events are taken as they come, so the reader is always busy.
+        let flood = tokio::spawn(async move {
+            loop {
+                if b.send_message(Bytes::from_static(b"x")).await.is_err() {
+                    break;
+                }
+                sleep(Duration::from_millis(1)).await;
+            }
+        });
+        let eat = tokio::spawn(async move { while ev_rx.recv().await.is_some() {} });
+        for i in 0..40 {
+            h.send(Bytes::from(format!("m{i}")));
+        }
+        h.close();
+        let t = tokio::time::Instant::now();
+        let life = timeout(Duration::from_secs(2), life_rx.recv()).await.expect("close is handled").unwrap();
+        assert!(matches!(life.reason, CloseReason::Requested), "{:?}", life.reason);
+        assert!(t.elapsed() < Duration::from_secs(1), "closed after {:?}", t.elapsed());
+        // The 40 sends before the close were all written, in order.
+        let w: Vec<String> = la.written.lock().unwrap().iter().map(|b| String::from_utf8(b.to_vec()).unwrap()).collect();
+        assert_eq!(w, (0..40).map(|i| format!("m{i}")).collect::<Vec<_>>());
+        flood.abort();
+        eat.abort();
     })
     .await
 }
