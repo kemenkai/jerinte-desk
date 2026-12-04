@@ -78,6 +78,11 @@ pub const LIVENESS_TICK: Duration = Duration::from_millis(500);
 /// not (the probes are what measures its queue), and a standby this often.
 pub const PROBE_ACTIVE: Duration = Duration::from_secs(1);
 pub const PROBE_STANDBY: Duration = Duration::from_secs(2);
+/// Protocol v2: a selection whose marker is still not through after this long retires the old
+/// path instead of waiting for it (the path is congested beyond use, though not dead).
+pub const RETIRE_AFTER: Duration = Duration::from_secs(2);
+/// How many retired path ids are remembered (ids are never reused, so a few are enough).
+const RETIRED_KEPT: usize = 16;
 /// Most messages held while a switch is in flight (either way).
 const HOLD_CAP: usize = 1024;
 /// Most markers kept for a path the peer named before this side has it.
@@ -99,6 +104,7 @@ pub struct Timing {
     pub tick: Duration,
     pub probe_active: Duration,
     pub probe_standby: Duration,
+    pub retire_after: Duration,
 }
 
 impl Default for Timing {
@@ -115,6 +121,7 @@ impl Default for Timing {
             tick: LIVENESS_TICK,
             probe_active: PROBE_ACTIVE,
             probe_standby: PROBE_STANDBY,
+            retire_after: RETIRE_AFTER,
         }
     }
 }
@@ -194,6 +201,8 @@ impl Drop for Entry {
 struct Selection {
     target: PathId,
     started: Instant,
+    /// The old path was retired already (once per selection).
+    retired: bool,
 }
 
 /// This side's sending direction mid-switch.
@@ -214,6 +223,15 @@ struct Actor {
     /// Controlling side: a selection in progress (until both directions are on its target, or
     /// it timed out). While there is one no new selection is made.
     sel: Option<Selection>,
+    /// Paths ended on purpose by a retire (v2): nothing they say afterwards is taken as control,
+    /// so a late frame cannot bring one back.
+    retired: VecDeque<PathId>,
+    /// While a retired path is being closed: where its directions go (the target the selection
+    /// announced), instead of the best path left.
+    forced_target: Option<PathId>,
+    /// The inbound direction's fall-back target of a retire, kept until what the retired path
+    /// had already read has been taken.
+    inbound_fallback_to: Option<PathId>,
     /// Epoch of `sent_at_ms` in the probes.
     started: Instant,
     /// The version the session was bound at: v2 behaviour runs only at 2 or more.
@@ -266,6 +284,9 @@ pub(super) async fn run(mut p: Parts) {
         last_selection: 0,
         selector: PathSelector::new(SelectorConfig::default()),
         sel: None,
+        retired: VecDeque::new(),
+        forced_target: None,
+        inbound_fallback_to: None,
         version: p.version,
         timing: p.timing,
         core,
@@ -498,6 +519,7 @@ impl Actor {
             Some(self.next_liveness),
             self.out.as_ref().map(|s| s.deadline),
             self.sel.as_ref().map(|s| s.started + self.selection_timeout()),
+            self.sel.as_ref().filter(|s| !s.retired).map(|s| s.started + self.timing.retire_after),
         ]
             .into_iter()
             .flatten()
@@ -579,7 +601,7 @@ impl Actor {
                 }
             }
             Ctl::AddPath { id, kind, io, guard } => {
-                if self.paths.contains_key(&id) || self.core.attach(id, kind).is_err() {
+                if self.paths.contains_key(&id) || self.retired.contains(&id) || self.core.attach(id, kind).is_err() {
                     log::warn!("[CONN-MP] path {} refused (id in use or too many)", id.0);
                     return; // `io` and `guard` drop: the stream closes, the place is freed
                 }
@@ -603,6 +625,10 @@ impl Actor {
 
     fn on_message(&mut self, path: PathId, data: BytesMut) {
         if is_control(&data) {
+            if self.retired.contains(&path) {
+                log::info!("[CONN-MP] control frame from retired path {} ignored", path.0);
+                return;
+            }
             if let Ok(m) = Message::parse_from_bytes(&data) {
                 if let Some(mp) = wire::multipath(&m) {
                     self.on_control(path, mp);
@@ -685,7 +711,9 @@ impl Actor {
             Ok(()) => {
                 self.last_selection = s.selection_id;
                 log::info!("[CONN-MP] path select {}: target {}, retire {}", s.selection_id, s.target_path, s.retire_path);
-                if s.retire_path == 0 {
+                if s.retire_path != 0 {
+                    self.retire(PathId(s.retire_path), target);
+                } else {
                     // Not while a switch of this side's own is in flight; the controlling side
                     // asks again when its decision still stands.
                     if self.out.is_none() && self.core.active_path(self.out_dir()) != Some(target) {
@@ -926,7 +954,62 @@ impl Actor {
         log::info!("[CONN-MP] selection {}: path {}", self.last_selection, to.0);
         // Written on the target: that is how the peer knows it is reachable.
         self.write_control(to, &wire::path_select(self.last_selection, to, None));
-        self.sel = Some(Selection { target: to, started: now });
+        self.sel = Some(Selection { target: to, started: now, retired: false });
+    }
+
+    /// Controlling side: a selection whose marker is still not through `retire_after` on is
+    /// stuck behind a path that is congested rather than dead (bytes still come, so liveness
+    /// keeps it). The marker cannot be waited for: the old path is retired on both sides, at once
+    /// and lossily, and what it carried goes to the selection's target.
+    fn maybe_retire(&mut self, now: Instant) {
+        let (target, started) = match &self.sel {
+            Some(s) if !s.retired => (s.target, s.started),
+            _ => return,
+        };
+        if now.saturating_duration_since(started) < self.timing.retire_after {
+            return;
+        }
+        if let Some(s) = self.sel.as_mut() {
+            s.retired = true; // once per selection, whatever comes of it
+        }
+        // The direction that is not on the target yet names the path to give up: this side's
+        // marker is the one that is stuck, or else the peer's.
+        let old = match &self.out {
+            Some(o) if o.plan.to == target => Some(o.plan.from),
+            _ => self.core.active_path(self.in_dir()).filter(|p| *p != target),
+        };
+        let usable = self.core.path(target).map_or(false, |p| p.state != PathState::Pending);
+        match old {
+            Some(old) if usable && self.paths.contains_key(&old) => {
+                self.last_selection += 1;
+                log::warn!(
+                    "[CONN-MP] selection {}: path {} is stuck, retired in favour of {}",
+                    self.last_selection,
+                    old.0,
+                    target.0
+                );
+                // On the target, ahead of anything that goes there from now on.
+                self.write_control(target, &wire::path_select(self.last_selection, target, Some(old)));
+                self.retire(old, target);
+            }
+            _ => {}
+        }
+    }
+
+    /// Ends `old` now, on purpose: nothing it says later is taken as control, and the directions
+    /// it carried go to `target` (named by the peer, or by us, never picked by what happens to be
+    /// left), the inbound one once what `old` had read is taken.
+    fn retire(&mut self, old: PathId, target: PathId) {
+        if !self.paths.contains_key(&old) || !self.paths.contains_key(&target) {
+            return;
+        }
+        if self.retired.len() == RETIRED_KEPT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(old);
+        self.forced_target = Some(target);
+        self.force_close(old, super::mux::CloseReason::Requested);
+        self.forced_target = None;
     }
 
     /// Ends the selection in progress when both directions are on its target, its target is
@@ -960,6 +1043,7 @@ impl Actor {
         if self.out.as_ref().map_or(false, |s| now >= s.deadline) {
             self.give_up_switch("no ack in time");
         }
+        self.maybe_retire(now);
         if now >= self.next_liveness {
             self.next_liveness = now + self.timing.tick;
             self.check_liveness(now);
@@ -1143,7 +1227,8 @@ impl Actor {
             return;
         }
         // The directions that were on it go to a path that is left.
-        let fallback = self.best_remaining();
+        let forced = self.forced_target.take().filter(|t| self.paths.contains_key(t));
+        let fallback = forced.or_else(|| self.best_remaining());
         if let Some(to) = fallback {
             for dir in &removal.lost_active {
                 let dir = *dir;
@@ -1153,6 +1238,7 @@ impl Actor {
                 self.emit(MuxEvent::FellBack { dir, to, kind });
             }
             if was_inbound {
+                self.inbound_fallback_to = forced;
                 if owed {
                     self.inbound_fallback_after = Some(id);
                 } else {
@@ -1186,7 +1272,9 @@ impl Actor {
 
     /// The inbound path ended and all it had read has been taken: what `to` held is released.
     fn finish_inbound_fallback(&mut self) {
-        let Some(to) = self.best_remaining() else {
+        // The target a retire announced, if it is still here; else the best path left.
+        let announced = self.inbound_fallback_to.take().filter(|t| self.paths.contains_key(t));
+        let Some(to) = announced.or_else(|| self.best_remaining()) else {
             return;
         };
         self.note_active(to);

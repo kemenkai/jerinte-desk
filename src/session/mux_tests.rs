@@ -53,8 +53,8 @@ struct Log {
     /// Set when the end is dropped (its path task ended).
     dropped: AtomicBool,
     send_timeouts: Mutex<Vec<u64>>,
-    /// Every write takes this many milliseconds before it goes on (a slow link: what is queued
-    /// behind it, probes included, waits its turn).
+    /// Reading hands on one message per this many milliseconds (a slow link: what is queued
+    /// behind it, probes included, waits its turn; the writing end is not held back).
     delay_ms: std::sync::atomic::AtomicU64,
     progress: Mutex<Option<u64>>,
     lingers: AtomicUsize,
@@ -83,6 +83,9 @@ struct End {
     tx: mpsc::UnboundedSender<BytesMut>,
     rx: mpsc::UnboundedReceiver<BytesMut>,
     log: Arc<Log>,
+    /// A message taken from the link and not handed on yet (a slow link): reading must survive
+    /// being cancelled (the path task selects between reading and writing), so it waits here.
+    stash: Option<(tokio::time::Instant, BytesMut)>,
 }
 
 fn pair() -> ((End, Arc<Log>), (End, Arc<Log>)) {
@@ -91,8 +94,8 @@ fn pair() -> ((End, Arc<Log>), (End, Arc<Log>)) {
     let (la, lb) = (Arc::new(Log::default()), Arc::new(Log::default()));
     let activity = Arc::new(Mutex::new(tokio::time::Instant::now()));
         (
-        (End { activity: activity.clone(), tx: a_tx, rx: a_rx, log: la.clone() }, la),
-        (End { activity, tx: b_tx, rx: b_rx, log: lb.clone() }, lb),
+        (End { activity: activity.clone(), tx: a_tx, rx: a_rx, log: la.clone(), stash: None }, la),
+        (End { activity, tx: b_tx, rx: b_rx, log: lb.clone(), stash: None }, lb),
     )
 }
 
@@ -118,10 +121,6 @@ impl PathIo for End {
                 self.log.fail.notified().await;
                 return Err(anyhow!("write timed out"));
             }
-            let delay = self.log.delay_ms.load(Ordering::SeqCst);
-            if delay > 0 {
-                sleep(Duration::from_millis(delay)).await;
-            }
             self.log.written.lock().unwrap().push(bytes.clone());
             *self.activity.lock().unwrap() = tokio::time::Instant::now();
             if self.log.mute_writes.load(Ordering::SeqCst) {
@@ -133,6 +132,10 @@ impl PathIo for End {
 
     fn next_message(&mut self) -> BoxFuture<'_, Option<Result<BytesMut, io::Error>>> {
         Box::pin(async move {
+            if let Some((at, _)) = &self.stash {
+                tokio::time::sleep_until(*at).await;
+                return self.stash.take().map(|(_, m)| Ok(m));
+            }
             loop {
                 // A message that is still coming in.
                 let tr = self.log.trickle.lock().unwrap().as_ref().map(|t| (t.start, t.deliver_at, t.frame_len));
@@ -169,6 +172,14 @@ impl PathIo for End {
                 }
                 if self.log.swallow_markers.load(Ordering::SeqCst) && is_marker(&m) {
                     continue;
+                }
+                // A slow link: what arrives is handed on one message per `delay_ms`, in order.
+                let delay = self.log.delay_ms.load(Ordering::SeqCst);
+                if delay > 0 {
+                    let at = tokio::time::Instant::now() + Duration::from_millis(delay);
+                    self.stash = Some((at, m));
+                    tokio::time::sleep_until(at).await;
+                    return self.stash.take().map(|(_, m)| Ok(m));
                 }
                 return Some(Ok(m));
             }
@@ -764,10 +775,10 @@ fn injectable() -> (End, Arc<Log>, mpsc::UnboundedSender<BytesMut>, End, Arc<Log
     let inject_a = b_tx.clone();
     let (la, lb) = (Arc::new(Log::default()), Arc::new(Log::default()));
     (
-        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: a_tx, rx: a_rx, log: la.clone() },
+        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: a_tx, rx: a_rx, log: la.clone(), stash: None },
         la,
         inject_a,
-        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: b_tx, rx: b_rx, log: lb.clone() },
+        End { activity: Arc::new(Mutex::new(tokio::time::Instant::now())), tx: b_tx, rx: b_rx, log: lb.clone(), stash: None },
         lb,
     )
 }
@@ -1433,8 +1444,10 @@ impl Flow {
         sleep(Duration::from_secs(3)).await;
         self.drain(d);
         let want = |p: &str| (0..self.sent).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
-        assert_eq!(self.got_s, want("c"), "client to server: once, in order");
-        assert_eq!(self.got_c, want("s"), "server to client: once, in order");
+        for (got, want, what) in [(&self.got_s, want("c"), "client to server"), (&self.got_c, want("s"), "server to client")] {
+            let first_diff = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert!(*got == want, "{what}: once, in order; {} of {} arrived, first difference at {first_diff:?}", got.len(), want.len());
+        }
     }
 }
 
@@ -1456,7 +1469,7 @@ async fn mp2_live_direct_switches_to_better_relay_in_order() {
     f.run(&mut d, 20_000).await;
     assert_eq!(out_in(&d.c), (2, 2), "no flapping on an equal pair");
     // Now the direct path slows down, its queue growing step by step, bytes still coming.
-    for ms in [30, 60, 80] {
+    for ms in [20, 40, 60] {
         set_delay(&[&dc, &ds], ms);
         f.run(&mut d, 2_000).await;
     }
@@ -1470,13 +1483,13 @@ async fn mp2_live_direct_switches_to_better_relay_in_order() {
 async fn mp2_new_direct_beats_a_slow_relay_and_dwell_prevents_flapping() {
     let mut d = duo_v(Timing::default(), 2);
     let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
-    set_delay(&[&rc, &rs], 80); // a slow relay
+    set_delay(&[&rc, &rs], 60); // a slow relay
     let (dc, ds) = add_direct(&d);
     let mut f = Flow::default();
     f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
     // Right after the switch the picture turns round: the direct path is slow, the relay fine.
     set_delay(&[&rc, &rs], 0);
-    set_delay(&[&dc, &ds], 80);
+    set_delay(&[&dc, &ds], 60);
     let mut since = 0;
     while out_in(&d.c).0 == 2 {
         assert!(since < 60_000, "never went back");
@@ -1486,4 +1499,72 @@ async fn mp2_new_direct_beats_a_slow_relay_and_dwell_prevents_flapping() {
     assert!(since >= 14_000, "the dwell holds the session on the new path for 15 s, not {since} ms");
     f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
     f.assert_whole(&mut d).await;
+}
+
+fn drain_events(rx: &mut mpsc::UnboundedReceiver<MuxEvent>) -> Vec<MuxEvent> {
+    let mut v = Vec::new();
+    while let Ok(e) = rx.try_recv() {
+        v.push(e);
+    }
+    v
+}
+
+/// A session on the direct path (2) after the dwell, the relay (1) a healthy standby.
+async fn on_direct_and_settled(f: &mut Flow) -> (Duo, Arc<Log>, Arc<Log>) {
+    let mut d = duo_v(Timing::default(), 2);
+    let (dc, ds) = add_direct(&d);
+    f.until(&mut d, 30_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    f.run(&mut d, 20_000).await;
+    (d, dc, ds)
+}
+
+/// The indices of the numbered messages (`c7` -> 7).
+fn indices(v: &[String]) -> Vec<usize> {
+    v.iter().map(|s| s[1..].parse().unwrap()).collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_trickling_congested_path_cannot_block_takeover() {
+    use super::path::Direction;
+    let mut f = Flow::default();
+    let (mut d, dc, ds) = on_direct_and_settled(&mut f).await;
+    drain_events(&mut d.ec);
+    drain_events(&mut d.es);
+    // The direct path turns into a trickle: a message gets through every 1.5 s (so bytes keep
+    // arriving and the path is never silent for the 3 s that would make it dead), everything
+    // queued behind them, the switch marker included, waits.
+    set_delay(&[&dc, &ds], 1500);
+    let began = f.sent;
+    let took = f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+    assert!(took <= 12_000, "the session was back on the relay after {took} ms");
+    // The old path is closed on both ends; the target stays.
+    f.run(&mut d, 1_000).await;
+    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
+    // Not by liveness: the trickle kept the path alive the whole time.
+    for e in [&mut d.ec, &mut d.es] {
+        let evs = drain_events(e);
+        assert!(evs.iter().all(|e| !matches!(e, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. })), "{evs:?}");
+        for dir in Direction::ALL {
+            assert!(
+                evs.iter().any(|e| matches!(e, MuxEvent::FellBack { dir: d, to: PathId(1), .. } if *d == dir)),
+                "a fall-back to the announced target for {dir:?}: {evs:?}"
+            );
+        }
+    }
+    // The controlled side lets go of held input and asks for key frames, as for any fall-back.
+    let fb = |dir| MuxEvent::FellBack { dir, to: PathId(1), kind: PathKind::Relay };
+    assert!(fb(Direction::ClientToServer).may_have_lost_input(Role::Server));
+    assert!(fb(Direction::ServerToClient).moves(Role::Server, Direction::ServerToClient));
+    // The session works on the target: what is sent from now on arrives, once, in order.
+    let resume = f.sent;
+    f.run(&mut d, 5_000).await;
+    sleep(Duration::from_secs(3)).await;
+    f.drain(&mut d);
+    for got in [&f.got_s, &f.got_c] {
+        let idx = indices(got);
+        assert!(idx.windows(2).all(|w| w[0] < w[1]), "in order, no duplicate");
+        let tail: Vec<usize> = idx.iter().copied().filter(|i| *i >= resume).collect();
+        assert_eq!(tail, (resume..f.sent).collect::<Vec<_>>(), "everything after the takeover arrived");
+        assert!(idx.iter().filter(|i| **i < began).count() > 0);
+    }
 }
