@@ -328,6 +328,8 @@ pub(crate) trait DirectNet: Send + Sync {
     async fn sym_hit(&self) -> ResultType<SymHit<Self::Udp>>;
     /// The symmetric punch's failure memory: one call per attempt that ended.
     fn sym_note(&self, result: Result<(), FailKind>);
+    /// Whether the stream finished its handshake secured (the peer's identity verified).
+    fn is_secured(&self, conn: &Self::Conn) -> bool;
     /// A built stream that will not be used: release everything behind it.
     fn discard(&self, conn: Self::Conn);
 }
@@ -420,12 +422,29 @@ async fn attempt<N: DirectNet>(
         RetryKind::Sym => unreachable!(),
     };
     match net.secure(&mut conn, signed_pk).await {
-        Ok(pk) => Ok(DirectLeg { conn, pk, kcp, kind: path_kind(kind) }),
+        Ok(pk) => verified(net, conn, pk, kcp, path_kind(kind)),
         Err(e) => {
             net.discard(conn);
             Err(failed(format!("secure handshake: {e}")))
         }
     }
+}
+
+/// Only a stream that is secured and whose peer identity was verified may be attached: the
+/// handshake also "succeeds" without it (no signed id, or one that does not verify), which would
+/// let whoever sits on the path strip the signature and relay the attach proof.
+fn verified<N: DirectNet>(
+    net: &N,
+    conn: N::Conn,
+    pk: Option<Vec<u8>>,
+    kcp: Option<KcpStream>,
+    kind: PathKind,
+) -> Result<DirectLeg<N::Conn>, DirectRetryError> {
+    if pk.is_none() || !net.is_secured(&conn) {
+        net.discard(conn);
+        return Err(DirectRetryError::Auth("the peer's identity is not verified".into()));
+    }
+    Ok(DirectLeg { conn, pk, kcp, kind })
 }
 
 /// The symmetric punch has its own request, its own rendezvous connection and its own answer
@@ -441,7 +460,7 @@ async fn attempt_sym<N: DirectNet>(net: &N) -> Result<DirectLeg<N::Conn>, Direct
         .await
         .map_err(other)?;
     match net.secure(&mut conn, hit.pk).await {
-        Ok(pk) => Ok(DirectLeg { conn, pk, kcp, kind: PathKind::Udp }),
+        Ok(pk) => verified(net, conn, pk, kcp, PathKind::Udp),
         Err(e) => {
             net.discard(conn);
             Err(other(e))
@@ -713,6 +732,10 @@ impl DirectNet for RealNet {
         }
     }
 
+    fn is_secured(&self, conn: &Stream) -> bool {
+        conn.is_secured()
+    }
+
     fn discard(&self, conn: Stream) {
         if let Stream::WebRTC(s) = &conn {
             s.close_detached();
@@ -795,6 +818,8 @@ mod tests {
         rv_encrypted: Mutex<Vec<bool>>,
         ice_seen: Mutex<Vec<String>>,
         hang_sym: bool,
+        secured: bool,
+        no_pk: bool,
         sym_fail: Option<FailKind>,
         sym_notes: Mutex<Vec<Result<(), FailKind>>>,
     }
@@ -824,6 +849,8 @@ mod tests {
                 rv_encrypted: Default::default(),
                 ice_seen: Default::default(),
                 hang_sym: false,
+                secured: true,
+                no_pk: false,
                 sym_fail: None,
                 sym_notes: Default::default(),
             }
@@ -943,7 +970,7 @@ mod tests {
         async fn secure(&self, _c: &mut Tok, _pk: Vec<u8>) -> ResultType<Option<Vec<u8>>> {
             self.note("secure");
             if self.secure_ok {
-                Ok(Some(vec![1]))
+                Ok((!self.no_pk).then(|| vec![1]))
             } else {
                 bail!("bad identity")
             }
@@ -967,6 +994,9 @@ mod tests {
         }
         fn sym_note(&self, result: Result<(), FailKind>) {
             self.sym_notes.lock().unwrap().push(result);
+        }
+        fn is_secured(&self, _c: &Tok) -> bool {
+            self.secured
         }
         fn discard(&self, conn: Tok) {
             self.note("discard");
@@ -1278,5 +1308,28 @@ mod tests {
         for kind in [PathKind::Udp, PathKind::Tcp, PathKind::WebRtc] {
             assert_eq!(leg_kind(true, path_label(kind)), Some(kind));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_unsecured_retry_stream_is_never_returned() {
+        // The handshake "succeeded" without a verified identity: no pk, or not secured. Both are
+        // an authentication failure, and the stream is released, for every transport.
+        for kind in [RetryKind::Udp, RetryKind::Tcp, RetryKind::WebRtc, RetryKind::Sym] {
+            let reply = match kind {
+                RetryKind::Udp => punch(true, ""),
+                RetryKind::WebRtc => punch(false, "ans"),
+                _ => punch(false, ""),
+            };
+            let mut net = FakeNet::new(all(), vec![reply]);
+            net.secured = false;
+            let e = run(&net, kind).await.err().unwrap();
+            assert_eq!(e.outcome(), Outcome::AuthFailed, "{kind:?}: {e}");
+            assert!(net.calls().contains(&"discard".to_string()), "{kind:?}");
+        }
+        // A secured stream without the peer's key (the signed id was missing) is as bad.
+        let mut net = FakeNet::new(all(), vec![punch(true, "")]);
+        net.no_pk = true;
+        let e = run(&net, RetryKind::Udp).await.err().unwrap();
+        assert_eq!(e.outcome(), Outcome::AuthFailed);
     }
 }
