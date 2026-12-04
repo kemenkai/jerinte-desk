@@ -346,11 +346,9 @@ pub(crate) async fn run_direct_retry<N: DirectNet>(
     if net.policy_forbids_direct() {
         return Err(DirectRetryError::Forbidden("relay policy or proxy"));
     }
-    let allowed = net.allowed();
-    if !allowed.any() {
-        return Err(DirectRetryError::Forbidden("forced relay, proxy or relay policy"));
-    }
-    if !allowed.has(kind) {
+    // Not `Forbidden` when no transport is usable right now (the NAT class is not known yet, the
+    // symmetric punch is in its cooldown): that passes, and `Forbidden` ends the retries for good.
+    if !net.allowed().has(kind) {
         return Err(DirectRetryError::NotAllowed(kind));
     }
     let res = match hbb_common::tokio::time::timeout(budget, attempt(net, kind)).await {
@@ -1128,9 +1126,18 @@ mod tests {
         assert_eq!(e.outcome(), Outcome::Failed);
 
         // Forced relay / proxy: nothing is opened at all, and the policy is told to stop.
-        let net = FakeNet::new(Allowed::default(), vec![]);
+        let mut net = FakeNet::new(all(), vec![]);
+        net.forbid = true;
         let e = run(&net, RetryKind::Udp).await.err().unwrap();
         assert_eq!(e.outcome(), Outcome::Forbidden);
+        assert!(net.calls().is_empty());
+        // No transport usable at the moment (cache expired, cooldown): a pause, not the end.
+        let net = FakeNet::new(Allowed::default(), vec![]);
+        for kind in [RetryKind::Udp, RetryKind::Sym] {
+            let e = run(&net, kind).await.err().unwrap();
+            assert!(matches!(e, DirectRetryError::NotAllowed(_)), "{e}");
+            assert_eq!(e.outcome(), Outcome::Failed);
+        }
         assert!(net.calls().is_empty());
         // One transport off: not tried, not a stop.
         let net = FakeNet::new(Allowed { udp: false, ..all() }, vec![]);

@@ -362,8 +362,8 @@ impl<L> RetryDriver<L> {
         self.retry.poll(now)
     }
 
-    /// The attempt failed. `not_allowed`: this transport is off at the moment; that is no
-    /// failure of the network (a symmetric punch's gate may open again, the others stay off).
+    /// The attempt failed. `not_allowed`: this transport could not be tried at the moment; that is
+    /// no failure of the network, and it does not turn the transport off for the session.
     pub fn attempt_failed(
         &mut self,
         now: Instant,
@@ -372,12 +372,9 @@ impl<L> RetryDriver<L> {
         jitter: f64,
     ) {
         match not_allowed {
-            Some(kind) => {
-                if kind != RetryKind::Sym {
-                    self.retry.set_allowed(kind, false);
-                }
-                self.retry.finished(now, Outcome::Cancelled, jitter);
-            }
+            // Nothing was tried. The transport may be usable again later (the NAT class, the
+            // failure memory, an option), so it stays enabled; the attempts only slow down.
+            Some(_) => self.retry.finished(now, Outcome::Failed, jitter),
             None => self.retry.finished(now, outcome, jitter),
         }
     }
@@ -676,8 +673,13 @@ mod tests {
         d.legs_finished(Instant::now());
         assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
 
-        // A transport that is off is skipped, not a failure; a policy ban ends it.
+        // A transport that could not be tried is not a failure of the network; a policy ban ends it.
         let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
+        assert_eq!(start(&mut d).await, RetryKind::Udp);
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
+        assert_eq!(start(&mut d).await, RetryKind::Sym);
+        // Not tried is no stop and no switch-off: both transports come round again.
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Sym), 0.5);
         assert_eq!(start(&mut d).await, RetryKind::Udp);
         d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
         assert_eq!(start(&mut d).await, RetryKind::Sym);
