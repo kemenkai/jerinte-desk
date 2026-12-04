@@ -1014,4 +1014,67 @@ mod tests {
         net.hang_ask = true;
         assert!(matches!(run(&net, RetryKind::Tcp).await, Err(DirectRetryError::Timeout)));
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_webrtc_retry_uses_fresh_identity_and_cancels() {
+        // Two attempts: two offerers, two session keys, two offers on the wire; the rendezvous
+        // connection is keyed.
+        let net = FakeNet::new(all(), vec![punch(false, "ans"), punch(false, "ans")]);
+        let a = run(&net, RetryKind::WebRtc).await.ok().unwrap();
+        let b = run(&net, RetryKind::WebRtc).await.ok().unwrap();
+        assert_eq!((a.kind, b.kind), (PathKind::WebRtc, PathKind::WebRtc));
+        {
+            let reqs = net.requests.lock().unwrap();
+            assert_eq!(reqs[0].webrtc_sdp_offer, "sdp-offer1");
+            assert_eq!(reqs[1].webrtc_sdp_offer, "sdp-offer2");
+            assert_eq!(reqs[0].udp_port, 0);
+        }
+        assert_eq!(*net.rv_encrypted.lock().unwrap(), [true, true]);
+        // The candidates collected while waiting go to the new connection.
+        assert_eq!(*net.ice_seen.lock().unwrap(), ["cand"]);
+        assert!(net.calls().contains(&"connect_webrtc ans".to_string()));
+        no_relay(&net.calls());
+
+        // ICE ended on a TURN pair: that is the relay again; discarded, not attached.
+        let mut net = FakeNet::new(all(), vec![punch(false, "ans")]);
+        net.relayed = true;
+        let e = run(&net, RetryKind::WebRtc).await.err().unwrap();
+        assert!(matches!(e, DirectRetryError::Refused(_)), "{e}");
+        assert!(net.calls().contains(&"discard".to_string()));
+        assert!(!net.calls().contains(&"secure".to_string()));
+
+        // No answer to the offer: the offerer is closed (dropped) at once.
+        let net = FakeNet::new(all(), vec![punch(false, "")]);
+        assert!(matches!(run(&net, RetryKind::WebRtc).await, Err(DirectRetryError::Refused(_))));
+        assert!(net.calls().contains(&"drop offer1".to_string()));
+        assert!(!net.calls().iter().any(|c| c.starts_with("connect_webrtc")));
+
+        // A relay answer likewise; and the offerer of a failed ICE.
+        let net = FakeNet::new(all(), vec![Reply::Relay]);
+        assert!(run(&net, RetryKind::WebRtc).await.is_err());
+        assert!(net.calls().contains(&"drop offer1".to_string()));
+        no_relay(&net.calls());
+        let mut net = FakeNet::new(all(), vec![punch(false, "ans")]);
+        net.connect_ok = false;
+        assert!(run(&net, RetryKind::WebRtc).await.is_err());
+        assert!(net.calls().contains(&"drop offer1".to_string()));
+
+        // Cancelled while waiting for the answer: the offerer and the connection are released.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.hang_ask = true;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::select! {
+            _ = run(&net, RetryKind::WebRtc) => panic!("hangs"),
+            _ = async { tokio::task::yield_now().await; tx.send(()).ok(); rx.await.ok(); } => {}
+        }
+        let calls = net.calls();
+        assert!(calls.contains(&"drop offer1".to_string()), "{calls:?}");
+        assert!(calls.contains(&"drop rv".to_string()), "{calls:?}");
+
+        // The secure handshake of the new stream fails: the whole stream is discarded.
+        let mut net = FakeNet::new(all(), vec![punch(false, "ans")]);
+        net.secure_ok = false;
+        assert!(run(&net, RetryKind::WebRtc).await.is_err());
+        assert!(net.calls().contains(&"discard".to_string()));
+    }
 }
