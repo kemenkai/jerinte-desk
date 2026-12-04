@@ -455,7 +455,11 @@ fn verified<N: DirectNet>(
 /// handling (`sym_punch`); what follows the hit is the UDP leg's connect and secure handshake.
 async fn attempt_sym<N: DirectNet>(net: &N) -> Result<DirectLeg<N::Conn>, DirectRetryError> {
     let sym_failed = |e: hbb_common::anyhow::Error| {
-        DirectRetryError::SymFailed(crate::sym_punch::leg::fail_kind(&e), e.to_string())
+        // The server's key errors come as the plain text `sym_punch` made of the answer.
+        match e.to_string().as_str() {
+            "Key mismatch" | "Key overuse" => DirectRetryError::Auth(e.to_string()),
+            _ => DirectRetryError::SymFailed(crate::sym_punch::leg::fail_kind(&e), e.to_string()),
+        }
     };
     let hit = net.sym_hit().await.map_err(sym_failed)?;
     let other = |e: hbb_common::anyhow::Error| DirectRetryError::SymFailed(FailKind::Other, e.to_string());
@@ -832,6 +836,7 @@ mod tests {
         forbid: bool,
         no_pk: bool,
         sym_fail: Option<FailKind>,
+        sym_err: Option<&'static str>,
         sym_notes: Mutex<Vec<Result<(), FailKind>>>,
     }
 
@@ -864,6 +869,7 @@ mod tests {
                 forbid: false,
                 no_pk: false,
                 sym_fail: None,
+                sym_err: None,
                 sym_notes: Default::default(),
             }
         }
@@ -994,6 +1000,9 @@ mod tests {
             self.note("sym_hit");
             if self.hang_sym {
                 std::future::pending::<()>().await;
+            }
+            if let Some(msg) = self.sym_err {
+                bail!(msg);
             }
             if let Some(kind) = self.sym_fail {
                 return Err(hbb_common::anyhow::Error::new(crate::sym_punch::leg::LegFail {
@@ -1372,5 +1381,20 @@ mod tests {
         }
         assert_eq!(net.calls().len(), before, "nothing was opened");
         assert!(net.sym_notes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_sym_license_errors_are_auth_failures() {
+        for msg in ["Key mismatch", "Key overuse"] {
+            let mut net = FakeNet::new(all(), vec![]);
+            net.sym_err = Some(msg);
+            let e = run(&net, RetryKind::Sym).await.err().unwrap();
+            assert_eq!(e.outcome(), Outcome::AuthFailed, "{msg}");
+        }
+        // Any other text of the punch is an ordinary failure.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.sym_err = Some("other punch hole failure");
+        let e = run(&net, RetryKind::Sym).await.err().unwrap();
+        assert_eq!(e.outcome(), Outcome::Failed);
     }
 }
