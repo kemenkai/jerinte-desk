@@ -3019,7 +3019,7 @@ impl<T: InvokeUiSession> Remote<T> {
         // A stream whose handshake did not verify the peer (no signed id, or one that does not
         // check out) is "not secured": whoever is on that path could relay the attach proof and
         // get a plaintext path into the session. Such a leg is a failed candidate.
-        if !stream.is_secured() {
+        if !crate::session::attach::may_attach(&stream) {
             log::warn!("[CONN-MP] leg {stream_type} is not secured, not attached");
             return false;
         }
@@ -3896,40 +3896,6 @@ mod tests {
         assert!(remote.legs.is_none());
         assert!(remote.multipath.is_none());
         assert!(!arrives(&mut far).await, "no bind was sent");
-    }
-
-    /// A loopback pair, both ends keyed alike when `secured`.
-    async fn loopback_pair(secured: bool) -> (Stream, Stream) {
-        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (a, b) = tokio::join!(
-            hbb_common::socket_client::connect_tcp(addr.to_string(), 3000),
-            listener.accept()
-        );
-        let (b, baddr) = b.unwrap();
-        let (mut a, mut b) =
-            (a.unwrap(), Stream::Tcp(hbb_common::tcp::FramedStream::from(b, baddr)));
-        if secured {
-            let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
-            a.set_key(key.clone());
-            b.set_key(key);
-        }
-        (a, b)
-    }
-
-    #[tokio::test]
-    async fn mp2_an_unsecured_leg_is_never_attached() {
-        let (mut remote, _peer, _far) = remote_and_peer().await;
-        let mut bind = ClientBind::start(2, 2).unwrap();
-        bind.max_paths = Some(4);
-        remote.multipath = Some(bind);
-        let leg = |s: Stream| ((s, true, None, None, "TCP"), (0, String::new()), false);
-        let (unsecured, mut far) = loopback_pair(false).await;
-        assert!(!remote.spawn_attach(leg(unsecured)), "an unsecured leg must not attach");
-        assert!(!arrives(&mut far).await, "nothing went out on it");
-        let (secured, mut far) = loopback_pair(true).await;
-        assert!(remote.spawn_attach(leg(secured)));
-        assert!(arrives(&mut far).await, "the attach init went out on the secured leg");
     }
 
     #[tokio::test]

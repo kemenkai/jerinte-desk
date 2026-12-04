@@ -52,6 +52,14 @@ pub fn leg_kind(direct: bool, stream_type: &str) -> Option<PathKind> {
     }
 }
 
+/// Whether a stream may carry an attach (either side): its handshake secured it, which also
+/// means the peer's identity was verified. The handshake otherwise "succeeds" without that (no
+/// signed id, or one that does not check out) and then whoever is on the path could strip the
+/// signature and relay the attach challenge and proof.
+pub fn may_attach(stream: &Stream) -> bool {
+    stream.is_secured()
+}
+
 /// A leg's stream with whatever must stay alive with it (the KCP session's handle).
 pub struct LegIo {
     pub stream: Stream,
@@ -257,6 +265,11 @@ pub async fn serve_stream(
     wait: Duration,
     closer: Option<&super::registry::Closer>,
 ) -> ResultType<()> {
+    if !may_attach(&stream) {
+        // Not even a challenge goes out on a connection that is not secured.
+        refuse(&mut stream, AttachError::BadProof).await?;
+        return Ok(());
+    }
     if let Some(reserved) = serve(&mut stream, init, registry, wait).await? {
         reserved.complete(stream, closer)?;
     }
@@ -569,5 +582,79 @@ mod tests {
         drop(initial);
         assert_eq!(handle.path_count(), 0);
         assert_eq!(registry.len(), 1, "the session is still registered");
+    }
+
+    /// A loopback pair, both ends keyed alike when `secured`.
+    async fn keyed_pair(secured: bool) -> (Stream, Stream) {
+        let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+        let host = listener.local_addr().unwrap().to_string();
+        let (a, b) = tokio::join!(
+            hbb_common::socket_client::connect_tcp(host, 3000),
+            listener.accept()
+        );
+        let (b, baddr) = b.unwrap();
+        let (mut a, mut b) =
+            (a.unwrap(), Stream::Tcp(hbb_common::tcp::FramedStream::from(b, baddr)));
+        if secured {
+            let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
+            a.set_key(key.clone());
+            b.set_key(key);
+        }
+        (a, b)
+    }
+
+    #[tokio::test]
+    async fn mp2_attach_needs_a_secured_stream_on_both_sides() {
+        use crate::session::{auth::AttachLimits, bind::server_accept, path::PathKind};
+        // The client side's gate (spawn_attach asks it).
+        let (unsecured, _far) = keyed_pair(false).await;
+        assert!(!may_attach(&unsecured));
+        let (secured, _far2) = keyed_pair(true).await;
+        assert!(may_attach(&secured));
+
+        // The controlled side: an attach on an unsecured connection is refused before any
+        // challenge exists; on a secured one it is served (a challenge goes out).
+        let client = ClientBind::start(2, 2).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let registry = Registry::new();
+        let (_reg, _rx) = registry
+            .register(
+                server_accept(2, 2, false, &bind).unwrap(),
+                "me".into(),
+                7,
+                4,
+                PathKind::Relay,
+                AttachLimits::default(),
+            )
+            .unwrap();
+        let handle = registry.lookup(&client.session_id).unwrap();
+        let init = MpAttachInit {
+            session_id: client.session_id.0.to_vec().into(),
+            version: client.version,
+            ..Default::default()
+        };
+        for secured in [false, true] {
+            let (near, mut far) = keyed_pair(secured).await;
+            let served = tokio::spawn({
+                let registry = registry.clone();
+                let init = init.clone();
+                async move {
+                    let _ = serve_stream(near, &init, &registry, Duration::from_millis(300), None).await;
+                }
+            });
+            let first = tokio::time::timeout(Duration::from_secs(2), far.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let msg = Message::parse_from_bytes(&first).unwrap();
+            match (secured, wire::multipath(&msg).unwrap().union.clone()) {
+                (false, Some(Union::AttachAck(a))) => assert!(!a.accepted),
+                (true, Some(Union::AttachChallenge(_))) => {}
+                (s, other) => panic!("secured={s}: {other:?}"),
+            }
+            served.await.unwrap();
+            assert_eq!(handle.outstanding_challenges(), 0);
+        }
     }
 }

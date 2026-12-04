@@ -1223,7 +1223,14 @@ mod accept_path_tests {
         let host = listener.local_addr().unwrap().to_string();
         let peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
         let (accepted, addr) = listener.accept().await.unwrap();
-        (Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)), peer)
+        let (mut served, mut peer) =
+            (Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)), peer);
+        // An attach is only served on a connection whose handshake secured it: both ends are
+        // keyed the way that handshake leaves them.
+        let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
+        served.set_key(key.clone());
+        peer.set_key(key);
+        (served, peer)
     }
 
     fn login() -> Message {
