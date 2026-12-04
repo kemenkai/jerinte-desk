@@ -1235,24 +1235,27 @@ async fn snapshot_until(
 
 #[tokio::test(start_paused = true)]
 async fn mp2_topology_tracks_attach_close() {
-    let d = duo(fast());
-    let mut rx = d.c.topology();
-    let s = snapshot_until(&mut rx, |s| !s.paths.is_empty()).await;
-    assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
-    assert_eq!(s.free_slots, 3);
-    // A direct path is attached: both directions move to it, the relay stays as a standby.
-    let _ = add_direct(&d);
-    let s = snapshot_until(&mut rx, |s| s.paths.iter().any(|p| p.id == PathId(2) && p.out && p.inbound)).await;
-    assert_eq!(
-        ids(&s),
-        [(1, PathKind::Relay, false, false), (2, PathKind::Tcp, true, true)]
-    );
-    assert_eq!(s.free_slots, 2);
-    // The direct path closes: the directions are back on the relay and the slot is free.
-    d.c.close_path_for_test(PathId(2));
-    let s = snapshot_until(&mut rx, |s| s.paths.len() == 1).await;
-    assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
-    assert_eq!(s.free_slots, 3);
+    bounded(async {
+        let d = duo(fast());
+        let mut rx = d.c.topology();
+        let s = snapshot_until(&mut rx, |s| !s.paths.is_empty()).await;
+        assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
+        assert_eq!(s.free_slots, 3);
+        // A direct path is attached: both directions move to it, the relay stays as a standby.
+        let _ = add_direct(&d);
+        let s = snapshot_until(&mut rx, |s| s.paths.iter().any(|p| p.id == PathId(2) && p.out && p.inbound)).await;
+        assert_eq!(
+            ids(&s),
+            [(1, PathKind::Relay, false, false), (2, PathKind::Tcp, true, true)]
+        );
+        assert_eq!(s.free_slots, 2);
+        // The direct path closes: the directions are back on the relay and the slot is free.
+        d.c.close_path_for_test(PathId(2));
+        let s = snapshot_until(&mut rx, |s| s.paths.len() == 1).await;
+        assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
+        assert_eq!(s.free_slots, 3);
+    })
+    .await
 }
 
 /// Gives a reserved place back when dropped, as a delivered path's slot does.
@@ -1266,45 +1269,48 @@ impl Drop for Release {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_initial_and_attached_slots_are_reusable() {
-    use super::{bind::{server_accept, ClientBind}, registry::Registry};
-    use super::auth::AttachError;
-    let client = ClientBind::start(2, 2).unwrap();
-    let b = super::wire::multipath(&client.message()).unwrap().bind().clone();
-    let bound = server_accept(2, 2, false, &b).unwrap();
-    let r = Registry::new();
-    // Room for the login path and one more.
-    let (reg, _rx) = r.register(bound, "peer".into(), 1, 2, PathKind::Relay, Default::default()).unwrap();
-    let h = reg.handle().clone();
-    let initial = h.take_initial_slot().expect("the login path's slot, once");
-    assert!(h.take_initial_slot().is_none(), "handed out once");
-    // Full: the login path and the second one hold the two places.
-    let second = h.reserve(PathKind::Tcp).unwrap();
-    assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
+    bounded(async {
+        use super::{bind::{server_accept, ClientBind}, registry::Registry};
+        use super::auth::AttachError;
+        let client = ClientBind::start(2, 2).unwrap();
+        let b = super::wire::multipath(&client.message()).unwrap().bind().clone();
+        let bound = server_accept(2, 2, false, &b).unwrap();
+        let r = Registry::new();
+        // Room for the login path and one more.
+        let (reg, _rx) = r.register(bound, "peer".into(), 1, 2, PathKind::Relay, Default::default()).unwrap();
+        let h = reg.handle().clone();
+        let initial = h.take_initial_slot().expect("the login path's slot, once");
+        assert!(h.take_initial_slot().is_none(), "handed out once");
+        // Full: the login path and the second one hold the two places.
+        let second = h.reserve(PathKind::Tcp).unwrap();
+        assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
 
-    let ((ca, _), _k1) = pair();
-    let ((cb, _), _k2) = pair();
-    let (ect, _ec) = mpsc::unbounded_channel();
-    let c = SessionMux::new_with(
-        Role::Server, PathKind::Relay, ca, ect, Vec::new(), fast(), 2, Some(Box::new(initial)),
-    );
-    assert!(c.add_path(second, PathKind::Tcp, cb, Some(Box::new(Release(h.clone(), second)))));
-    sleep(Duration::from_millis(50)).await;
-    assert_eq!(h.path_count(), 2, "a single live login path never gives its place back early");
-    assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
+        let ((ca, _), _k1) = pair();
+        let ((cb, _), _k2) = pair();
+        let (ect, _ec) = mpsc::unbounded_channel();
+        let c = SessionMux::new_with(
+            Role::Server, PathKind::Relay, ca, ect, Vec::new(), fast(), 2, Some(Box::new(initial)),
+        );
+        assert!(c.add_path(second, PathKind::Tcp, cb, Some(Box::new(Release(h.clone(), second)))));
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(h.path_count(), 2, "a single live login path never gives its place back early");
+        assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
 
-    // The login path ends: its place is free again, the session is still registered.
-    c.close_path_for_test(INITIAL_PATH);
-    sleep(Duration::from_millis(50)).await;
-    assert_eq!(h.path_count(), 1);
-    assert!(!h.is_closing());
-    // Reserve and give back far more often than the path limit (the ids only grow).
-    let mut last = second;
-    for _ in 0..10 {
-        let id = h.reserve(PathKind::Udp).expect("a place is free again");
-        assert!(id > last);
-        last = id;
-        h.release(id);
-    }
+        // The login path ends: its place is free again, the session is still registered.
+        c.close_path_for_test(INITIAL_PATH);
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!(h.path_count(), 1);
+        assert!(!h.is_closing());
+        // Reserve and give back far more often than the path limit (the ids only grow).
+        let mut last = second;
+        for _ in 0..10 {
+            let id = h.reserve(PathKind::Udp).expect("a place is free again");
+            assert!(id > last);
+            last = id;
+            h.release(id);
+        }
+    })
+    .await
 }
 
 /// A duo whose two ends were bound at `version`.
@@ -1349,48 +1355,54 @@ async fn busy_video(d: &mut Duo, secs: u64) {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_standby_has_fresh_samples_under_busy_video() {
-    let mut d = duo_v(fast(), 2);
-    let (direct_c, _) = add_direct(&d);
-    // The direct path earns the session's traffic (samples, sustain); then watch ten seconds.
-    busy_video(&mut d, 15).await;
-    assert_eq!(d.c.active_paths().0, PathId(2), "the session is on the direct path");
-    let relay_c = d.relay_logs.0.clone();
-    let seqs = |l: &Log, path: u32| -> Vec<u64> {
-        pings_written(l).into_iter().filter(|(p, _)| *p == path).map(|(_, s)| s).collect()
-    };
-    let (a0, s0) = (seqs(&direct_c, 2).len(), seqs(&relay_c, 1).len());
-    let (sa0, ss0) = (d.c.probe_samples(PathId(2)), d.c.probe_samples(PathId(1)));
-    busy_video(&mut d, 10).await;
-    let active = seqs(&direct_c, 2);
-    let standby = seqs(&relay_c, 1);
-    // Active: about one a second although the path is never quiet; standby: about one per 2 s.
-    assert!(active.len() - a0 >= 8, "active probes: {active:?}");
-    assert!(standby.len() - s0 >= 4, "standby probes: {standby:?}");
-    assert!(standby.len() - s0 <= 6, "standby is not probed like the active path: {standby:?}");
-    for s in [&active, &standby] {
-        assert!(s.iter().all(|x| *x != 0), "every probe has a seq of its own");
-        assert!(s.windows(2).all(|w| w[0] < w[1]), "and they rise: {s:?}");
-    }
-    // The answers were taken, on both paths.
-    assert!(d.c.probe_samples(PathId(2)) - sa0 >= 8, "{}", d.c.probe_samples(PathId(2)));
-    assert!(d.c.probe_samples(PathId(1)) - ss0 >= 4, "{}", d.c.probe_samples(PathId(1)));
-    // The controlled side does not probe.
-    assert!(pings_written(&d.relay_logs.1).iter().all(|(_, s)| *s == 0));
+    bounded(async {
+        let mut d = duo_v(fast(), 2);
+        let (direct_c, _) = add_direct(&d);
+        // The direct path earns the session's traffic (samples, sustain); then watch ten seconds.
+        busy_video(&mut d, 15).await;
+        assert_eq!(d.c.active_paths().0, PathId(2), "the session is on the direct path");
+        let relay_c = d.relay_logs.0.clone();
+        let seqs = |l: &Log, path: u32| -> Vec<u64> {
+            pings_written(l).into_iter().filter(|(p, _)| *p == path).map(|(_, s)| s).collect()
+        };
+        let (a0, s0) = (seqs(&direct_c, 2).len(), seqs(&relay_c, 1).len());
+        let (sa0, ss0) = (d.c.probe_samples(PathId(2)), d.c.probe_samples(PathId(1)));
+        busy_video(&mut d, 10).await;
+        let active = seqs(&direct_c, 2);
+        let standby = seqs(&relay_c, 1);
+        // Active: about one a second although the path is never quiet; standby: about one per 2 s.
+        assert!(active.len() - a0 >= 8, "active probes: {active:?}");
+        assert!(standby.len() - s0 >= 4, "standby probes: {standby:?}");
+        assert!(standby.len() - s0 <= 6, "standby is not probed like the active path: {standby:?}");
+        for s in [&active, &standby] {
+            assert!(s.iter().all(|x| *x != 0), "every probe has a seq of its own");
+            assert!(s.windows(2).all(|w| w[0] < w[1]), "and they rise: {s:?}");
+        }
+        // The answers were taken, on both paths.
+        assert!(d.c.probe_samples(PathId(2)) - sa0 >= 8, "{}", d.c.probe_samples(PathId(2)));
+        assert!(d.c.probe_samples(PathId(1)) - ss0 >= 4, "{}", d.c.probe_samples(PathId(1)));
+        // The controlled side does not probe.
+        assert!(pings_written(&d.relay_logs.1).iter().all(|(_, s)| *s == 0));
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_v1_session_pings_as_before() {
-    let mut d = duo_v(fast(), 1);
-    let (direct_c, _) = add_direct(&d);
-    until_switched(&mut d).await;
-    busy_video(&mut d, 10).await;
-    // The phase 1 pings: the client writes nothing, so its active path is pinged when
-    // written-to-idle; the standby every 10 s; all with seq 0 and none measured.
-    let active = pings_written(&direct_c);
-    assert!(active.iter().all(|(_, s)| *s == 0), "{active:?}");
-    let standby = pings_written(&d.relay_logs.0);
-    assert!(standby.len() <= 1 && standby.iter().all(|(_, s)| *s == 0), "{standby:?}");
-    assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+    bounded(async {
+        let mut d = duo_v(fast(), 1);
+        let (direct_c, _) = add_direct(&d);
+        until_switched(&mut d).await;
+        busy_video(&mut d, 10).await;
+        // The phase 1 pings: the client writes nothing, so its active path is pinged when
+        // written-to-idle; the standby every 10 s; all with seq 0 and none measured.
+        let active = pings_written(&direct_c);
+        assert!(active.iter().all(|(_, s)| *s == 0), "{active:?}");
+        let standby = pings_written(&d.relay_logs.0);
+        assert!(standby.len() <= 1 && standby.iter().all(|(_, s)| *s == 0), "{standby:?}");
+        assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+    })
+    .await
 }
 
 fn set_delay(logs: &[&Arc<Log>], ms: u64) {
@@ -1458,47 +1470,53 @@ fn out_in(m: &SessionMux) -> (u32, u32) {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_live_direct_switches_to_better_relay_in_order() {
-    let mut d = duo_v(Timing::default(), 2);
-    let (dc, ds) = add_direct(&d);
-    let mut f = Flow::default();
-    // A fresh direct path does not take the session at once: it has to earn it.
-    f.run(&mut d, 1500).await;
-    assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)));
-    // It does earn it (as good as the relay, and direct): both directions, both ends.
-    f.until(&mut d, 30_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
-    f.run(&mut d, 20_000).await;
-    assert_eq!(out_in(&d.c), (2, 2), "no flapping on an equal pair");
-    // Now the direct path slows down, its queue growing step by step, bytes still coming.
-    for ms in [20, 40, 60] {
-        set_delay(&[&dc, &ds], ms);
-        f.run(&mut d, 2_000).await;
-    }
-    f.until(&mut d, 40_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
-    f.run(&mut d, 3_000).await;
-    f.assert_whole(&mut d).await;
-    assert_eq!(out_in(&d.c), (1, 1), "and it stays on the healthy relay");
+    bounded(async {
+        let mut d = duo_v(Timing::default(), 2);
+        let (dc, ds) = add_direct(&d);
+        let mut f = Flow::default();
+        // A fresh direct path does not take the session at once: it has to earn it.
+        f.run(&mut d, 1500).await;
+        assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)));
+        // It does earn it (as good as the relay, and direct): both directions, both ends.
+        f.until(&mut d, 30_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 20_000).await;
+        assert_eq!(out_in(&d.c), (2, 2), "no flapping on an equal pair");
+        // Now the direct path slows down, its queue growing step by step, bytes still coming.
+        for ms in [20, 40, 60] {
+            set_delay(&[&dc, &ds], ms);
+            f.run(&mut d, 2_000).await;
+        }
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+        f.run(&mut d, 3_000).await;
+        f.assert_whole(&mut d).await;
+        assert_eq!(out_in(&d.c), (1, 1), "and it stays on the healthy relay");
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_new_direct_beats_a_slow_relay_and_dwell_prevents_flapping() {
-    let mut d = duo_v(Timing::default(), 2);
-    let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
-    set_delay(&[&rc, &rs], 60); // a slow relay
-    let (dc, ds) = add_direct(&d);
-    let mut f = Flow::default();
-    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
-    // Right after the switch the picture turns round: the direct path is slow, the relay fine.
-    set_delay(&[&rc, &rs], 0);
-    set_delay(&[&dc, &ds], 60);
-    let mut since = 0;
-    while out_in(&d.c).0 == 2 {
-        assert!(since < 60_000, "never went back");
-        f.run(&mut d, 100).await;
-        since += 100;
-    }
-    assert!(since >= 14_000, "the dwell holds the session on the new path for 15 s, not {since} ms");
-    f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
-    f.assert_whole(&mut d).await;
+    bounded(async {
+        let mut d = duo_v(Timing::default(), 2);
+        let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
+        set_delay(&[&rc, &rs], 60); // a slow relay
+        let (dc, ds) = add_direct(&d);
+        let mut f = Flow::default();
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        // Right after the switch the picture turns round: the direct path is slow, the relay fine.
+        set_delay(&[&rc, &rs], 0);
+        set_delay(&[&dc, &ds], 60);
+        let mut since = 0;
+        while out_in(&d.c).0 == 2 {
+            assert!(since < 60_000, "never went back");
+            f.run(&mut d, 100).await;
+            since += 100;
+        }
+        assert!(since >= 14_000, "the dwell holds the session on the new path for 15 s, not {since} ms");
+        f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+        f.assert_whole(&mut d).await;
+    })
+    .await
 }
 
 fn drain_events(rx: &mut mpsc::UnboundedReceiver<MuxEvent>) -> Vec<MuxEvent> {
@@ -1525,48 +1543,51 @@ fn indices(v: &[String]) -> Vec<usize> {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_trickling_congested_path_cannot_block_takeover() {
-    use super::path::Direction;
-    let mut f = Flow::default();
-    let (mut d, dc, ds) = on_direct_and_settled(&mut f).await;
-    drain_events(&mut d.ec);
-    drain_events(&mut d.es);
-    // The direct path turns into a trickle: a message gets through every 1.5 s (so bytes keep
-    // arriving and the path is never silent for the 3 s that would make it dead), everything
-    // queued behind them, the switch marker included, waits.
-    set_delay(&[&dc, &ds], 1500);
-    let began = f.sent;
-    let took = f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
-    assert!(took <= 12_000, "the session was back on the relay after {took} ms");
-    // The old path is closed on both ends; the target stays.
-    f.run(&mut d, 1_000).await;
-    assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
-    // Not by liveness: the trickle kept the path alive the whole time.
-    for e in [&mut d.ec, &mut d.es] {
-        let evs = drain_events(e);
-        assert!(evs.iter().all(|e| !matches!(e, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. })), "{evs:?}");
-        for dir in Direction::ALL {
-            assert!(
-                evs.iter().any(|e| matches!(e, MuxEvent::FellBack { dir: d, to: PathId(1), .. } if *d == dir)),
-                "a fall-back to the announced target for {dir:?}: {evs:?}"
-            );
+    bounded(async {
+        use super::path::Direction;
+        let mut f = Flow::default();
+        let (mut d, dc, ds) = on_direct_and_settled(&mut f).await;
+        drain_events(&mut d.ec);
+        drain_events(&mut d.es);
+        // The direct path turns into a trickle: a message gets through every 1.5 s (so bytes keep
+        // arriving and the path is never silent for the 3 s that would make it dead), everything
+        // queued behind them, the switch marker included, waits.
+        set_delay(&[&dc, &ds], 1500);
+        let began = f.sent;
+        let took = f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+        assert!(took <= 12_000, "the session was back on the relay after {took} ms");
+        // The old path is closed on both ends; the target stays.
+        f.run(&mut d, 1_000).await;
+        assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
+        // Not by liveness: the trickle kept the path alive the whole time.
+        for e in [&mut d.ec, &mut d.es] {
+            let evs = drain_events(e);
+            assert!(evs.iter().all(|e| !matches!(e, MuxEvent::OutSwitched { .. } | MuxEvent::InSwitched { .. })), "{evs:?}");
+            for dir in Direction::ALL {
+                assert!(
+                    evs.iter().any(|e| matches!(e, MuxEvent::FellBack { dir: d, to: PathId(1), .. } if *d == dir)),
+                    "a fall-back to the announced target for {dir:?}: {evs:?}"
+                );
+            }
         }
-    }
-    // The controlled side lets go of held input and asks for key frames, as for any fall-back.
-    let fb = |dir| MuxEvent::FellBack { dir, to: PathId(1), kind: PathKind::Relay };
-    assert!(fb(Direction::ClientToServer).may_have_lost_input(Role::Server));
-    assert!(fb(Direction::ServerToClient).moves(Role::Server, Direction::ServerToClient));
-    // The session works on the target: what is sent from now on arrives, once, in order.
-    let resume = f.sent;
-    f.run(&mut d, 5_000).await;
-    sleep(Duration::from_secs(3)).await;
-    f.drain(&mut d);
-    for got in [&f.got_s, &f.got_c] {
-        let idx = indices(got);
-        assert!(idx.windows(2).all(|w| w[0] < w[1]), "in order, no duplicate");
-        let tail: Vec<usize> = idx.iter().copied().filter(|i| *i >= resume).collect();
-        assert_eq!(tail, (resume..f.sent).collect::<Vec<_>>(), "everything after the takeover arrived");
-        assert!(idx.iter().filter(|i| **i < began).count() > 0);
-    }
+        // The controlled side lets go of held input and asks for key frames, as for any fall-back.
+        let fb = |dir| MuxEvent::FellBack { dir, to: PathId(1), kind: PathKind::Relay };
+        assert!(fb(Direction::ClientToServer).may_have_lost_input(Role::Server));
+        assert!(fb(Direction::ServerToClient).moves(Role::Server, Direction::ServerToClient));
+        // The session works on the target: what is sent from now on arrives, once, in order.
+        let resume = f.sent;
+        f.run(&mut d, 5_000).await;
+        sleep(Duration::from_secs(3)).await;
+        f.drain(&mut d);
+        for got in [&f.got_s, &f.got_c] {
+            let idx = indices(got);
+            assert!(idx.windows(2).all(|w| w[0] < w[1]), "in order, no duplicate");
+            let tail: Vec<usize> = idx.iter().copied().filter(|i| *i >= resume).collect();
+            assert_eq!(tail, (resume..f.sent).collect::<Vec<_>>(), "everything after the takeover arrived");
+            assert!(idx.iter().filter(|i| **i < began).count() > 0);
+        }
+    })
+    .await
 }
 
 /// A further path on both ends of a duo.
@@ -1579,21 +1600,24 @@ fn add_path_pair(d: &Duo, id: u32, kind: PathKind) -> (Arc<Log>, Arc<Log>) {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_three_paths_use_announced_target() {
-    let mut f = Flow::default();
-    let mut d = duo_v(Timing::default(), 2);
-    // Path 3 is a direct path that is never good enough to be picked (80 ms per message).
-    let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
-    set_delay(&[&l3c, &l3s], 80);
-    let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
-    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
-    f.run(&mut d, 20_000).await;
-    // Path 2 turns into a trickle. The relay (1) is clearly the best path left, and the
-    // selection names it; the best path "left" by the old rule would be the direct path 3.
-    set_delay(&[&l2c, &l2s], 1500);
-    f.until(&mut d, 20_000, |d| out_in(&d.c) != (2, 2) && out_in(&d.s) != (2, 2)).await;
-    f.run(&mut d, 3_000).await;
-    assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)), "both ends use the announced target");
-    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2));
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 2);
+        // Path 3 is a direct path that is never good enough to be picked (80 ms per message).
+        let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
+        set_delay(&[&l3c, &l3s], 80);
+        let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 20_000).await;
+        // Path 2 turns into a trickle. The relay (1) is clearly the best path left, and the
+        // selection names it; the best path "left" by the old rule would be the direct path 3.
+        set_delay(&[&l2c, &l2s], 1500);
+        f.until(&mut d, 20_000, |d| out_in(&d.c) != (2, 2) && out_in(&d.s) != (2, 2)).await;
+        f.run(&mut d, 3_000).await;
+        assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)), "both ends use the announced target");
+        assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2));
+    })
+    .await
 }
 
 /// A controlled side (v2) whose paths are fed by hand: path 1 is the login path (a relay).
@@ -1648,60 +1672,63 @@ fn closed_mux() -> SessionMux {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_retire_during_marker_and_target_failure() {
-    use super::{path::Direction, wire};
-    let sel = wire::path_select;
-    let marker = |e, from, to| wire::switch_marker(Direction::ClientToServer, e, PathId(from), PathId(to));
-    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+    bounded(async {
+        use super::{path::Direction, wire};
+        let sel = wire::path_select;
+        let marker = |e, from, to| wire::switch_marker(Direction::ClientToServer, e, PathId(from), PathId(to));
+        let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
 
-    // The marker came before the retire: the inbound direction is on the target already.
-    let mut s = Srv::new(&kinds).await;
-    s.on(1, &marker(1, 1, 2));
-    s.settle().await;
-    assert_eq!(s.paths(), (1, 2), "the marker moved the inbound direction");
-    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
-    s.settle().await;
-    assert_eq!(s.paths(), (2, 2));
-    s.on(2, &wire::path_ping(PathId(2), 0, 0)); // keeps path 2 quiet-proof, nothing else
-    s.inject[1].send(BytesMut::from(&b"after"[..])).unwrap();
-    assert_eq!(recv_n(&mut s.m, 1).await, ["after"]);
-    assert_eq!(s.m.path_count(), 2, "the old path is gone, the other two stay");
+        // The marker came before the retire: the inbound direction is on the target already.
+        let mut s = Srv::new(&kinds).await;
+        s.on(1, &marker(1, 1, 2));
+        s.settle().await;
+        assert_eq!(s.paths(), (1, 2), "the marker moved the inbound direction");
+        s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+        s.settle().await;
+        assert_eq!(s.paths(), (2, 2));
+        s.on(2, &wire::path_ping(PathId(2), 0, 0)); // keeps path 2 quiet-proof, nothing else
+        s.inject[1].send(BytesMut::from(&b"after"[..])).unwrap();
+        assert_eq!(recv_n(&mut s.m, 1).await, ["after"]);
+        assert_eq!(s.m.path_count(), 2, "the old path is gone, the other two stay");
 
-    // The marker comes after the retire (its path is cut by then: it is lost, not obeyed).
-    let mut s = Srv::new(&kinds).await;
-    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
-    s.on(1, &marker(1, 1, 3)); // names path 3, not the announced target
-    s.settle().await;
-    assert_eq!(s.paths(), (2, 2), "the announced target, whatever the old path says later");
-    // The retired id is not taken again, and a repeated retire changes nothing.
-    let (x, _, _inj, _peer, _) = injectable();
-    assert!(s.m.add_path(PathId(1), PathKind::Relay, x, None));
-    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
-    s.on(2, &sel(0, PathId(2), Some(PathId(3))));
-    s.settle().await;
-    assert_eq!((s.paths(), s.m.path_count()), ((2, 2), 2));
+        // The marker comes after the retire (its path is cut by then: it is lost, not obeyed).
+        let mut s = Srv::new(&kinds).await;
+        s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+        s.on(1, &marker(1, 1, 3)); // names path 3, not the announced target
+        s.settle().await;
+        assert_eq!(s.paths(), (2, 2), "the announced target, whatever the old path says later");
+        // The retired id is not taken again, and a repeated retire changes nothing.
+        let (x, _, _inj, _peer, _) = injectable();
+        assert!(s.m.add_path(PathId(1), PathKind::Relay, x, None));
+        s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+        s.on(2, &sel(0, PathId(2), Some(PathId(3))));
+        s.settle().await;
+        assert_eq!((s.paths(), s.m.path_count()), ((2, 2), 2));
 
-    // The target dies right after: the directions go on to a path that is left.
-    let mut s = Srv::new(&kinds).await;
-    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
-    s.settle().await;
-    assert_eq!(s.paths(), (2, 2));
-    s.m.close_path_for_test(PathId(2));
-    s.settle().await;
-    assert_eq!(s.paths(), (3, 3));
-    s.m.send_bytes(Bytes::from("z")).await.unwrap();
-    s.settle().await;
-    assert_eq!((s.data_written(3), s.data_written(1)), (1, 0));
-    let mut fell = 0;
-    while let Ok(e) = s.ev.try_recv() {
-        fell += matches!(e, MuxEvent::FellBack { to: PathId(3), .. }) as usize;
-    }
-    assert_eq!(fell, 2, "both directions fell back to 3 in the end");
+        // The target dies right after: the directions go on to a path that is left.
+        let mut s = Srv::new(&kinds).await;
+        s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+        s.settle().await;
+        assert_eq!(s.paths(), (2, 2));
+        s.m.close_path_for_test(PathId(2));
+        s.settle().await;
+        assert_eq!(s.paths(), (3, 3));
+        s.m.send_bytes(Bytes::from("z")).await.unwrap();
+        s.settle().await;
+        assert_eq!((s.data_written(3), s.data_written(1)), (1, 0));
+        let mut fell = 0;
+        while let Ok(e) = s.ev.try_recv() {
+            fell += matches!(e, MuxEvent::FellBack { to: PathId(3), .. }) as usize;
+        }
+        assert_eq!(fell, 2, "both directions fell back to 3 in the end");
 
-    // Several paths, the retire names the third: not the lowest direct one.
-    let s = Srv::new(&kinds).await;
-    s.on(3, &sel(1, PathId(3), Some(PathId(1))));
-    s.settle().await;
-    assert_eq!(s.paths(), (3, 3), "the announced target, not best_remaining() (path 2)");
+        // Several paths, the retire names the third: not the lowest direct one.
+        let s = Srv::new(&kinds).await;
+        s.on(3, &sel(1, PathId(3), Some(PathId(1))));
+        s.settle().await;
+        assert_eq!(s.paths(), (3, 3), "the announced target, not best_remaining() (path 2)");
+    })
+    .await
 }
 
 fn markers_written(l: &Log) -> usize {
@@ -1710,123 +1737,144 @@ fn markers_written(l: &Log) -> usize {
 
 #[tokio::test(start_paused = true)]
 async fn mp2_a_slow_relay_is_never_retired() {
-    let mut f = Flow::default();
-    let mut d = duo_v(Timing::default(), 2);
-    let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
-    // The session starts on a relay that is a trickle: a message every 1.5 s, so it is alive
-    // but its marker will take far longer than the 2 s after which a direct path would be cut.
-    set_delay(&[&rc, &rs], 1500);
-    let _ = add_direct(&d);
-    let mut t = 0;
-    while markers_written(&rc) == 0 {
-        assert!(t < 60_000, "no selection began");
-        f.run(&mut d, 100).await;
-        t += 100;
-    }
-    f.run(&mut d, 6_000).await;
-    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "the relay is waited for, not retired");
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 2);
+        let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
+        // The session starts on a relay that is a trickle: a message every 1.5 s, so it is alive
+        // but its marker will take far longer than the 2 s after which a direct path would be cut.
+        set_delay(&[&rc, &rs], 1500);
+        let _ = add_direct(&d);
+        let mut t = 0;
+        while markers_written(&rc) == 0 {
+            assert!(t < 60_000, "no selection began");
+            f.run(&mut d, 100).await;
+            t += 100;
+        }
+        f.run(&mut d, 6_000).await;
+        assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "the relay is waited for, not retired");
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_a_selection_ends_when_a_path_dies_under_it() {
-    let mut f = Flow::default();
-    let mut d = duo_v(Timing::default(), 2);
-    let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
-    set_delay(&[&l3c, &l3s], 80); // a direct path that is never picked
-    let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
-    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
-    f.run(&mut d, 20_000).await;
-    // Path 2 slows down; the selection to the relay begins, its marker goes out on path 2 ...
-    set_delay(&[&l2c, &l2s], 60);
-    let mut t = 0;
-    while markers_written(&l2c) == 0 {
-        assert!(t < 40_000, "no selection began");
-        f.run(&mut d, 100).await;
-        t += 100;
-    }
-    assert!(d.c.selecting());
-    // ... and path 2 dies before it is through: the directions fall back (to path 3), the
-    // selection, which was about path 2, is over.
-    d.c.close_path_for_test(PathId(2));
-    f.run(&mut d, 300).await;
-    assert!(!d.c.selecting(), "a selection about a path that is gone is dropped");
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 2);
+        let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
+        set_delay(&[&l3c, &l3s], 80); // a direct path that is never picked
+        let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 20_000).await;
+        // Path 2 slows down; the selection to the relay begins, its marker goes out on path 2 ...
+        set_delay(&[&l2c, &l2s], 60);
+        let mut t = 0;
+        while markers_written(&l2c) == 0 {
+            assert!(t < 40_000, "no selection began");
+            f.run(&mut d, 100).await;
+            t += 100;
+        }
+        assert!(d.c.selecting());
+        // ... and path 2 dies before it is through: the directions fall back (to path 3), the
+        // selection, which was about path 2, is over.
+        d.c.close_path_for_test(PathId(2));
+        f.run(&mut d, 300).await;
+        assert!(!d.c.selecting(), "a selection about a path that is gone is dropped");
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_a_select_during_the_servers_own_switch_is_applied_afterwards() {
-    use super::{path::Direction, wire};
-    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
-    let s = Srv::new(&kinds).await;
-    s.on(2, &wire::path_select(1, PathId(2), None));
-    s.settle().await;
-    assert_eq!(markers_written(&s.logs[0]), 1, "the first select starts a switch 1 -> 2");
-    // Another select, for path 3, while that switch waits for its ack.
-    s.on(3, &wire::path_select(2, PathId(3), None));
-    s.settle().await;
-    assert_eq!(markers_written(&s.logs[1]), 0, "not started yet");
-    s.on(1, &wire::switch_marker_ack(Direction::ServerToClient, 1));
-    s.settle().await;
-    assert_eq!(s.paths().0, 2);
-    assert_eq!(markers_written(&s.logs[1]), 1, "the remembered select is applied once the switch is over");
-    s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 2));
-    s.settle().await;
-    assert_eq!(s.paths().0, 3);
+    bounded(async {
+        use super::{path::Direction, wire};
+        let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+        let s = Srv::new(&kinds).await;
+        s.on(2, &wire::path_select(1, PathId(2), None));
+        s.settle().await;
+        assert_eq!(markers_written(&s.logs[0]), 1, "the first select starts a switch 1 -> 2");
+        // Another select, for path 3, while that switch waits for its ack.
+        s.on(3, &wire::path_select(2, PathId(3), None));
+        s.settle().await;
+        assert_eq!(markers_written(&s.logs[1]), 0, "not started yet");
+        s.on(1, &wire::switch_marker_ack(Direction::ServerToClient, 1));
+        s.settle().await;
+        assert_eq!(s.paths().0, 2);
+        assert_eq!(markers_written(&s.logs[1]), 1, "the remembered select is applied once the switch is over");
+        s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 2));
+        s.settle().await;
+        assert_eq!(s.paths().0, 3);
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_directions_that_stayed_apart_are_brought_together() {
-    let mut f = Flow::default();
-    let mut d = duo_v(Timing::default(), 2);
-    let (dc, ds) = add_direct(&d);
-    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
-    f.run(&mut d, 20_000).await;
-    // The server's markers do not reach the client on the direct path, which then slows down:
-    // the client's switch to the relay goes through, the server's never gets its ack.
-    dc.swallow_markers.store(true, Ordering::SeqCst);
-    for ms in [20, 40, 60] {
-        set_delay(&[&dc, &ds], ms);
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 2);
+        let (dc, ds) = add_direct(&d);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 20_000).await;
+        // The server's markers do not reach the client on the direct path, which then slows down:
+        // the client's switch to the relay goes through, the server's never gets its ack.
+        dc.swallow_markers.store(true, Ordering::SeqCst);
+        for ms in [20, 40, 60] {
+            set_delay(&[&dc, &ds], ms);
+            f.run(&mut d, 2_000).await;
+        }
+        let mut waited = 0;
+        while markers_written(&dc) == 0 {
+            assert!(waited < 40_000, "no selection began");
+            f.run(&mut d, 100).await;
+            waited += 100;
+        }
+        // The direct path is only slow for as long as it takes to be given up on, not congested.
+        set_delay(&[&dc, &ds], 0);
+        f.run(&mut d, 16_000).await;
+        assert_eq!(out_in(&d.c), (1, 2), "the client sends on the relay but still receives on the direct path");
+        // The loss ends; the client asks again and both directions come together on the relay.
+        dc.swallow_markers.store(false, Ordering::SeqCst);
+        f.until(&mut d, 60_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
         f.run(&mut d, 2_000).await;
-    }
-    let mut waited = 0;
-    while markers_written(&dc) == 0 {
-        assert!(waited < 40_000, "no selection began");
-        f.run(&mut d, 100).await;
-        waited += 100;
-    }
-    // The direct path is only slow for as long as it takes to be given up on, not congested.
-    set_delay(&[&dc, &ds], 0);
-    f.run(&mut d, 16_000).await;
-    assert_eq!(out_in(&d.c), (1, 2), "the client sends on the relay but still receives on the direct path");
-    // The loss ends; the client asks again and both directions come together on the relay.
-    dc.swallow_markers.store(false, Ordering::SeqCst);
-    f.until(&mut d, 60_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
-    f.run(&mut d, 2_000).await;
-    f.assert_whole(&mut d).await;
+        f.assert_whole(&mut d).await;
+    })
+    .await
 }
 
 #[tokio::test(start_paused = true)]
 async fn mp2_a_retire_whose_old_path_ended_first_still_converges_on_the_target() {
-    use super::{path::Direction, wire};
-    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
-    let mut s = Srv::new(&kinds).await;
-    // The login path (1) ends on this side before the retire frame, which comes on path 3, is
-    // read: both directions fall back to the best path left, path 2 ...
-    s.m.close_path_for_test(PathId(1));
-    s.settle().await;
-    assert_eq!(s.paths(), (2, 2));
-    // ... and then the controlling side's retire of path 1 in favour of path 3 arrives.
-    s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
-    s.settle().await;
-    assert_eq!(s.paths().1, 3, "what the peer sends on path 3 is not held for a marker that never comes");
-    s.inject[2].send(BytesMut::from(&b"x"[..])).unwrap();
-    assert_eq!(recv_n(&mut s.m, 1).await, ["x"]);
-    // The sending direction follows by the usual marker (written on path 2, acked there).
-    assert_eq!(markers_written(&s.logs[1]), 1);
-    s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 1));
-    s.settle().await;
-    assert_eq!(s.paths(), (3, 3));
-    // The id of that retire was taken; a repeat is stale.
-    s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
-    s.settle().await;
-    assert_eq!(s.paths(), (3, 3));
+    bounded(async {
+        use super::{path::Direction, wire};
+        let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+        let mut s = Srv::new(&kinds).await;
+        // The login path (1) ends on this side before the retire frame, which comes on path 3, is
+        // read: both directions fall back to the best path left, path 2 ...
+        s.m.close_path_for_test(PathId(1));
+        s.settle().await;
+        assert_eq!(s.paths(), (2, 2));
+        // ... and then the controlling side's retire of path 1 in favour of path 3 arrives.
+        s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
+        s.settle().await;
+        assert_eq!(s.paths().1, 3, "what the peer sends on path 3 is not held for a marker that never comes");
+        s.inject[2].send(BytesMut::from(&b"x"[..])).unwrap();
+        assert_eq!(recv_n(&mut s.m, 1).await, ["x"]);
+        // The sending direction follows by the usual marker (written on path 2, acked there).
+        assert_eq!(markers_written(&s.logs[1]), 1);
+        s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 1));
+        s.settle().await;
+        assert_eq!(s.paths(), (3, 3));
+        // The id of that retire was taken; a repeat is stale.
+        s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
+        s.settle().await;
+        assert_eq!(s.paths(), (3, 3));
+    })
+    .await
+}
+
+/// Runs a scenario so that a broken implementation fails it instead of hanging it: the limit is
+/// generous, on the paused clock.
+async fn bounded(f: impl std::future::Future<Output = ()>) {
+    timeout(Duration::from_secs(900), f).await.expect("the scenario is stuck");
 }
