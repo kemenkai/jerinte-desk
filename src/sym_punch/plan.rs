@@ -442,6 +442,19 @@ pub fn decide(
 
 /// `decide` from the live state for `peer`; starts a background NAT test when nothing is cached.
 pub fn decide_for(peer: &str, policy_relay: bool) -> LegDecision {
+    decide_live(peer, policy_relay, fail_skip_reason)
+}
+
+/// `decide_for` for an in-session retry: only a capability block of the failure memory counts.
+pub fn decide_for_retry(peer: &str, policy_relay: bool) -> LegDecision {
+    decide_live(peer, policy_relay, fail_capability_block)
+}
+
+fn decide_live(
+    peer: &str,
+    policy_relay: bool,
+    memory: fn(&str) -> Option<&'static str>,
+) -> LegDecision {
     if !enabled() {
         return LegDecision::OFF;
     }
@@ -454,7 +467,7 @@ pub fn decide_for(peer: &str, policy_relay: bool) -> LegDecision {
         policy_relay,
         Config::is_proxy(),
         class.as_ref(),
-        fail_skip_reason(peer),
+        memory(peer),
     )
 }
 
@@ -581,6 +594,18 @@ impl FailMemory {
     }
 }
 
+impl FailMemory {
+    /// Like `skip_reason`, but only for a block that a capability verdict (anything but
+    /// `FailKind::Other`) put there: the target or this end cannot do it, whatever the timing.
+    /// A block made of transient failures alone is not reported.
+    pub fn capability_block(&mut self, id: &str, now: Instant) -> Option<&'static str> {
+        match self.0.get(id) {
+            Some((_, FailKind::Other, _)) => None,
+            _ => self.skip_reason(id, now),
+        }
+    }
+}
+
 static FAILURES: Mutex<Option<FailMemory>> = Mutex::new(None);
 
 fn with_failures<R>(f: impl FnOnce(&mut FailMemory) -> R) -> R {
@@ -589,6 +614,12 @@ fn with_failures<R>(f: impl FnOnce(&mut FailMemory) -> R) -> R {
 
 pub fn fail_skip_reason(peer: &str) -> Option<&'static str> {
     with_failures(|m| m.skip_reason(peer, Instant::now()))
+}
+
+/// The in-session retry's gate: ignores a block made of transient failures (the retries have
+/// their own backoff and quota), keeps a capability block.
+pub fn fail_capability_block(peer: &str) -> Option<&'static str> {
+    with_failures(|m| m.capability_block(peer, Instant::now()))
 }
 
 pub fn note_failure(peer: &str, kind: FailKind) {
@@ -777,6 +808,37 @@ mod tests {
         m.record("a", FailKind::Other, t0);
         m.record("a", FailKind::Other, t0 + FAIL_TTL);
         assert_eq!(m.skip_reason("a", t0 + FAIL_TTL), None);
+    }
+
+    #[test]
+    fn retry_gate_ignores_transient_blocks_only() {
+        let t0 = Instant::now();
+        let mut m = FailMemory::default();
+        m.record("a", FailKind::Other, t0);
+        m.record("a", FailKind::Other, t0);
+        assert_eq!(m.skip_reason("a", t0), Some("sym_cooldown"), "the initial connect is blocked");
+        assert_eq!(m.capability_block("a", t0), None, "the retry is not");
+        for kind in [FailKind::IpMismatch, FailKind::PeerNotCone, FailKind::PeerNotSym, FailKind::PeerOld] {
+            let mut m = FailMemory::default();
+            m.record("a", FailKind::Other, t0);
+            m.record("a", kind, t0);
+            assert!(m.skip_reason("a", t0).is_some());
+            assert_eq!(m.capability_block("a", t0), m.skip_reason("a", t0), "{kind:?} blocks both");
+            // a later transient failure does not hide it
+            m.record("a", FailKind::Other, t0);
+            assert!(m.capability_block("a", t0).is_some());
+            assert_eq!(m.capability_block("a", t0 + FAIL_TTL), None, "forgotten after the TTL");
+        }
+    }
+
+    #[test]
+    fn retry_gate_on_the_live_memory() {
+        note_failure("retry-gate-transient", FailKind::Other);
+        note_failure("retry-gate-transient", FailKind::Other);
+        assert!(fail_skip_reason("retry-gate-transient").is_some());
+        assert_eq!(fail_capability_block("retry-gate-transient"), None);
+        note_failure("retry-gate-old", FailKind::PeerOld);
+        assert!(fail_capability_block("retry-gate-old").is_some());
     }
 
     #[test]

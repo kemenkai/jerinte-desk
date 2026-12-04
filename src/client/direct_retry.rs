@@ -116,7 +116,7 @@ pub(crate) struct Allowed {
     pub udp: bool,
     pub tcp: bool,
     pub webrtc: bool,
-    /// The symmetric punch: its own option and gates (`sym_punch::plan::decide_for`).
+    /// The symmetric punch: its own option and gates (`sym_punch::plan::decide_for_retry`).
     pub sym: bool,
 }
 
@@ -556,7 +556,7 @@ impl DirectNet for RealNet {
             tcp_punch_allowed(),
             Client::webrtc_offer_allowed(self.ctx.policy_relay),
             Config::get_nat_type() == NatType::SYMMETRIC as i32,
-            crate::sym_punch::plan::decide_for(&self.ctx.peer, self.ctx.policy_relay).wanted,
+            crate::sym_punch::plan::decide_for_retry(&self.ctx.peer, self.ctx.policy_relay).wanted,
         )
     }
 
