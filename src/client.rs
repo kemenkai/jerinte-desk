@@ -2309,25 +2309,20 @@ impl Client {
     /// which the punch phase has `SYM_LEG_DEADLINE_MS` from the target's answer.
     const SYM_POST_HIT_MS: u64 = 1500;
 
-    /// Fork: the symmetric punch leg: this end an easy symmetric NAT and the target a cone one
-    /// (S), or this end a cone NAT and the target an easy symmetric one (T; only the target's
-    /// answer says so). Its own request on its own encrypted rendezvous connection, which the
-    /// hints go on; direct only, so it never asks for or joins a relay. The win goes through
-    /// `connect` like the classic UDP leg's, as the same `UDP` transport.
-    async fn sym_leg(
+    /// Fork: the symmetric punch of `sym_leg` up to its hit, on its own encrypted rendezvous
+    /// connection with a new tid: the socket that hit, the target's answer, this end's address and
+    /// the server used. Shared by the initial leg and the in-session retry.
+    async fn sym_punch_hit(
         peer: &str,
         key: &str,
         token: &str,
         conn_type: ConnType,
-        interface: impl Interface,
+        switch_code: String,
         mut rendezvous_server: String,
         servers: Vec<String>,
         progress: Arc<crate::sym_punch::leg::Progress>,
-    ) -> ResultType<(
-        (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
-        (i32, String),
-        bool,
-    )> {
+        started: Instant,
+    ) -> ResultType<(crate::sym_punch::leg::LegHit, SocketAddr, String)> {
         use crate::sym_punch::{
             classify::{NatClass, NAT_CACHE},
             leg,
@@ -2335,7 +2330,6 @@ impl Client {
             s_side::SymPunchConfig,
             wire,
         };
-        let started = Instant::now();
         let class = NAT_CACHE
             .get(std::time::Instant::now(), None)
             .ok_or_else(|| anyhow!(detail::CLASS_UNKNOWN))?;
@@ -2397,7 +2391,7 @@ impl Client {
             conn_type: conn_type.into(),
             version: crate::VERSION.to_owned(),
             force_relay: false,
-            switch_code: interface.get_switch_code(),
+            switch_code,
             ..Default::default()
         };
         leg::mark_request(&mut punch, &request);
@@ -2449,6 +2443,42 @@ impl Client {
                 .await?
             }
         };
+        Ok((hit, my_addr, rendezvous_server))
+    }
+
+    /// Fork: the symmetric punch leg: this end an easy symmetric NAT and the target a cone one
+    /// (S), or this end a cone NAT and the target an easy symmetric one (T; only the target's
+    /// answer says so). Its own request on its own encrypted rendezvous connection, which the
+    /// hints go on; direct only, so it never asks for or joins a relay. The win goes through
+    /// `connect` like the classic UDP leg's, as the same `UDP` transport.
+    async fn sym_leg(
+        peer: &str,
+        key: &str,
+        token: &str,
+        conn_type: ConnType,
+        interface: impl Interface,
+        rendezvous_server: String,
+        servers: Vec<String>,
+        progress: Arc<crate::sym_punch::leg::Progress>,
+    ) -> ResultType<(
+        (Stream, bool, Option<Vec<u8>>, Option<KcpStream>, &'static str),
+        (i32, String),
+        bool,
+    )> {
+        use crate::sym_punch::plan::detail;
+        let started = Instant::now();
+        let (hit, my_addr, rendezvous_server) = Self::sym_punch_hit(
+            peer,
+            key,
+            token,
+            conn_type,
+            interface.get_switch_code(),
+            rendezvous_server,
+            servers,
+            progress,
+            started,
+        )
+        .await?;
         let ph = &hit.response;
         hit.socket.connect(hit.peer).await?;
         let peer_addr = AddrMangle::decode(&ph.socket_addr);

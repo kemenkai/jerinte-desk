@@ -14,13 +14,17 @@
 #![allow(dead_code)]
 
 use super::*;
-use crate::session::{path::PathKind, retry::{Outcome, RetryKind}};
+use crate::{
+    session::{path::PathKind, retry::{Outcome, RetryKind}},
+    sym_punch::plan::FailKind,
+};
 
 /// Whole attempt, from the first socket to the secured stream.
 pub(crate) const ATTEMPT_BUDGET: Duration = Duration::from_secs(20);
 /// The rendezvous answer: one request per attempt, no 3/6/9 s loop.
 const ASK_WAIT: Duration = Duration::from_secs(10);
 const CONNECT_MS: u64 = 6_000;
+const SYM_POST_HIT_MS: u64 = Client::SYM_POST_HIT_MS;
 /// How long the UDP NAT test may take to name the mapped port.
 const UDP_NAT_WAIT: Duration = Duration::from_millis(1_500);
 
@@ -37,6 +41,8 @@ pub(crate) enum DirectRetryError {
     /// Key mismatch or overuse: trying again would not help.
     Auth(String),
     Failed(String),
+    /// The symmetric punch failed; the kind goes to its failure memory.
+    SymFailed(FailKind, String),
 }
 
 impl std::fmt::Display for DirectRetryError {
@@ -48,6 +54,7 @@ impl std::fmt::Display for DirectRetryError {
             Self::NotAllowed(k) => write!(f, "{k:?} is not allowed for a retry"),
             Self::Auth(s) => write!(f, "direct retry rejected: {s}"),
             Self::Failed(s) => write!(f, "direct retry failed: {s}"),
+            Self::SymFailed(_, s) => write!(f, "symmetric punch failed: {s}"),
         }
     }
 }
@@ -91,11 +98,13 @@ pub(crate) struct Allowed {
     pub udp: bool,
     pub tcp: bool,
     pub webrtc: bool,
+    /// The symmetric punch: its own option and gates (`sym_punch::plan::decide_for`).
+    pub sym: bool,
 }
 
 impl Allowed {
     pub(crate) fn any(&self) -> bool {
-        self.udp || self.tcp || self.webrtc
+        self.udp || self.tcp || self.webrtc || self.sym
     }
 
     pub(crate) fn has(&self, kind: RetryKind) -> bool {
@@ -103,7 +112,7 @@ impl Allowed {
             RetryKind::Udp => self.udp,
             RetryKind::Tcp => self.tcp,
             RetryKind::WebRtc => self.webrtc,
-            RetryKind::Sym => false, // its own entry point
+            RetryKind::Sym => self.sym,
         }
     }
 }
@@ -118,6 +127,7 @@ pub(crate) fn allowed_transports(
     tcp_allowed: bool,
     webrtc_ok: bool,
     symmetric_nat: bool,
+    sym_wanted: bool,
 ) -> Allowed {
     if policy_relay {
         return Allowed::default();
@@ -126,6 +136,8 @@ pub(crate) fn allowed_transports(
         udp: !force_relay && udp_enabled && !symmetric_nat,
         tcp: !force_relay && tcp_allowed,
         webrtc: webrtc_ok,
+        // Allowed under a ws forced relay too, as in the initial connect.
+        sym: sym_wanted,
     }
 }
 
@@ -177,6 +189,10 @@ fn build_request(
             crate::mark_punch_direct_only(&mut req);
         }
         RetryKind::WebRtc => req.webrtc_sdp_offer = sdp_offer.to_owned(),
+        // No direct-only mark here: it is the UDP leg's (it also forbids a TCP answer). So the
+        // controlled side may still set up a relay for this request, which we then refuse (a
+        // relay answer is `Refused`); that is bounded by the hourly request quota of
+        // `DirectRetry`, and shows as unused hbbr sessions.
         RetryKind::Tcp | RetryKind::Sym => {}
     }
     req
@@ -224,6 +240,14 @@ fn interpret(
         }
         _ => Ok((ph, ice)),
     }
+}
+
+/// What the symmetric punch won: its socket, already connected to the peer, and the identity
+/// the target's answer carried.
+pub(crate) struct SymHit<U> {
+    pub udp: U,
+    pub peer: SocketAddr,
+    pub pk: Vec<u8>,
 }
 
 /// The network of an attempt. Everything an attempt opens is a fresh value of one of these types;
@@ -282,6 +306,10 @@ pub(crate) trait DirectNet: Send + Sync {
         conn: &mut Self::Conn,
         signed_pk: Vec<u8>,
     ) -> ResultType<Option<Vec<u8>>>;
+    /// The symmetric punch on a new rendezvous connection and a new tid, up to its hit.
+    async fn sym_hit(&self) -> ResultType<SymHit<Self::Udp>>;
+    /// The symmetric punch's failure memory: one call per attempt that ended.
+    fn sym_note(&self, result: Result<(), FailKind>);
     /// A built stream that will not be used: release everything behind it.
     fn discard(&self, conn: Self::Conn);
 }
@@ -299,10 +327,20 @@ pub(crate) async fn run_direct_retry<N: DirectNet>(
     if !allowed.has(kind) {
         return Err(DirectRetryError::NotAllowed(kind));
     }
-    match hbb_common::tokio::time::timeout(budget, attempt(net, kind)).await {
+    let res = match hbb_common::tokio::time::timeout(budget, attempt(net, kind)).await {
         Ok(r) => r,
         Err(_) => Err(DirectRetryError::Timeout),
+    };
+    if kind == RetryKind::Sym {
+        // Once per attempt that ran to its end, here and nowhere else. A cancel drops this
+        // future before it gets here: that is not a failure of the punch.
+        net.sym_note(match &res {
+            Ok(_) => Ok(()),
+            Err(DirectRetryError::SymFailed(kind, _)) => Err(*kind),
+            Err(_) => Err(FailKind::Other),
+        });
     }
+    res
 }
 
 async fn attempt<N: DirectNet>(
@@ -328,7 +366,7 @@ async fn attempt<N: DirectNet>(
             offer = Some(o);
         }
         RetryKind::Tcp => {}
-        RetryKind::Sym => return Err(DirectRetryError::NotAllowed(kind)),
+        RetryKind::Sym => return attempt_sym(net).await,
     }
     let (mut rv, local_addr) =
         net.open_rendezvous(kind == RetryKind::WebRtc).await.map_err(failed)?;
@@ -368,6 +406,27 @@ async fn attempt<N: DirectNet>(
         Err(e) => {
             net.discard(conn);
             Err(failed(format!("secure handshake: {e}")))
+        }
+    }
+}
+
+/// The symmetric punch has its own request, its own rendezvous connection and its own answer
+/// handling (`sym_punch`); what follows the hit is the UDP leg's connect and secure handshake.
+async fn attempt_sym<N: DirectNet>(net: &N) -> Result<DirectLeg<N::Conn>, DirectRetryError> {
+    let sym_failed = |e: hbb_common::anyhow::Error| {
+        DirectRetryError::SymFailed(crate::sym_punch::leg::fail_kind(&e), e.to_string())
+    };
+    let hit = net.sym_hit().await.map_err(sym_failed)?;
+    let other = |e: hbb_common::anyhow::Error| DirectRetryError::SymFailed(FailKind::Other, e.to_string());
+    let (mut conn, kcp) = net
+        .connect_udp(hit.udp, hit.peer, SYM_POST_HIT_MS)
+        .await
+        .map_err(other)?;
+    match net.secure(&mut conn, hit.pk).await {
+        Ok(pk) => Ok(DirectLeg { conn, pk, kcp, kind: PathKind::Udp }),
+        Err(e) => {
+            net.discard(conn);
+            Err(other(e))
         }
     }
 }
@@ -452,6 +511,7 @@ impl DirectNet for RealNet {
             tcp_punch_allowed(),
             Client::webrtc_offer_allowed(self.ctx.policy_relay),
             Config::get_nat_type() == NatType::SYMMETRIC as i32,
+            crate::sym_punch::plan::decide_for(&self.ctx.peer, self.ctx.policy_relay).wanted,
         )
     }
 
@@ -610,6 +670,31 @@ impl DirectNet for RealNet {
         Client::secure_connection_with(&self.ctx.peer, signed_pk, &self.ctx.key, conn, false).await
     }
 
+    async fn sym_hit(&self) -> ResultType<SymHit<Arc<UdpSocket>>> {
+        let (hit, _, _) = Client::sym_punch_hit(
+            &self.ctx.peer,
+            &self.ctx.key,
+            &self.ctx.token,
+            self.ctx.conn_type,
+            self.ctx.switch_code.clone(),
+            self.rendezvous_server.clone(),
+            self.servers.clone(),
+            Arc::new(crate::sym_punch::leg::Progress::default()),
+            Instant::now(),
+        )
+        .await?;
+        hit.socket.connect(hit.peer).await?;
+        Ok(SymHit { udp: hit.socket, peer: hit.peer, pk: hit.response.pk.into() })
+    }
+
+    fn sym_note(&self, result: Result<(), FailKind>) {
+        use crate::sym_punch::plan;
+        match result {
+            Ok(()) => plan::note_success(&self.ctx.peer),
+            Err(kind) => plan::note_failure(&self.ctx.peer, kind),
+        }
+    }
+
     fn discard(&self, conn: Stream) {
         if let Stream::WebRTC(s) = &conn {
             s.close_detached();
@@ -691,6 +776,9 @@ mod tests {
         offers: AtomicUsize,
         rv_encrypted: Mutex<Vec<bool>>,
         ice_seen: Mutex<Vec<String>>,
+        hang_sym: bool,
+        sym_fail: Option<FailKind>,
+        sym_notes: Mutex<Vec<Result<(), FailKind>>>,
     }
 
     impl FakeNet {
@@ -717,6 +805,9 @@ mod tests {
                 offers: AtomicUsize::new(0),
                 rv_encrypted: Default::default(),
                 ice_seen: Default::default(),
+                hang_sym: false,
+                sym_fail: None,
+                sym_notes: Default::default(),
             }
         }
 
@@ -730,7 +821,7 @@ mod tests {
     }
 
     fn all() -> Allowed {
-        Allowed { udp: true, tcp: true, webrtc: true }
+        Allowed { udp: true, tcp: true, webrtc: true, sym: true }
     }
 
     fn punch(udp: bool, answer: &str) -> Reply {
@@ -839,6 +930,26 @@ mod tests {
                 bail!("bad identity")
             }
         }
+        async fn sym_hit(&self) -> ResultType<SymHit<Tok>> {
+            self.note("sym_hit");
+            if self.hang_sym {
+                std::future::pending::<()>().await;
+            }
+            if let Some(kind) = self.sym_fail {
+                return Err(hbb_common::anyhow::Error::new(crate::sym_punch::leg::LegFail {
+                    kind,
+                    code: "no_hit",
+                }));
+            }
+            Ok(SymHit {
+                udp: Tok(format!("sym-udp{}", self.log.lock().unwrap().len()), self.log.clone()),
+                peer: "203.0.113.9:6000".parse().unwrap(),
+                pk: vec![7],
+            })
+        }
+        fn sym_note(&self, result: Result<(), FailKind>) {
+            self.sym_notes.lock().unwrap().push(result);
+        }
         fn discard(&self, conn: Tok) {
             self.note("discard");
             drop(conn);
@@ -859,20 +970,24 @@ mod tests {
 
     #[test]
     fn mp2_policy_gates() {
-        let a = |f, p, u, t, w, s| allowed_transports(f, p, u, t, w, s);
-        assert_eq!(a(false, false, true, true, true, false), all());
+        let a = |f, p, u, t, w, s| allowed_transports(f, p, u, t, w, s, false);
+        assert_eq!(a(false, false, true, true, true, false), Allowed { sym: false, ..all() });
+        // The symmetric punch follows its own gate, also under a ws forced relay, never under a
+        // relay policy.
+        let sym = |f, p| allowed_transports(f, p, true, true, true, false, true).sym;
+        assert!(sym(false, false) && sym(true, false) && !sym(false, true));
         // Relay by policy (peer option, proxy): nothing direct, not even WebRTC.
         assert_eq!(a(false, true, true, true, true, false), Allowed::default());
         assert_eq!(a(true, true, true, true, true, false), Allowed::default());
         // ws forces the classic paths to relay; WebRTC's own ICE remains.
         assert_eq!(
             a(true, false, true, true, true, false),
-            Allowed { udp: false, tcp: false, webrtc: true }
+            Allowed { udp: false, tcp: false, webrtc: true, sym: false }
         );
         // A symmetric NAT's UDP mapping is useless to the peer; off switches are respected.
         assert_eq!(
             a(false, false, true, false, false, true),
-            Allowed { udp: false, tcp: false, webrtc: false }
+            Allowed { udp: false, tcp: false, webrtc: false, sym: false }
         );
     }
 
@@ -1076,5 +1191,66 @@ mod tests {
         net.secure_ok = false;
         assert!(run(&net, RetryKind::WebRtc).await.is_err());
         assert!(net.calls().contains(&"discard".to_string()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_sym_retry_respects_gate_and_counts_once() {
+        // Gate off (the option, the NAT class, the failure memory said no): nothing runs and
+        // nothing is counted.
+        let net = FakeNet::new(Allowed { sym: false, ..all() }, vec![]);
+        let e = run(&net, RetryKind::Sym).await.err().unwrap();
+        assert!(matches!(e, DirectRetryError::NotAllowed(RetryKind::Sym)));
+        assert!(net.calls().is_empty() && net.sym_notes.lock().unwrap().is_empty());
+
+        // A win: its own punch (no classic request), the UDP leg's connect and secure after it,
+        // counted once as a success.
+        let net = FakeNet::new(all(), vec![]);
+        let leg = run(&net, RetryKind::Sym).await.ok().unwrap();
+        assert_eq!((leg.kind, leg.pk), (PathKind::Udp, Some(vec![1])));
+        let calls: Vec<_> = net.calls().into_iter().filter(|c| !c.starts_with("drop")).collect();
+        assert_eq!(calls, ["sym_hit", "connect_udp", "secure"]);
+        assert!(net.requests.lock().unwrap().is_empty());
+        assert_eq!(*net.sym_notes.lock().unwrap(), [Ok(())]);
+        no_relay(&net.calls());
+
+        // Failures count once each, with the kind the punch gave (it keeps the target away for
+        // the memory's TTL); the policy backs off.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.sym_fail = Some(FailKind::PeerNotCone);
+        let e = run(&net, RetryKind::Sym).await.err().unwrap();
+        assert_eq!(e.outcome(), Outcome::Failed);
+        assert_eq!(*net.sym_notes.lock().unwrap(), [Err(FailKind::PeerNotCone)]);
+        // After the hit: the connect or the handshake failing is an ordinary failure.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.connect_ok = false;
+        assert!(run(&net, RetryKind::Sym).await.is_err());
+        assert_eq!(*net.sym_notes.lock().unwrap(), [Err(FailKind::Other)]);
+        let mut net = FakeNet::new(all(), vec![]);
+        net.secure_ok = false;
+        assert!(run(&net, RetryKind::Sym).await.is_err());
+        assert_eq!(*net.sym_notes.lock().unwrap(), [Err(FailKind::Other)]);
+        assert!(net.calls().contains(&"discard".to_string()));
+        // The budget ran out: one failure.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.hang_sym = true;
+        assert!(matches!(run(&net, RetryKind::Sym).await, Err(DirectRetryError::Timeout)));
+        assert_eq!(*net.sym_notes.lock().unwrap(), [Err(FailKind::Other)]);
+
+        // Cancelled mid-punch: dropped, not counted.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.hang_sym = true;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::select! {
+            _ = run(&net, RetryKind::Sym) => panic!("hangs"),
+            _ = async { tokio::task::yield_now().await; tx.send(()).ok(); rx.await.ok(); } => {}
+        }
+        assert!(net.sym_notes.lock().unwrap().is_empty());
+
+        // Each attempt punches anew (the real punch draws a new tid per call), memory kept.
+        let net = FakeNet::new(all(), vec![]);
+        run(&net, RetryKind::Sym).await.ok().unwrap();
+        run(&net, RetryKind::Sym).await.ok().unwrap();
+        assert_eq!(net.calls().iter().filter(|c| *c == "sym_hit").count(), 2);
+        assert_eq!(net.sym_notes.lock().unwrap().len(), 2);
     }
 }
