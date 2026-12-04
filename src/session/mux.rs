@@ -486,6 +486,14 @@ impl MuxEvent {
         matches!(*self, MuxEvent::FellBack { dir, .. } if dir == role.in_dir())
     }
 
+    /// Whether messages of the direction this side sends may have been lost with a path that
+    /// broke (a death fallback, or a retire without waiting for its marker): what the sender
+    /// wrote into the path's queue and the peer never got. A switch that went through its marker
+    /// loses nothing.
+    pub fn may_have_lost_output(&self, role: Role) -> bool {
+        matches!(*self, MuxEvent::FellBack { dir, .. } if dir == role.out_dir())
+    }
+
     /// Whether `dir` (as seen by the side that has `role`) is on another path because of this.
     pub fn moves(&self, role: Role, dir: Direction) -> bool {
         match *self {

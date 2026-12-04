@@ -316,6 +316,10 @@ impl Deliveries {
             .map(|last| last.queue_ms)
     }
 
+    fn clear(&mut self) {
+        self.0.clear();
+    }
+
     fn push(&mut self, delivery: Delivery) {
         self.0.push_back(delivery);
         // By what it makes, not by its age: on a path that falls short, what was sent in half
@@ -1033,6 +1037,17 @@ impl VideoQoS {
         // As `evidence`: of one viewer of one display the deliveries are the stream's.
         if self.users.len() == 1 && self.displays.len() == 1 {
             self.capacity.passed(bytes, received, queue_ms, at);
+        }
+    }
+
+    /// The viewer `id`'s video now goes over another path: what the old one delivered and the
+    /// ceiling learned on it say nothing of the new one, so both are forgotten and the new path
+    /// is measured afresh. The stream is not moved: where it is now stays until the new path
+    /// says otherwise.
+    pub fn path_changed(&mut self, id: i32) {
+        if let Some(user) = self.users.get_mut(&id) {
+            user.deliveries.clear();
+            self.capacity.forget_ceiling();
         }
     }
 
@@ -2168,6 +2183,22 @@ mod tests {
         assert_eq!(qos.window_wait("one"), Some((3, true)));
         qos.record_window_frame("one", false);
         assert_eq!(qos.window_wait("one"), Some((3, false)));
+    }
+
+    #[test]
+    fn mp2_path_change_forgets_what_the_old_path_delivered() {
+        let mut qos = VideoQoS::default();
+        qos.test_now = Some(Instant::now());
+        qos.on_connection_open(7);
+        qos.user_delivery(7, 100_000, Duration::from_secs(1), Duration::from_secs(1), 40);
+        qos.capacity.ceiling_kbps = Some(3_000.0);
+        assert!(!qos.users[&7].deliveries.0.is_empty());
+        // Another viewer's change leaves them alone.
+        qos.path_changed(8);
+        assert!(!qos.users[&7].deliveries.0.is_empty());
+        qos.path_changed(7);
+        assert!(qos.users[&7].deliveries.0.is_empty());
+        assert_eq!(qos.capacity.ceiling_kbps, None);
     }
 
     fn evidence(delivered_kbps: u32, sent_kbps: u32, held_up: f32) -> Evidence {

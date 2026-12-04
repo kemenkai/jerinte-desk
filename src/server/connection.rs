@@ -549,6 +549,10 @@ struct VideoBytesAckState {
     delivered_kbps: Option<f32>,
     supported: bool,
     over_sent_logged: bool,
+    /// Bytes counted as sent that will never be ACKed: the video that was in the old path's queue
+    /// when the path broke. They are left out of the in-flight figure; the cumulative counters
+    /// themselves are never touched, and no ACK is made up for them.
+    forgiven: u64,
 }
 
 impl VideoBytesAckState {
@@ -582,6 +586,9 @@ impl VideoBytesAckState {
             }
         }
         self.bytes_received = ack.video_bytes_received;
+        // Late arrivals from the old path close the gap that was forgiven: it never exceeds
+        // what is still missing.
+        self.forgiven = self.forgiven.min(sent.saturating_sub(self.bytes_received));
         self.received_at_ms = ack.received_at_ms;
         self.local_received_at = Some(now);
         self.local_received_at_ms = hbb_common::get_time() as u64;
@@ -590,6 +597,19 @@ impl VideoBytesAckState {
 
     fn in_flight_bytes(&self, sent: u64) -> u64 {
         sent.saturating_sub(self.bytes_received)
+            .saturating_sub(self.forgiven)
+    }
+
+    /// The video now goes over another path (`sent` written so far). The rate worked out on the
+    /// old path is dropped: the new one is measured from its own ACKs. With `lossy`, what the old
+    /// path had taken and the viewer had not ACKed is gone with it, and stops counting as in
+    /// flight; a switch that went through its marker loses nothing and leaves the count alone.
+    fn path_changed(&mut self, lossy: bool, sent: u64) {
+        self.rate_anchor = None;
+        self.delivered_kbps = None;
+        if lossy {
+            self.forgiven = sent.saturating_sub(self.bytes_received);
+        }
     }
 }
 
@@ -773,6 +793,15 @@ impl Probes {
             primary,
         });
         Some(if self.reports { self.numbered } else { 0 })
+    }
+
+    /// The session moved to another path: the probes that are out and the delivery window were
+    /// taken on the old one, and a reply that comes for them is dropped, not paired with what is
+    /// measured on the new one. The numbering goes on (a reply to an old number finds none out).
+    fn path_changed(&mut self) {
+        self.out.clear();
+        self.answered = None;
+        self.sent_at = None;
     }
 
     /// The reply to the probe `number` came at `now`; the viewer had the probe at `received_at`
@@ -1412,7 +1441,9 @@ impl Connection {
                     }
                 },
                 Some(ev) = mux_events.recv() => {
-                    conn.on_mux_event(ev, &mut rx_video);
+                    if conn.on_mux_event(ev, &mut rx_video) {
+                        conn.send_probe(true).await;
+                    }
                 }
                 Some(path) = next_attached(&mut conn.attach_rx) => {
                     // A further path of this session: it is told it is in, and joins the mux; no
@@ -5216,12 +5247,17 @@ impl Connection {
     /// that carried it broke): the video queued for the old path is stale, so it is dropped, and
     /// every display is made to produce a key frame, which is what the new path starts with.
     /// `VideoBytesAck` is untouched: it is one cumulative counter for the whole session.
+    ///
+    /// On a session bound at protocol v2 the measuring starts over as well (`remeasure`), and the
+    /// result says a primary probe is due at once.
     fn on_mux_event(
         &mut self,
         ev: crate::session::mux::MuxEvent,
         rx_video: &mut mpsc::UnboundedReceiver<(Instant, Arc<Message>)>,
-    ) {
+    ) -> bool {
         use crate::session::{mux::Role, path::Direction};
+        let v2 = self.multipath.as_ref().map_or(1, |r| r.handle().version()) >= 2;
+        let probe_now = v2 && self.remeasure();
         // The path that carried the peer's input broke: what it had written may be lost, a key
         // up or a button up with it. Nothing of the peer's stays pressed (as when it goes).
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -5231,11 +5267,29 @@ impl Connection {
             self.let_go_of_held_mouse_buttons("the input path broke");
         }
         if !ev.moves(Role::Server, Direction::ServerToClient) {
-            return;
+            return probe_now;
         }
         let dropped = crate::session::mux::drain_stale(rx_video);
         log::info!("#{} sending path changed: {dropped} stale video frames dropped, key frames asked", self.inner.id());
         self.refresh_video_display(None);
+        if v2 {
+            let lossy = ev.may_have_lost_output(Role::Server);
+            self.video_bytes_ack.path_changed(lossy, self.video_bytes_sent);
+            video_service::VIDEO_QOS.lock().unwrap().path_changed(self.inner.id());
+            self.publish_video_in_flight();
+        }
+        probe_now
+    }
+
+    /// Protocol v2: a path change ends the probe and delivery windows of the old path (the
+    /// probe numbers and the cumulative counters go on). Returns whether a primary probe is to go
+    /// out at once for the new one.
+    fn remeasure(&mut self) -> bool {
+        self.probes.path_changed();
+        // The primary probe that was out is dropped with the window: the next goes out now
+        // instead of after the 1 s the old one would have been waited for.
+        self.last_test_delay = None;
+        !(self.port_forward_socket.is_some() && self.authorized)
     }
 
     fn refresh_video_display(&self, display: Option<usize>) {
@@ -8944,3 +8998,159 @@ mod probe_tests {
     }
 }
 
+
+/// Multipath phase 2 (protocol v2): what a change of the session's path does to the video the
+/// connection measures and counts.
+#[cfg(test)]
+mod mp2_switch_tests {
+    use super::*;
+    use crate::session::{
+        mux::{drain_stale, MuxEvent, Role},
+        path::{Direction, PathId, PathKind},
+    };
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn ack(received: u64, at: u64) -> VideoBytesAck {
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = received;
+        ack.received_at_ms = at;
+        ack
+    }
+
+    #[test]
+    fn mp2_switch_refreshes_video_and_restarts_delivery_window() {
+        let to = PathId(2);
+        let kind = PathKind::Udp;
+        let out_switched = MuxEvent::OutSwitched { to, kind };
+        let in_switched = MuxEvent::InSwitched { to, kind };
+        let out_fell = MuxEvent::FellBack { dir: Direction::ServerToClient, to, kind };
+        let in_fell = MuxEvent::FellBack { dir: Direction::ClientToServer, to, kind };
+        // What is kept: the video is refreshed when the sending direction moves, input is let go
+        // of only when the input path broke; a marker switch loses nothing.
+        assert!(out_switched.moves(Role::Server, Direction::ServerToClient));
+        assert!(out_fell.moves(Role::Server, Direction::ServerToClient));
+        assert!(!in_switched.moves(Role::Server, Direction::ServerToClient));
+        assert!(!in_fell.moves(Role::Server, Direction::ServerToClient));
+        assert!(in_fell.may_have_lost_input(Role::Server));
+        assert!(![out_switched, in_switched, out_fell].iter().any(|e| e.may_have_lost_input(Role::Server)));
+        // What the sender wrote may be lost only with a path that broke under it.
+        assert!(out_fell.may_have_lost_output(Role::Server));
+        assert!(![out_switched, in_switched, in_fell].iter().any(|e| e.may_have_lost_output(Role::Server)));
+        // The stale video of the old path is dropped.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        (0..3).for_each(|n| tx.send(n).unwrap());
+        assert_eq!(drain_stale(&mut rx), 3);
+
+        // The probes: two out and a delivery window taken on the old path.
+        let t0 = Instant::now();
+        let mut probes = Probes::default();
+        assert_eq!(probes.sent(t0, 0, true), Some(0));
+        assert!(probes.answered(0, 1_000, t0 + ms(40)).is_some());
+        assert_eq!(probes.sent(t0 + ms(500), 1_000, false), Some(2));
+        assert!(probes.answered(2, 1_500, t0 + ms(540)).is_some());
+        assert_eq!(probes.sent(t0 + ms(1_000), 2_000, true), Some(3));
+        assert_eq!(probes.sent(t0 + ms(1_500), 3_000, false), Some(4));
+        assert!(probes.answered.is_some() && probes.out.len() == 2);
+
+        probes.path_changed();
+        assert!(probes.out.is_empty() && probes.answered.is_none());
+        // Replies of the old path find nothing out: none is paired with a new probe.
+        assert_eq!(probes.answered(3, 2_500, t0 + ms(1_600)), None);
+        assert_eq!(probes.answered(4, 3_500, t0 + ms(1_700)), None);
+        // Numbering goes on, never back.
+        assert_eq!(probes.sent(t0 + ms(2_000), 4_000, true), Some(5));
+        let first = probes.answered(5, 10_000, t0 + ms(2_040)).unwrap();
+        // The first reply of the new path is the start of its window: nothing is made of it.
+        assert_eq!(first.delivery, None);
+        assert_eq!(probes.sent(t0 + ms(2_500), 6_000, false), Some(6));
+        let second = probes.answered(6, 10_400, t0 + ms(2_540)).unwrap();
+        // Only what was written since the new path's first probe.
+        assert_eq!(second.delivery, Some((2_000, ms(500), ms(400))));
+
+        // The rate worked out on the old path goes; the cumulative count does not move back.
+        let mut state = VideoBytesAckState::default();
+        let t = Instant::now();
+        state.record(&ack(10_000, 1), t, 100_000);
+        state.record(&ack(60_000, 2), t + ms(250), 100_000);
+        assert!(state.delivered_kbps.is_some());
+        state.path_changed(false, 100_000);
+        assert!(state.delivered_kbps.is_none() && state.rate_anchor.is_none());
+        assert_eq!(state.bytes_received, 60_000);
+        state.record(&ack(50_000, 3), t + ms(300), 100_000);
+        assert_eq!(state.bytes_received, 60_000);
+        // The new path's rate comes from its own ACKs.
+        state.record(&ack(70_000, 4), t + ms(400), 100_000);
+        assert!(state.delivered_kbps.is_none());
+        state.record(&ack(90_000, 5), t + ms(650), 100_000);
+        assert!(state.delivered_kbps.is_some());
+    }
+
+    /// The window the in-flight gate allows at `rate_kbps`, as `inflight::window_bytes` works it
+    /// out: the rate over the round trip and the queue allowance.
+    fn window(rate_kbps: f32, rtt_ms: u32) -> u64 {
+        let queue_ms = rtt_ms + video_service::inflight::QUEUE_ALLOWANCE.as_millis() as u32;
+        (rate_kbps * queue_ms as f32 / 8.0) as u64
+    }
+
+    #[test]
+    fn mp2_lost_video_does_not_become_permanent_queue_pressure() {
+        let t = Instant::now();
+        let w = window(8_000.0, 20);
+        // 1.5 MB written, 0.3 MB of it ACKed; the rest was in the old path's queue when it broke.
+        let mut state = VideoBytesAckState::default();
+        let mut sent = 1_500_000u64;
+        state.record(&ack(300_000, 1), t, sent);
+        assert_eq!(state.in_flight_bytes(sent), 1_200_000);
+        assert!(state.in_flight_bytes(sent) > w);
+
+        // A lossy handover: the lost bytes stop counting, and nothing was ACKed for them.
+        state.path_changed(true, sent);
+        assert_eq!(state.in_flight_bytes(sent), 0);
+        assert_eq!(state.bytes_received, 300_000);
+
+        // New-path video counts as in flight until it is ACKed, and no more than that.
+        sent += 100_000;
+        assert_eq!(state.in_flight_bytes(sent), 100_000);
+        state.record(&ack(400_000, 2), t + ms(100), sent);
+        assert_eq!(state.in_flight_bytes(sent), 0);
+        assert!(state.in_flight_bytes(sent) <= w);
+        // The ACKs go on as one cumulative counter: a steady stream stays under the window.
+        for round in 0..20u64 {
+            sent += 50_000;
+            assert!(state.in_flight_bytes(sent) <= w);
+            state.record(&ack(400_000 + 50_000 * (round + 1), 3 + round), t + ms(200 + 50 * round), sent);
+        }
+        assert_eq!(state.in_flight_bytes(sent), 0);
+        assert!(state.supported);
+
+        // Some of the lost video turns up late, from the old path: it only closes the gap, and
+        // never makes the figure wrong the other way (no underflow).
+        let mut state = VideoBytesAckState::default();
+        state.record(&ack(300_000, 1), t, 1_500_000);
+        state.path_changed(true, 1_500_000);
+        sent = 1_600_000;
+        state.record(&ack(500_000, 2), t + ms(50), sent);
+        assert!(state.in_flight_bytes(sent) <= 100_000);
+        // The forgiven gap shrank with the late arrival: what is written on the new path after
+        // it is not hidden by it.
+        assert!(state.in_flight_bytes(sent + 300_000) >= 300_000);
+        state.record(&ack(1_600_000, 3), t + ms(100), sent);
+        assert_eq!(state.in_flight_bytes(sent), 0);
+    }
+
+    #[test]
+    fn mp2_marker_switch_leaves_the_in_flight_count_alone() {
+        let t = Instant::now();
+        let mut state = VideoBytesAckState::default();
+        state.record(&ack(300_000, 1), t, 500_000);
+        assert_eq!(state.in_flight_bytes(500_000), 200_000);
+        // Through its marker: what was in flight on the old path still arrives, and is ACKed.
+        state.path_changed(false, 500_000);
+        assert_eq!(state.in_flight_bytes(500_000), 200_000);
+        state.record(&ack(500_000, 2), t + ms(50), 500_000);
+        assert_eq!(state.in_flight_bytes(500_000), 0);
+    }
+}
