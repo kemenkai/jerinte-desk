@@ -21,6 +21,12 @@ pub enum RetryKind {
 
 const KINDS: [RetryKind; 4] = [RetryKind::Udp, RetryKind::Tcp, RetryKind::WebRtc, RetryKind::Sym];
 
+/// What a retry may be of. TCP and WebRTC punch requests can make the controlled side set up a
+/// relay of its own (WebRTC under ws even asks for one), and only the UDP request carries a
+/// direct-only declaration. Their builders exist (`client::direct_retry`), but they are not
+/// scheduled until the protocol has such a declaration for them too.
+const SCHEDULED: [bool; 4] = [true, false, false, true];
+
 impl RetryKind {
     fn index(self) -> usize {
         KINDS.iter().position(|k| *k == self).unwrap_or(0)
@@ -112,7 +118,7 @@ impl DirectRetry {
         Self {
             cfg,
             // Sym is enabled by its own wiring.
-            allowed: [true, true, true, false],
+            allowed: [true, false, false, false],
             next_kind: 0,
             step: 0,
             due: None,
@@ -124,8 +130,9 @@ impl DirectRetry {
     }
 
     /// Allow or forbid a transport (policy, platform, feature).
+    /// Allow or forbid a transport. TCP and WebRTC are never scheduled (`SCHEDULED`).
     pub fn set_allowed(&mut self, kind: RetryKind, allowed: bool) {
-        self.allowed[kind.index()] = allowed;
+        self.allowed[kind.index()] = allowed && SCHEDULED[kind.index()];
     }
 
     /// The v2 bind succeeded. With initial legs still running the first attempt waits for them
@@ -467,9 +474,9 @@ mod tests {
             waits.push(w.as_secs());
         }
         assert_eq!(waits, vec![5, 15, 30, 60, 120, 300, 300, 300]);
-        // Quota-free rotation over the allowed transports; sym is not enabled.
+        // Only UDP is scheduled by default (see `SCHEDULED`).
         use RetryKind::*;
-        assert_eq!(kinds, vec![Udp, Tcp, WebRtc, Udp, Tcp, WebRtc, Udp, Tcp]);
+        assert_eq!(kinds, vec![Udp; 8]);
 
         // Jitter bounds: +-20%.
         let mut lo = DirectRetry::new(RetryConfig::default());
@@ -520,6 +527,22 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn mp2_retry_rotation_never_yields_tcp_or_webrtc() {
+        let mut r = DirectRetry::new(RetryConfig { backoff: [secs(1); 6], ..Default::default() });
+        // Asking for everything changes nothing for TCP and WebRTC.
+        for k in [RetryKind::Udp, RetryKind::Tcp, RetryKind::WebRtc, RetryKind::Sym] {
+            r.set_allowed(k, true);
+        }
+        r.bound(Instant::now(), false);
+        let mut kinds = vec![];
+        for _ in 0..8 {
+            kinds.push(fail_round(&mut r, 0.5).await.0);
+        }
+        assert!(kinds.iter().all(|k| matches!(k, RetryKind::Udp | RetryKind::Sym)), "{kinds:?}");
+        assert!(kinds.contains(&RetryKind::Udp) && kinds.contains(&RetryKind::Sym));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn mp2_retry_stop_and_single_flight() {
         let mut r = DirectRetry::new(RetryConfig::default());
         // Not bound yet: nothing scheduled.
@@ -541,7 +564,7 @@ mod tests {
         r.finished(Instant::now(), Outcome::Cancelled, 0.5);
         assert_eq!(r.poll(Instant::now()), Decision::Wait(Instant::now() + secs(5)));
         advance(secs(5)).await;
-        assert!(matches!(r.poll(Instant::now()), Decision::Start(RetryKind::Tcp)));
+        assert!(matches!(r.poll(Instant::now()), Decision::Start(RetryKind::Udp)));
         r.finished(Instant::now(), Outcome::Failed, 0.5);
         assert_eq!(r.poll(Instant::now()), Decision::Wait(Instant::now() + secs(5)));
 
@@ -635,7 +658,7 @@ mod tests {
         // next transport.
         d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true)], 3));
         assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
-        assert_eq!(start(&mut d).await, RetryKind::Tcp);
+        assert_eq!(start(&mut d).await, RetryKind::Udp);
 
         // A failed attempt backs off; the session that started on a direct path waits for its loss.
         d.attempt_failed(Instant::now(), Outcome::Failed, None, 0.5);
@@ -654,10 +677,10 @@ mod tests {
         assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
 
         // A transport that is off is skipped, not a failure; a policy ban ends it.
-        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
         assert_eq!(start(&mut d).await, RetryKind::Udp);
         d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
-        assert_eq!(start(&mut d).await, RetryKind::Tcp);
+        assert_eq!(start(&mut d).await, RetryKind::Sym);
         d.attempt_failed(Instant::now(), Outcome::Forbidden, None, 0.5);
         assert_eq!(d.poll(Instant::now()), Decision::Stopped(StopReason::PolicyForbidden));
     }
