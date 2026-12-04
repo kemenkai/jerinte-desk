@@ -96,6 +96,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+mod direct_retry;
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]
@@ -194,7 +195,7 @@ pub fn get_key_state(key: enigo::Key) -> bool {
 /// Closes an unadopted WebRTC offerer's pc on drop. Without an answer it stays in ICE `New`
 /// forever, so its state handler never fires to self-remove it from `SESSIONS`; this covers the
 /// early returns and cancelled races that would leak it. `into_inner` disarms on adoption.
-struct OffererGuard(Option<WebRTCStream>);
+pub(crate) struct OffererGuard(Option<WebRTCStream>);
 
 impl OffererGuard {
     fn new(stream: WebRTCStream) -> Self {
