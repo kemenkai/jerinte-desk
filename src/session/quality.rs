@@ -215,6 +215,13 @@ impl Default for SelectorConfig {
     }
 }
 
+impl SelectorConfig {
+    /// How much better than `current` (a score, ms) a path has to be to count as clearly better.
+    pub fn gain_needed(&self, current: f64) -> f64 {
+        self.min_gain_ms.max(current * self.min_gain_frac)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Stay,
@@ -239,6 +246,10 @@ impl PathSelector {
         Self { cfg, current: None, changed_at: None, pending: None }
     }
 
+    pub fn cfg(&self) -> &SelectorConfig {
+        &self.cfg
+    }
+
     /// `current` is the path the session sends on now (`None` when it has none); `paths` are the
     /// live ones, the current one among them.
     pub fn decide(&mut self, now: Instant, current: Option<PathId>, paths: &[Candidate]) -> Decision {
@@ -256,7 +267,7 @@ impl PathSelector {
             return self.best(now, paths, false).map_or(Decision::Stay, Decision::Switch);
         };
         let better = cur.score.and_then(|cs| {
-            let need = self.cfg.min_gain_ms.max(cs * self.cfg.min_gain_frac);
+            let need = self.cfg.gain_needed(cs);
             let others: Vec<Candidate> = paths
                 .iter()
                 .filter(|p| {

@@ -519,7 +519,13 @@ impl Actor {
             Some(self.next_liveness),
             self.out.as_ref().map(|s| s.deadline),
             self.sel.as_ref().map(|s| s.started + self.selection_timeout()),
-            self.sel.as_ref().filter(|s| !s.retired).map(|s| s.started + self.timing.retire_after),
+            // Once the retire time has come, the check goes with the liveness tick (the old path
+            // may be shown congested later); an expired deadline here would only spin.
+            self.sel
+                .as_ref()
+                .filter(|s| !s.retired)
+                .map(|s| s.started + self.timing.retire_after)
+                .filter(|d| *d > Instant::now()),
         ]
             .into_iter()
             .flatten()
@@ -969,9 +975,6 @@ impl Actor {
         if now.saturating_duration_since(started) < self.timing.retire_after {
             return;
         }
-        if let Some(s) = self.sel.as_mut() {
-            s.retired = true; // once per selection, whatever comes of it
-        }
         // The direction that is not on the target yet names the path to give up: this side's
         // marker is the one that is stuck, or else the peer's.
         let old = match &self.out {
@@ -980,7 +983,10 @@ impl Actor {
         };
         let usable = self.core.path(target).map_or(false, |p| p.state != PathState::Pending);
         match old {
-            Some(old) if usable && self.paths.contains_key(&old) => {
+            Some(old) if usable && self.paths.contains_key(&old) && self.congested(old, target, now) => {
+                if let Some(s) = self.sel.as_mut() {
+                    s.retired = true; // once per selection
+                }
                 self.last_selection += 1;
                 log::warn!(
                     "[CONN-MP] selection {}: path {} is stuck, retired in favour of {}",
@@ -993,6 +999,28 @@ impl Actor {
                 self.retire(old, target);
             }
             _ => {}
+        }
+    }
+
+    /// Whether `old` is shown to be congested rather than merely slow, by its own probes. Only a
+    /// path that is not the relay can be (the relay is the session's safety net: it is never
+    /// cut for being slow, the marker is waited for until `ack_timeout`), and then when
+    ///  - its oldest unanswered probe is as old as `retire_after`, or
+    ///  - probes have timed out on it and its score is worse than the target's by what the
+    ///    selector counts as a clear gain.
+    fn congested(&self, old: PathId, target: PathId, now: Instant) -> bool {
+        let Some(e) = self.paths.get(&old).filter(|e| e.kind != PathKind::Relay) else {
+            return false;
+        };
+        if e.probes.oldest_age(now).map_or(false, |a| a >= self.timing.retire_after) {
+            return true;
+        }
+        let target_score = self.paths.get(&target).and_then(|t| t.probes.score(now));
+        match (e.probes.score(now), target_score) {
+            (Some(os), Some(ts)) => {
+                e.probes.timeout_ratio() > 0.0 && os >= ts + self.selector.cfg().gain_needed(os)
+            }
+            _ => false,
         }
     }
 

@@ -1703,3 +1703,26 @@ async fn mp2_retire_during_marker_and_target_failure() {
     s.settle().await;
     assert_eq!(s.paths(), (3, 3), "the announced target, not best_remaining() (path 2)");
 }
+
+fn markers_written(l: &Log) -> usize {
+    l.written.lock().unwrap().iter().filter(|b| is_marker(b)).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_a_slow_relay_is_never_retired() {
+    let mut f = Flow::default();
+    let mut d = duo_v(Timing::default(), 2);
+    let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
+    // The session starts on a relay that is a trickle: a message every 1.5 s, so it is alive
+    // but its marker will take far longer than the 2 s after which a direct path would be cut.
+    set_delay(&[&rc, &rs], 1500);
+    let _ = add_direct(&d);
+    let mut t = 0;
+    while markers_written(&rc) == 0 {
+        assert!(t < 60_000, "no selection began");
+        f.run(&mut d, 100).await;
+        t += 100;
+    }
+    f.run(&mut d, 6_000).await;
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "the relay is waited for, not retired");
+}
