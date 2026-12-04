@@ -15,6 +15,7 @@
 //! - `registry`: the controlled side's table of bound sessions (what an attach looks up)
 //! - `mux`: the runtime interface (`SessionIo`) the connection code talks through
 //! - `negotiate`: capability negotiation
+//! - `quality`: path probes and the choice of the path to send on (protocol v2)
 //! - `wire`: builders for the protobuf messages
 
 #![allow(dead_code)] // not wired into the connection code until phase 1
@@ -30,6 +31,7 @@ mod mux_tests;
 pub mod negotiate;
 pub mod order;
 pub mod path;
+pub mod quality;
 pub mod registry;
 pub mod state;
 pub mod wire;
