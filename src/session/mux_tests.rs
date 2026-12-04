@@ -1873,6 +1873,185 @@ async fn mp2_a_retire_whose_old_path_ended_first_still_converges_on_the_target()
     .await
 }
 
+/// Control frames of each kind written on the logs, by the name of the multipath message.
+fn controls_written(logs: &[&Arc<Log>]) -> Vec<String> {
+    logs.iter()
+        .flat_map(|l| l.written.lock().unwrap().clone())
+        .filter(|b| is_control(b))
+        .filter_map(|b| {
+            let m = Message::parse_from_bytes(&b).ok()?;
+            Some(format!("{:?}", super::wire::multipath(&m)?.union.as_ref()?).split('(').next()?.to_owned())
+        })
+        .collect()
+}
+
+/// A session bound at v1 never writes what only v2 knows: no `path_select`, no numbered probes
+/// (the pings of phase 1 stay seq 0), no measuring, however the direct path behaves; and its
+/// application data is on the wire exactly as it was sent.
+#[tokio::test(start_paused = true)]
+async fn mp2_v1_bound_session_sends_nothing_of_v2() {
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 1);
+        let (dc, ds) = add_direct(&d);
+        f.run(&mut d, 20_000).await;
+        // The direct path slows down step by step, as it would for a v2 session's selection.
+        for ms in [20, 40, 60, 100] {
+            set_delay(&[&dc, &ds], ms);
+            f.run(&mut d, 5_000).await;
+        }
+        f.run(&mut d, 20_000).await;
+        let logs = [&dc, &ds, &d.relay_logs.0, &d.relay_logs.1];
+        let kinds = controls_written(&logs);
+        assert!(kinds.iter().all(|k| k != "PathSelect"), "{kinds:?}");
+        for l in logs {
+            assert!(pings_written(l).iter().all(|(_, seq)| *seq == 0), "numbered probes on a v1 session");
+        }
+        assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+        assert_eq!(d.s.probe_samples(PathId(1)) + d.s.probe_samples(PathId(2)), 0);
+        // Data frames are the sent bytes, nothing wrapped or added.
+        let data: Vec<String> = logs
+            .iter()
+            .flat_map(|l| l.written.lock().unwrap().clone())
+            .filter(|b| !is_control(b))
+            .map(|b| String::from_utf8(b.to_vec()).expect("a data frame is the payload as sent"))
+            .collect();
+        assert!(!data.is_empty() && data.iter().all(|m| m.starts_with('c') || m.starts_with('s')), "{data:?}");
+    })
+    .await
+}
+
+/// A session that never got a second path (multipath off, or not used) writes exactly the bytes
+/// the plain stream wrote before the mux existed: the message, and nothing of its own, not even
+/// after the time the first ping would have gone.
+#[tokio::test]
+async fn mp2_a_session_without_multipath_writes_exactly_the_old_bytes() {
+    use hbb_common::Stream;
+    let listener = hbb_common::tcp::new_listener("127.0.0.1:0", false).await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let mut peer = hbb_common::socket_client::connect_tcp(host, 3000).await.unwrap();
+    let (accepted, addr) = listener.accept().await.unwrap();
+    let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
+    let mut msg = Message::new();
+    msg.set_test_delay(TestDelay { time: 7, ..Default::default() });
+    io.send(&msg).await.unwrap();
+    io.send_bytes(Bytes::from_static(b"raw")).await.unwrap();
+    let got = timeout(Duration::from_secs(3), peer.next()).await.expect("in time").unwrap().unwrap();
+    assert_eq!(&got[..], &msg.write_to_bytes().unwrap()[..]);
+    let got = timeout(Duration::from_secs(3), peer.next()).await.expect("in time").unwrap().unwrap();
+    assert_eq!(&got[..], b"raw");
+    assert!(timeout(Duration::from_millis(1500), peer.next()).await.is_err(), "nothing else was written");
+    assert!(matches!(io, SessionIo::Single(_)));
+}
+
+/// What the events of one end say a switch of its sending direction asks of the connection: key
+/// frames (the sending direction moved), a release of held input (its input path broke), and
+/// whether what it wrote may be lost (its path broke under it).
+#[derive(Debug, Default, PartialEq)]
+struct Asked {
+    key_frames: usize,
+    release_input: usize,
+    may_have_lost_output: usize,
+    fell_back: usize,
+}
+
+fn asked(evs: &[MuxEvent], role: Role) -> Asked {
+    let mut a = Asked::default();
+    for e in evs {
+        a.key_frames += e.moves(role, role.out_dir()) as usize;
+        a.release_input += e.may_have_lost_input(role) as usize;
+        a.may_have_lost_output += e.may_have_lost_output(role) as usize;
+        a.fell_back += matches!(e, MuxEvent::FellBack { .. }) as usize;
+    }
+    a
+}
+
+/// relay -> a direct path is found -> it gets a queue, and the session goes back to the relay by
+/// quality -> a direct path is found again -> it trickles, and is retired -> direct once more.
+#[tokio::test(start_paused = true)]
+async fn mp2_relay_direct_relay_direct_cycle() {
+    bounded(async {
+        let mut f = Flow::default();
+        let mut d = duo_v(Timing::default(), 2);
+
+        // 1. Direct is found and taken over: a switch through its marker.
+        let (c2, s2) = add_path_pair(&d, 2, PathKind::Tcp);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 20_000).await;
+        let (es, ec) = (drain_events(&mut d.es), drain_events(&mut d.ec));
+        let a = asked(&es, Role::Server);
+        assert!(a.key_frames >= 1 && a.fell_back == 0 && a.release_input == 0 && a.may_have_lost_output == 0, "{es:?}");
+        assert!(asked(&ec, Role::Client).fell_back == 0, "{ec:?}");
+
+        // 2. The direct path gets a queue; by quality, the session goes back to the relay. A
+        // switch through its marker loses nothing, so every message arrived, once, in order.
+        for ms in [20, 40, 60] {
+            set_delay(&[&c2, &s2], ms);
+            f.run(&mut d, 2_000).await;
+        }
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+        f.run(&mut d, 3_000).await;
+        let es = drain_events(&mut d.es);
+        let a = asked(&es, Role::Server);
+        assert!(a.key_frames >= 1, "key frames asked for the relay: {es:?}");
+        assert!(a.fell_back == 0 && a.release_input == 0 && a.may_have_lost_output == 0, "input is not let go of for a marker switch: {es:?}");
+        drain_events(&mut d.ec);
+        // The slow path is let go of; the session is on the relay alone, with nothing lost.
+        d.c.close_path_for_test(PathId(2));
+        d.s.close_path_for_test(PathId(2));
+        f.run(&mut d, 1_000).await;
+        assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
+        let delivered = f.sent;
+        sleep(Duration::from_secs(3)).await;
+        f.drain(&mut d);
+        let want = |p: &str| (0..delivered).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+        assert_eq!(f.got_s[..delivered], want("c")[..], "client to server: whole and in order");
+        assert_eq!(f.got_c[..delivered], want("s")[..], "server to client: whole and in order");
+        drain_events(&mut d.es);
+        drain_events(&mut d.ec);
+
+        // 3. Direct is found again, and taken over.
+        let (c3, s3) = add_path_pair(&d, 3, PathKind::Tcp);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (3, 3) && out_in(&d.s) == (3, 3)).await;
+        f.run(&mut d, 20_000).await;
+        assert_eq!(asked(&drain_events(&mut d.es), Role::Server).fell_back, 0);
+        drain_events(&mut d.ec);
+
+        // 4. It turns into a trickle, a message every 1.5 s: the marker cannot come through, and
+        // the path is retired. What it had taken may be lost; input is let go of, key frames are
+        // asked for, and what was sent from the takeover on arrives.
+        set_delay(&[&c3, &s3], 1500);
+        let began = f.sent;
+        f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+        f.run(&mut d, 1_000).await;
+        let (es, ec) = (drain_events(&mut d.es), drain_events(&mut d.ec));
+        let (a, b) = (asked(&es, Role::Server), asked(&ec, Role::Client));
+        assert!(a.key_frames >= 1 && a.release_input >= 1 && a.may_have_lost_output >= 1, "{es:?}");
+        assert!(b.key_frames >= 1 && b.fell_back >= 1, "{ec:?}");
+        let resume = f.sent;
+        f.run(&mut d, 5_000).await;
+
+        // 5. Direct again.
+        let (_c4, _s4) = add_path_pair(&d, 4, PathKind::Tcp);
+        f.until(&mut d, 40_000, |d| out_in(&d.c) == (4, 4) && out_in(&d.s) == (4, 4)).await;
+        f.run(&mut d, 5_000).await;
+        sleep(Duration::from_secs(3)).await;
+        f.drain(&mut d);
+        assert_eq!(asked(&drain_events(&mut d.es), Role::Server).fell_back, 0);
+
+        // The whole run: once, in order; whole except across the lossy retire (what was written
+        // in the few seconds before it may be missing).
+        for got in [&f.got_s, &f.got_c] {
+            let idx = indices(got);
+            assert!(idx.windows(2).all(|w| w[0] < w[1]), "in order, no duplicate");
+            assert!((0..began.saturating_sub(3)).all(|i| idx.contains(&i)), "everything before the trickle arrived");
+            let tail: Vec<usize> = idx.iter().copied().filter(|i| *i >= resume).collect();
+            assert_eq!(tail, (resume..f.sent).collect::<Vec<_>>(), "everything after the retire arrived");
+        }
+    })
+    .await
+}
+
 /// Runs a scenario so that a broken implementation fails it instead of hanging it: the limit is
 /// generous, on the paused clock.
 async fn bounded(f: impl std::future::Future<Output = ()>) {
