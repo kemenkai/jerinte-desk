@@ -541,6 +541,9 @@ pub(super) struct Shared {
     /// Test only: answers taken per path by the quality probes.
     #[cfg(test)]
     pub(super) samples: Mutex<std::collections::HashMap<PathId, u64>>,
+    /// Test only: a selection is in progress.
+    #[cfg(test)]
+    pub(super) selecting: std::sync::atomic::AtomicBool,
 }
 
 /// The multi-path side of a session.
@@ -636,6 +639,12 @@ impl SessionMux {
         let (_, inbound) = mpsc::channel(1);
         let topology = watch::channel(PathSnapshot::default()).1;
         Self { out_tx, ctl_tx, inbound, shared: Default::default(), topology, task: None }
+    }
+
+    /// Test only: whether the controlling side has a selection in progress.
+    #[cfg(test)]
+    pub(super) fn selecting(&self) -> bool {
+        self.shared.selecting.load(Ordering::SeqCst)
     }
 
     /// Test only: answers the quality probes of path `id` have got.

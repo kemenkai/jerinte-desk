@@ -371,6 +371,8 @@ pub(super) async fn run(mut p: Parts) {
         a.sync_active();
         a.sync_topology();
         a.settle_selection();
+        #[cfg(test)]
+        a.shared.selecting.store(a.sel.is_some(), std::sync::atomic::Ordering::SeqCst);
         if a.ended {
             break;
         }
@@ -1246,6 +1248,14 @@ impl Actor {
         log::info!("[CONN-MP] path {} ended: {reason:?}", id.0);
         let was_inbound = self.recv.current() == id;
         let removal = self.core.remove_path(id).unwrap_or_default();
+        // A selection is about the paths as they were: when a path that carried a direction
+        // ended (the directions fall back to what is best now) or its switch was cut, it is
+        // over. The selector decides again later; a stale one would retire a path that never
+        // carried its marker.
+        if self.sel.is_some() && (!removal.lost_active.is_empty() || !removal.aborted.is_empty()) {
+            log::info!("[CONN-MP] selection dropped: path {} ended under it", id.0);
+            self.sel = None;
+        }
         if self.paths.is_empty() {
             self.last_reason = Some(reason.clone());
             if !owed && self.dead.is_empty() {

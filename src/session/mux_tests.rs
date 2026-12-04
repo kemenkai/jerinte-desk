@@ -1726,3 +1726,28 @@ async fn mp2_a_slow_relay_is_never_retired() {
     f.run(&mut d, 6_000).await;
     assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2), "the relay is waited for, not retired");
 }
+
+#[tokio::test(start_paused = true)]
+async fn mp2_a_selection_ends_when_a_path_dies_under_it() {
+    let mut f = Flow::default();
+    let mut d = duo_v(Timing::default(), 2);
+    let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
+    set_delay(&[&l3c, &l3s], 80); // a direct path that is never picked
+    let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
+    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    f.run(&mut d, 20_000).await;
+    // Path 2 slows down; the selection to the relay begins, its marker goes out on path 2 ...
+    set_delay(&[&l2c, &l2s], 60);
+    let mut t = 0;
+    while markers_written(&l2c) == 0 {
+        assert!(t < 40_000, "no selection began");
+        f.run(&mut d, 100).await;
+        t += 100;
+    }
+    assert!(d.c.selecting());
+    // ... and path 2 dies before it is through: the directions fall back (to path 3), the
+    // selection, which was about path 2, is over.
+    d.c.close_path_for_test(PathId(2));
+    f.run(&mut d, 300).await;
+    assert!(!d.c.selecting(), "a selection about a path that is gone is dropped");
+}
