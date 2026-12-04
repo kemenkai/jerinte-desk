@@ -33,5 +33,6 @@ pub mod order;
 pub mod path;
 pub mod quality;
 pub mod registry;
+pub mod retry;
 pub mod state;
 pub mod wire;
