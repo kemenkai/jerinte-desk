@@ -235,6 +235,22 @@ pub async fn prepare_for_start() {
 }
 /// The cache's life is `CACHE_TTL`; it is refreshed a little before it runs out.
 const REFRESH_EVERY: Duration = Duration::from_secs(540);
+/// After a measurement with no class (no STUN answers, e.g. UDP briefly lost) the next one comes
+/// sooner: `RETEST_FIRST`, doubled each time up to `RETEST_MAX`, for `RETEST_TRIES` tries in all;
+/// after those (a host that stays offline) the normal interval is back.
+const RETEST_FIRST: Duration = Duration::from_secs(30);
+const RETEST_MAX: Duration = Duration::from_secs(120);
+const RETEST_TRIES: u32 = 5;
+
+/// The wait before the next measurement, given how many measurements in a row found no class.
+fn next_measure_in(unknown_in_a_row: u32) -> Duration {
+    match unknown_in_a_row {
+        0 => REFRESH_EVERY,
+        n if n > RETEST_TRIES => REFRESH_EVERY,
+        n => (RETEST_FIRST * 2u32.saturating_pow(n - 1)).min(RETEST_MAX),
+    }
+}
+
 /// How far ahead of its end a cached class counts as due for a new measurement.
 const IDLE_EVERY: Duration = Duration::from_secs(60);
 
@@ -305,6 +321,7 @@ fn option_on() -> bool {
 async fn measure_loop() {
     #[cfg(test)]
     let _live = test_hook::Live::new();
+    let mut unknown_in_a_row = 0u32;
     loop {
         if !loop_wanted() {
             LOOP_STARTED.store(false, Ordering::Release);
@@ -323,9 +340,20 @@ async fn measure_loop() {
             refresh_in_background();
             wait_measurement(MEASURE_TIMEOUT).await;
         }
+        if measure {
+            let known = NAT_CACHE
+                .get(Instant::now(), None)
+                .map_or(false, |c| c.class != NatClass::Unknown);
+            unknown_in_a_row = if known { 0 } else { unknown_in_a_row.saturating_add(1) };
+        }
         tokio::select! {
-            _ = tokio::time::sleep(REFRESH_EVERY) => {}
-            _ = REMEASURE.notified() => {}
+            _ = tokio::time::sleep(next_measure_in(unknown_in_a_row)) => {
+                // the cached "no class" would still be fresh: drop it so it is measured again
+                if unknown_in_a_row > 0 {
+                    NAT_CACHE.invalidate();
+                }
+            }
+            _ = REMEASURE.notified() => unknown_in_a_row = 0,
         }
     }
 }
@@ -772,6 +800,16 @@ mod tests {
             vec![1, 1, 16, 3, 203, 0, 113, 10, 9, 8, 7, 6, 5, 4, 3, 2, 0x9c, 0x40]
         );
         assert!(build_cone_request(Ipv4Addr::LOCALHOST, 0, tid).is_none());
+    }
+
+    #[test]
+    fn measurement_schedule_retests_soon_after_no_class() {
+        let secs = |n| Duration::from_secs(n);
+        assert_eq!(next_measure_in(0), REFRESH_EVERY, "a known class: the normal interval");
+        let quick: Vec<_> = (1..=RETEST_TRIES).map(next_measure_in).collect();
+        assert_eq!(quick, [secs(30), secs(60), secs(120), secs(120), secs(120)]);
+        assert_eq!(next_measure_in(RETEST_TRIES + 1), REFRESH_EVERY, "bounded: then normal again");
+        assert_eq!(next_measure_in(u32::MAX), REFRESH_EVERY);
     }
 
     #[test]
