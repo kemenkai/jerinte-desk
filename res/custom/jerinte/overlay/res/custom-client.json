@@ -7,6 +7,7 @@
     "custom-fps": "60",
     "enable-udp-punch": "Y",
     "enable-ipv6-punch": "Y",
+    "allow-multipath": "Y",
     "lang": "zh-cn"
   },
   "override-settings": {
