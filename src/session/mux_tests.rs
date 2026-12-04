@@ -468,7 +468,7 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
     assert!(io.single_mut().is_some());
     let ((extra, _), _x) = pair();
-    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, events: mpsc::unbounded_channel().0, replay: Vec::new() };
+    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, version: 1, events: mpsc::unbounded_channel().0, replay: Vec::new() };
     assert!(io.add_path(init, PathId(2), PathKind::Tcp, extra, None));
     assert!(io.single_mut().is_none());
     // The login path goes on carrying the session, now through the mux.
@@ -948,6 +948,7 @@ async fn a_marker_that_comes_before_the_mux_exists_is_kept_and_the_switch_comple
         let init = MuxInit {
             role: Role::Client,
             initial: PathKind::Relay,
+            version: 1,
             events: ect,
             replay: if keep_early { early.take() } else { Vec::new() },
         };

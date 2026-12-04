@@ -431,6 +431,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             let init = crate::session::mux::MuxInit {
                                 role: Role::Client,
                                 initial: self.primary_kind,
+                                version: self.multipath.as_ref().map_or(1, |b| b.version),
                                 events: self.mux_events_tx.clone(),
                                 replay: self.early_control.take(),
                             };

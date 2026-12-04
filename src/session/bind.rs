@@ -135,7 +135,7 @@ impl ClientBind {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::negotiate::advertised_version;
+    use crate::session::negotiate::{advertised_version, PROTOCOL_VERSION};
 
     fn bind_of(c: &ClientBind) -> MpBind {
         super::super::wire::multipath(&c.message()).unwrap().bind().clone()
@@ -154,11 +154,47 @@ mod tests {
             let forced = ClientBind {
                 session_id: SessionId::random(),
                 secret: SessionSecret::random(),
-                version: 1,
+                version: crate::session::negotiate::PROTOCOL_VERSION,
                 max_paths: None,
             };
             let got = server_accept(s_ver, c_ver, false, &bind_of(&forced));
             assert_eq!(got.is_ok(), c_on && s_on, "server c={c_on} s={s_on}");
+        }
+    }
+
+    /// Whatever each side advertises, bind, server accept and the attach parameters all carry the
+    /// negotiated (lower) version, never this build's highest.
+    #[test]
+    fn mp2_version_matrix() {
+        use crate::session::{
+            path::PathKind,
+            registry::Registry,
+        };
+        for local in 0..=2u32 {
+            for remote in 0..=2u32 {
+                let want = if local == 0 || remote == 0 { None } else { Some(local.min(remote)) };
+                let client = ClientBind::start(local, remote);
+                assert_eq!(client.as_ref().map(|c| c.version), want, "client {local}/{remote}");
+                let Some(client) = client else { continue };
+                assert_eq!(client.attach_params("c".into()).version, want.unwrap());
+                // The controlled side (it advertised `remote`, the client sent `local`).
+                let bound = server_accept(remote, local, false, &bind_of(&client)).unwrap();
+                assert_eq!(bound.version, want.unwrap(), "server {local}/{remote}");
+                let (reg, _rx) = Registry::new()
+                    .register(bound, "c".into(), 1, MAX_PATHS, PathKind::Tcp, Default::default())
+                    .unwrap();
+                assert_eq!(reg.handle().version(), want.unwrap(), "attach handle {local}/{remote}");
+                // A bind that names this build's highest version is refused when it is not the
+                // negotiated one.
+                if want != Some(PROTOCOL_VERSION) {
+                    let mut high = ClientBind::start(local, remote).unwrap();
+                    high.version = PROTOCOL_VERSION;
+                    assert_eq!(
+                        server_accept(remote, local, false, &bind_of(&high)).unwrap_err(),
+                        BindError::VersionMismatch
+                    );
+                }
+            }
         }
     }
 

@@ -1427,6 +1427,7 @@ impl Connection {
                             let init = crate::session::mux::MuxInit {
                                 role: Role::Server,
                                 initial,
+                                version: conn.multipath.as_ref().map_or(1, |r| r.handle().version()),
                                 events: conn.mux_events_tx.clone(),
                                 replay: conn.early_control.take(),
                             };

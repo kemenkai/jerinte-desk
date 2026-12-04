@@ -377,6 +377,8 @@ pub struct MuxInit {
     pub role: Role,
     /// What kind of path the login path is.
     pub initial: PathKind,
+    /// The version the session was bound at (what `negotiate` gave), not this build's highest.
+    pub version: u32,
     pub events: mpsc::UnboundedSender<MuxEvent>,
     /// Mux control frames the login path delivered before there was a mux (`EarlyControl`):
     /// the peer may start a switch the moment it has the new path, before this side has.
@@ -545,7 +547,19 @@ impl SessionMux {
         ev_tx: mpsc::UnboundedSender<MuxEvent>,
         timing: actor::Timing,
     ) -> Self {
-        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing)
+        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, 1)
+    }
+
+    /// As `with_timing`, for a session bound at `version`.
+    pub fn with_version(
+        role: Role,
+        kind: PathKind,
+        first: impl PathIo,
+        ev_tx: mpsc::UnboundedSender<MuxEvent>,
+        timing: actor::Timing,
+        version: u32,
+    ) -> Self {
+        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, version)
     }
 
     pub fn new_with(
@@ -555,6 +569,7 @@ impl SessionMux {
         ev_tx: mpsc::UnboundedSender<MuxEvent>,
         replay: Vec<BytesMut>,
         timing: actor::Timing,
+        version: u32,
     ) -> Self {
         let (out_tx, out_rx) = mpsc::channel(SESSION_QUEUE);
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -570,6 +585,7 @@ impl SessionMux {
             replay,
             shared: shared.clone(),
             timing,
+            version,
         }));
         Self { out_tx, ctl_tx, inbound, shared, task: Some(task) }
     }
@@ -691,6 +707,7 @@ impl SessionIo {
                     init.events,
                     init.replay,
                     actor::Timing::default(),
+                    init.version,
                 ));
             }
         }

@@ -1,9 +1,13 @@
 //! Capability negotiation: multipath runs only when both sides advertise a compatible version.
 
 /// The highest multipath protocol version this build speaks.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 /// The lowest version this build still accepts from a peer.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// The first version that measures path quality and picks paths by it. A session bound at 1
+/// keeps the phase 1 behaviour exactly.
+pub const V2: u32 = 2;
 
 /// The version to put into `LoginRequest.multipath_version` / `Features.multipath_version`;
 /// 0 when the feature is switched off locally.

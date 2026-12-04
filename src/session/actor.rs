@@ -120,6 +120,8 @@ pub(super) struct Parts {
     pub replay: Vec<BytesMut>,
     pub shared: std::sync::Arc<Shared>,
     pub timing: Timing,
+    /// The version the session was bound at.
+    pub version: u32,
 }
 
 impl PathIo for Box<dyn PathIo> {
@@ -186,6 +188,8 @@ struct OutSwitch {
 
 struct Actor {
     role: Role,
+    /// The version the session was bound at: v2 behaviour runs only at 2 or more.
+    version: u32,
     timing: Timing,
     core: SessionCore,
     paths: HashMap<PathId, Entry>,
@@ -229,6 +233,7 @@ pub(super) async fn run(mut p: Parts) {
     );
     let mut a = Actor {
         role: p.role,
+        version: p.version,
         timing: p.timing,
         core,
         paths: HashMap::new(),
