@@ -2180,6 +2180,62 @@ async fn mp2_relay_direct_relay_direct_cycle() {
     .await
 }
 
+/// A pair of muxes bound at v2 whose login path (1) is of `kind`.
+fn duo_v_on(kind: PathKind, t: Timing) -> Duo {
+    let ((ca, la), (sa, lb)) = pair();
+    let ((etc, ec), (ets, es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    Duo {
+        c: SessionMux::with_version(Role::Client, kind, ca, etc, t, 2),
+        s: SessionMux::with_version(Role::Server, kind, sa, ets, t, 2),
+        ec,
+        es,
+        relay_logs: (la, lb),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_direct_first_session_keeps_the_relay_as_standby() {
+    bounded(async {
+        // The race was won by a direct path (1); the initial connect's relay leg attaches later
+        // as path 2, of the relay kind.
+        let mut d = duo_v_on(PathKind::Tcp, Timing::default());
+        let mut f = Flow::default();
+        f.run(&mut d, 1_000).await;
+        let (rc, rs) = add_path_pair(&d, 2, PathKind::Relay);
+        sleep(Duration::from_millis(50)).await;
+        assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2));
+        // The standby does not take the session while the direct path is healthy (a relay needs
+        // a clear gain), and it is probed all the same.
+        f.run(&mut d, 30_000).await;
+        assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)), "no quality switch to the standby");
+        assert!(!pings_written(&rc).is_empty() && !pings_written(&rs).is_empty(), "probed");
+        // A standby that is merely there is not retired for being slow either.
+        drain_events(&mut d.ec);
+        drain_events(&mut d.es);
+        // The direct path dies: the session falls back to the relay; no end of the session.
+        d.c.close_path_for_test(PathId(1));
+        d.s.close_path_for_test(PathId(1));
+        f.until(&mut d, 10_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+        f.run(&mut d, 3_000).await;
+        assert_eq!((d.c.path_count(), d.s.path_count()), (1, 1));
+        let (ec, es) = (drain_events(&mut d.ec), drain_events(&mut d.es));
+        assert!(
+            ec.iter().chain(es.iter()).any(|e| matches!(e, MuxEvent::FellBack { to: PathId(2), kind: PathKind::Relay, .. })),
+            "fell back to the standby: {ec:?} {es:?}"
+        );
+        // And the stream carries on over the relay, whole after the fall-back.
+        let from = f.sent;
+        f.run(&mut d, 3_000).await;
+        sleep(Duration::from_secs(3)).await;
+        f.drain(&mut d);
+        for got in [&f.got_s, &f.got_c] {
+            let tail: Vec<usize> = indices(got).into_iter().filter(|i| *i >= from).collect();
+            assert_eq!(tail, (from..f.sent).collect::<Vec<_>>());
+        }
+    })
+    .await
+}
+
 /// Runs a scenario so that a broken implementation fails it instead of hanging it: the limit is
 /// generous, on the paused clock.
 async fn bounded(f: impl std::future::Future<Output = ()>) {

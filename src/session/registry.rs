@@ -150,11 +150,20 @@ impl AttachHandle {
     }
 
     /// Takes a place for a verified path of `kind`: its id, within the session's path limit and
-    /// only while the session is open.
+    /// only while the session is open. A relay path is the standby of a v2 session and there is
+    /// at most one (the login path counts); under v1 none is accepted.
     pub fn reserve(&self, kind: PathKind) -> Result<PathId, AttachError> {
         let mut st = self.state.lock().unwrap();
         if st.closing {
             return Err(AttachError::SessionMismatch);
+        }
+        if kind == PathKind::Relay {
+            if self.version < super::negotiate::V2 {
+                return Err(AttachError::UnsupportedVersion);
+            }
+            if st.core.paths().any(|p| p.kind == PathKind::Relay) {
+                return Err(AttachError::PathLimit);
+            }
         }
         st.core.attach_new(kind).map_err(|_| AttachError::PathLimit)
     }

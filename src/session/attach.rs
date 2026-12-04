@@ -39,7 +39,7 @@ pub enum AttachFailure {
 }
 
 /// What kind of path a finished leg is, when it may be attached: direct ones only. A relay, and
-/// WebRTC through a TURN server (`direct == false`), are never attached.
+/// WebRTC through a TURN server (`direct == false`), are not (a relay standby is `late_leg_kind`'s).
 pub fn leg_kind(direct: bool, stream_type: &str) -> Option<PathKind> {
     if !direct {
         return None;
@@ -50,6 +50,17 @@ pub fn leg_kind(direct: bool, stream_type: &str) -> Option<PathKind> {
         "WebRTC" => Some(PathKind::WebRtc),
         _ => None,
     }
+}
+
+/// Like `leg_kind`, for a late leg of the initial connect that may also become the session's
+/// relay standby: the one relay leg of a v2 session whose login path is direct. `relay_free`: the
+/// session has no relay path and has not attached one before. A TURN-carried WebRTC leg is not a
+/// relay of this kind (it is no "Relay" or "WebSocket" stream).
+pub fn late_leg_kind(direct: bool, stream_type: &str, v2: bool, relay_free: bool) -> Option<PathKind> {
+    leg_kind(direct, stream_type).or_else(|| {
+        (v2 && relay_free && !direct && matches!(stream_type, "Relay" | "WebSocket"))
+            .then_some(PathKind::Relay)
+    })
 }
 
 /// Whether a stream may carry an attach (either side): its handshake secured it, which also
@@ -246,10 +257,8 @@ pub async fn serve(
     if let Err(e) = session.verify(Instant::now(), &hello) {
         return refuse(io, e).await;
     }
-    // The proof binds the kind; a path of the relay kind is not one that may be attached.
-    if hello.path_kind == PathKind::Relay {
-        return refuse(io, AttachError::UnsupportedVersion).await;
-    }
+    // The proof binds the kind. A path of the relay kind is accepted only as the standby of a v2
+    // session (`reserve` decides).
     match session.reserve(hello.path_kind) {
         Ok(id) => Ok(Some(Reserved { handle: session, id, kind: hello.path_kind })),
         Err(e) => refuse(io, e).await,
@@ -582,6 +591,109 @@ mod tests {
         drop(initial);
         assert_eq!(handle.path_count(), 0);
         assert_eq!(registry.len(), 1, "the session is still registered");
+    }
+
+    /// One attach of `kind` against a registered session; the client's result and what the
+    /// controlled side reserved.
+    async fn attach_once(
+        registry: &Registry,
+        client: &ClientBind,
+        kind: PathKind,
+    ) -> (Result<PathId, AttachFailure>, Option<Reserved>) {
+        let (mut c, mut s) = pair();
+        let p = client.attach_params("me".into());
+        let (got, reserved) = tokio::join!(
+            async {
+                let r = attach_client(&mut c, &p, kind, STEP_TIMEOUT).await;
+                r
+            },
+            async {
+                let reserved = serve_one(&mut s, registry).await;
+                // The connection's ack stands in for `join`, which the test does not run.
+                if let Some(r) = &reserved {
+                    send(&mut s, &wire::attach_accepted(r.id)).await.unwrap();
+                }
+                reserved
+            }
+        );
+        (got, reserved)
+    }
+
+    fn register_at(
+        registry: &Arc<Registry>,
+        version: u32,
+        initial: PathKind,
+    ) -> (ClientBind, super::super::registry::Registration, hbb_common::tokio::sync::mpsc::UnboundedReceiver<super::super::registry::AttachedPath>) {
+        use crate::session::{auth::AttachLimits, bind::server_accept};
+        let client = ClientBind::start(version, version).unwrap();
+        let bind = wire::multipath(&client.message()).unwrap().bind().clone();
+        let (reg, rx) = registry
+            .register(
+                server_accept(version, version, false, &bind).unwrap(),
+                "me".into(),
+                7,
+                4,
+                initial,
+                AttachLimits::default(),
+            )
+            .unwrap();
+        (client, reg, rx)
+    }
+
+    #[tokio::test]
+    async fn mp2_v1_or_second_relay_is_refused() {
+        let is_refused = |r: &(Result<PathId, AttachFailure>, Option<Reserved>)| {
+            r.0.is_err() && r.1.is_none()
+        };
+        // A v1 session keeps refusing a relay attach, as before.
+        let registry = Registry::new();
+        let (client, _reg, _rx) = register_at(&registry, 1, PathKind::Tcp);
+        let r = attach_once(&registry, &client, PathKind::Relay).await;
+        assert!(is_refused(&r), "{:?}", r.0);
+        let handle = registry.lookup(&client.session_id).unwrap();
+        assert_eq!(handle.path_count(), 1);
+        // A v1 session still takes its direct kinds.
+        let r = attach_once(&registry, &client, PathKind::Udp).await;
+        assert!(r.0.is_ok() && r.1.is_some());
+
+        // A v2 session whose login path is the relay has one already.
+        let registry = Registry::new();
+        let (client, _reg, _rx) = register_at(&registry, 2, PathKind::Relay);
+        let r = attach_once(&registry, &client, PathKind::Relay).await;
+        assert!(is_refused(&r), "{:?}", r.0);
+
+        // A v2 session on a direct login path takes one relay standby, and not a second.
+        let registry = Registry::new();
+        let (client, _reg, _rx) = register_at(&registry, 2, PathKind::Tcp);
+        let handle = registry.lookup(&client.session_id).unwrap();
+        let first = attach_once(&registry, &client, PathKind::Relay).await;
+        assert!(first.0.is_ok() && first.1.is_some(), "{:?}", first.0);
+        assert_eq!(handle.path_count(), 2);
+        let second = attach_once(&registry, &client, PathKind::Relay).await;
+        assert!(is_refused(&second), "{:?}", second.0);
+        assert_eq!(handle.path_count(), 2, "the refused one took no place");
+        assert_eq!(handle.outstanding_challenges(), 0);
+        // Direct kinds are unaffected by the standby.
+        let r = attach_once(&registry, &client, PathKind::Udp).await;
+        assert!(r.0.is_ok());
+        drop(first.1);
+    }
+
+    #[test]
+    fn mp2_the_relay_standby_gate_of_the_client() {
+        // v2, login path direct, none attached yet: the initial connect's relay leg qualifies
+        // (both of its stream names).
+        assert_eq!(late_leg_kind(false, "Relay", true, true), Some(PathKind::Relay));
+        assert_eq!(late_leg_kind(false, "WebSocket", true, true), Some(PathKind::Relay));
+        // v1, a login path that is the relay, or one already attached: no.
+        assert_eq!(late_leg_kind(false, "Relay", false, true), None);
+        assert_eq!(late_leg_kind(false, "Relay", true, false), None);
+        // TURN-carried WebRTC and plain TCP that is not direct are no relay standby.
+        assert_eq!(late_leg_kind(false, "WebRTC", true, true), None);
+        assert_eq!(late_leg_kind(false, "TCP", true, true), None);
+        assert_eq!(late_leg_kind(true, "Relay", true, true), None);
+        // Direct legs are as before, whatever the rest.
+        assert_eq!(late_leg_kind(true, "UDP", false, false), Some(PathKind::Udp));
     }
 
     /// A loopback pair, both ends keyed alike when `secured`.

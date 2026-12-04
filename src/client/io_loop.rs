@@ -63,7 +63,7 @@ use hbb_common::{
     Stream,
 };
 use crate::session::{
-    attach::{attach_client, leg_kind, LegIo, STEP_TIMEOUT},
+    attach::{attach_client, late_leg_kind, leg_kind, LegIo, STEP_TIMEOUT},
     bind::ClientBind,
     legs::LegSet,
     mux::{Role, SessionIo},
@@ -133,6 +133,8 @@ pub struct Remote<T: InvokeUiSession> {
     attaches: tokio::task::JoinSet<()>,
     /// What kind of path the login path is (the mux's initial path).
     primary_kind: PathKind,
+    /// The initial connect's relay leg was offered for attach as the standby (once per round).
+    relay_standby_taken: bool,
     attached_tx: mpsc::UnboundedSender<AttachedLeg>,
     attached_rx: mpsc::UnboundedReceiver<AttachedLeg>,
     /// Mux control frames that came while the session was still a plain stream.
@@ -261,6 +263,7 @@ impl<T: InvokeUiSession> Remote<T> {
             legs: None,
             attaches: Default::default(),
             primary_kind: PathKind::Relay,
+            relay_standby_taken: false,
             attached_tx,
             attached_rx,
             early_control: Default::default(),
@@ -339,6 +342,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 // Nothing of an earlier connection is carried into this one (a `Remote` serves
                 // one, but what is kept for a mux is cleared all the same).
                 self.early_control = Default::default();
+                self.relay_standby_taken = false;
                 self.primary_kind = if direct {
                     leg_kind(direct, stream_type).unwrap_or(PathKind::Tcp)
                 } else {
@@ -3012,7 +3016,12 @@ impl<T: InvokeUiSession> Remote<T> {
     /// Returns whether an attach task was started.
     fn spawn_attach(&mut self, leg: client::Leg) -> bool {
         let ((stream, direct, _pk, kcp, stream_type), _, _) = leg;
-        let Some(kind) = leg_kind(direct, stream_type) else {
+        // From v2 on a session whose login path is direct keeps ONE relay leg of the initial
+        // connect as its warm standby (a retry's stream is always direct, never a relay).
+        let v2 = self.multipath.as_ref().map_or(false, |b| b.version >= crate::session::negotiate::V2);
+        let relay_free = !self.relay_standby_taken
+            && !matches!(self.primary_kind, PathKind::Relay | PathKind::WebSocket);
+        let Some(kind) = late_leg_kind(direct, stream_type, v2, relay_free) else {
             log::info!("[CONN-MP] leg {stream_type} (direct: {direct}) is not attached");
             return false;
         };
@@ -3026,6 +3035,11 @@ impl<T: InvokeUiSession> Remote<T> {
         let Some(bind) = self.multipath.as_ref().filter(|b| b.is_bound()) else {
             return false;
         };
+        if kind == PathKind::Relay {
+            // The one relay candidate, whatever comes of its attach.
+            self.relay_standby_taken = true;
+            log::info!("[CONN-MP] the initial relay leg attaches as the standby");
+        }
         // With the retries (v2) one candidate attaches at a time: the task reports its end.
         let end_tx = self.retry.is_some().then(|| self.attach_end_tx.clone());
         let client_id = self.handler.lc.read().unwrap().login_my_id();
