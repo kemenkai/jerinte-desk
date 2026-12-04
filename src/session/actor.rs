@@ -405,8 +405,6 @@ pub(super) struct SelectView {
     pub arrived_on: PathId,
     /// `None` when the target is not attached, else whether it is still pending.
     pub target_pending: Option<bool>,
-    /// Whether the path to retire (if any) is attached.
-    pub retire_present: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,7 +419,8 @@ pub(super) enum SelectError {
     WrongPath,
     UnknownTarget,
     PendingTarget,
-    /// It retires the target itself, or a path that is not here.
+    /// It retires the target itself. (A path to retire that is not here is fine: it may have
+    /// ended on this side already, and the selection still has to be followed.)
     BadRetire,
 }
 
@@ -445,7 +444,7 @@ pub(super) fn validate_select(v: &SelectView, s: &MpPathSelect) -> Result<(), Se
         Some(true) => return Err(SelectError::PendingTarget),
         Some(false) => {}
     }
-    if s.retire_path != 0 && (s.retire_path == s.target_path || !v.retire_present) {
+    if s.retire_path != 0 && s.retire_path == s.target_path {
         return Err(SelectError::BadRetire);
     }
     Ok(())
@@ -724,14 +723,18 @@ impl Actor {
             last_selection: self.last_selection,
             arrived_on: path,
             target_pending: self.core.path(target).map(|p| p.state == PathState::Pending),
-            retire_present: self.paths.contains_key(&PathId(s.retire_path)),
         };
         match validate_select(&view, s) {
             Ok(()) => {
                 self.last_selection = s.selection_id;
                 log::info!("[CONN-MP] path select {}: target {}, retire {}", s.selection_id, s.target_path, s.retire_path);
                 if s.retire_path != 0 {
-                    self.retire(PathId(s.retire_path), target);
+                    let old = PathId(s.retire_path);
+                    if self.paths.contains_key(&old) {
+                        self.retire(old, target);
+                    } else {
+                        self.follow_retire_of_ended(old, target);
+                    }
                 } else {
                     // Not while a switch of this side's own is in flight: it is applied when
                     // that one is over (`apply_wanted`).
@@ -1074,6 +1077,39 @@ impl Actor {
         }
     }
 
+    /// The controlling side retired `old`, which has ended on this side already (the paths are
+    /// read independently, so its end may have been seen first and the directions have gone to
+    /// whatever was best). Both directions still have to end on `target`: the sending one by the
+    /// usual marker switch, the receiving one re-pointed at once (the peer sends there now, and
+    /// its messages would be held for a marker that never comes).
+    fn follow_retire_of_ended(&mut self, old: PathId, target: PathId) {
+        log::info!("[CONN-MP] retire of path {}, already ended here: following to {}", old.0, target.0);
+        if self.retired.len() == RETIRED_KEPT {
+            self.retired.pop_front();
+        }
+        self.retired.push_back(old);
+        self.want_out = Some(target);
+        self.apply_wanted();
+        let in_dir = self.in_dir();
+        if self.recv.current() == target && self.core.active_path(in_dir) == Some(target) {
+            return;
+        }
+        if self.inbound_fallback_after.is_some() {
+            // What the path that ended had read is still being taken: the fall-back that waits for
+            // it goes to the announced target.
+            self.inbound_fallback_to = Some(target);
+            return;
+        }
+        let _ = self.core.fallback(in_dir, target);
+        for m in self.recv.fall_back(target) {
+            self.deliver(Ok(m));
+        }
+        self.sync_in_progress();
+        self.note_active(target);
+        let kind = self.kind_of(target);
+        self.emit(MuxEvent::FellBack { dir: in_dir, to: target, kind });
+    }
+
     /// Ends `old` now, on purpose: nothing it says later is taken as control, and the directions
     /// it carried go to `target` (named by the peer, or by us, never picked by what happens to be
     /// left), the inbound one once what `old` had read is taken.
@@ -1399,7 +1435,6 @@ mod tests {
             last_selection: 4,
             arrived_on: PathId(2),
             target_pending: Some(false),
-            retire_present: true,
         }
     }
 
@@ -1434,6 +1469,7 @@ mod tests {
         assert_eq!(bad(&|v| v.target_pending = None, select(5, 2, 0)), Err(SelectError::UnknownTarget));
         assert_eq!(bad(&|v| v.target_pending = Some(true), select(5, 2, 0)), Err(SelectError::PendingTarget));
         assert_eq!(bad(&|_| {}, select(5, 2, 2)), Err(SelectError::BadRetire), "retires its own target");
-        assert_eq!(bad(&|v| v.retire_present = false, select(5, 2, 1)), Err(SelectError::BadRetire));
+        // A path to retire that is gone here is fine: the selection is still followed.
+        assert_eq!(validate_select(&view(), &select(5, 2, 7)), Ok(()));
     }
 }

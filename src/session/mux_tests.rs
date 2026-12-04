@@ -1803,3 +1803,30 @@ async fn mp2_directions_that_stayed_apart_are_brought_together() {
     f.run(&mut d, 2_000).await;
     f.assert_whole(&mut d).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn mp2_a_retire_whose_old_path_ended_first_still_converges_on_the_target() {
+    use super::{path::Direction, wire};
+    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+    let mut s = Srv::new(&kinds).await;
+    // The login path (1) ends on this side before the retire frame, which comes on path 3, is
+    // read: both directions fall back to the best path left, path 2 ...
+    s.m.close_path_for_test(PathId(1));
+    s.settle().await;
+    assert_eq!(s.paths(), (2, 2));
+    // ... and then the controlling side's retire of path 1 in favour of path 3 arrives.
+    s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
+    s.settle().await;
+    assert_eq!(s.paths().1, 3, "what the peer sends on path 3 is not held for a marker that never comes");
+    s.inject[2].send(BytesMut::from(&b"x"[..])).unwrap();
+    assert_eq!(recv_n(&mut s.m, 1).await, ["x"]);
+    // The sending direction follows by the usual marker (written on path 2, acked there).
+    assert_eq!(markers_written(&s.logs[1]), 1);
+    s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 1));
+    s.settle().await;
+    assert_eq!(s.paths(), (3, 3));
+    // The id of that retire was taken; a repeat is stale.
+    s.on(3, &wire::path_select(1, PathId(3), Some(PathId(1))));
+    s.settle().await;
+    assert_eq!(s.paths(), (3, 3));
+}
