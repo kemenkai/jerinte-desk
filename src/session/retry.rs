@@ -153,7 +153,12 @@ impl DirectRetry {
             if self.direct_since.is_none() {
                 self.direct_since = Some(now);
             }
-        } else if self.direct_since.take().is_some() {
+        } else if let Some(since) = self.direct_since.take() {
+            // A direct path that carried the session long enough has earned a fresh backoff, and
+            // `poll` (which would reset it) does not run while a direct path is there.
+            if now >= since + self.cfg.stable_after {
+                self.step = 0;
+            }
             // Fell back to the relay: look for a direct path again soon (whatever was due
             // before is long past or made for another situation).
             if !self.in_flight {
@@ -787,5 +792,29 @@ mod tests {
         // The real one counts, a full table included.
         d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true), (2, PathKind::Udp, false)], 0));
         assert_eq!(d.late_leg(Instant::now(), 2), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_backoff_resets_when_a_stable_direct_path_drops() {
+        let mut r = DirectRetry::new(RetryConfig::default());
+        r.bound(Instant::now(), false);
+        // Run the backoff up.
+        for _ in 0..4 {
+            fail_round(&mut r, 0.5).await;
+        }
+        let (_, w) = fail_round(&mut r, 0.5).await;
+        assert_eq!(w, secs(120));
+        // A direct path carries 61 s and then drops, with no `poll` in between (it was gated).
+        r.set_direct(Instant::now(), true);
+        advance(secs(61)).await;
+        r.set_direct(Instant::now(), false);
+        let (_, w) = fail_round(&mut r, 0.5).await;
+        assert_eq!(w, secs(5), "the backoff starts over");
+        // One that dropped early (59 s) does not earn it.
+        r.set_direct(Instant::now(), true);
+        advance(secs(59)).await;
+        r.set_direct(Instant::now(), false);
+        let (_, w) = fail_round(&mut r, 0.5).await;
+        assert_eq!(w, secs(15));
     }
 }
