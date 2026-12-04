@@ -85,6 +85,24 @@ pub(crate) struct DirectLeg<C> {
     pub kind: PathKind,
 }
 
+impl DirectLeg<Stream> {
+    /// As the initial connect's legs are, for `spawn_attach`: a direct stream and its label.
+    pub(crate) fn into_leg(self) -> super::Leg {
+        let label = path_label(self.kind);
+        ((self.conn, true, self.pk, self.kcp, label), (0, String::new()), false)
+    }
+}
+
+/// The stream type `leg_kind` maps back to this path kind.
+fn path_label(kind: PathKind) -> &'static str {
+    match kind {
+        PathKind::Tcp => "TCP",
+        PathKind::Udp => "UDP",
+        PathKind::WebRtc => "WebRTC",
+        PathKind::Relay | PathKind::WebSocket => "",
+    }
+}
+
 /// What the rendezvous server (or the peer through it) answered.
 pub(crate) enum Reply {
     Punch(PunchHoleResponse, Vec<String>),
@@ -1252,5 +1270,13 @@ mod tests {
         run(&net, RetryKind::Sym).await.ok().unwrap();
         assert_eq!(net.calls().iter().filter(|c| *c == "sym_hit").count(), 2);
         assert_eq!(net.sym_notes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn mp2_retry_legs_map_back_to_their_path_kind() {
+        use crate::session::attach::leg_kind;
+        for kind in [PathKind::Udp, PathKind::Tcp, PathKind::WebRtc] {
+            assert_eq!(leg_kind(true, path_label(kind)), Some(kind));
+        }
     }
 }

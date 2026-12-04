@@ -97,6 +97,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 pub use super::lang::*;
 
 mod direct_retry;
+pub(crate) use direct_retry::{DirectLeg as DirectRetryLeg, DirectRetryError};
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]

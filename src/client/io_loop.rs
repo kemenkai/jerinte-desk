@@ -67,6 +67,7 @@ use crate::session::{
     bind::ClientBind,
     legs::LegSet,
     mux::{Role, SessionIo},
+    retry::{Decision, RetryDriver, StopReason},
     path::{PathId, PathKind},
 };
 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
@@ -139,6 +140,43 @@ pub struct Remote<T: InvokeUiSession> {
     /// Where the mux reports a switch or a fall-back.
     mux_events_tx: mpsc::UnboundedSender<crate::session::mux::MuxEvent>,
     mux_events_rx: Option<mpsc::UnboundedReceiver<crate::session::mux::MuxEvent>>,
+    /// Looks for direct paths again while the session runs on a relay (a v2 bind only).
+    retry: Option<RetryDriver<client::Leg>>,
+    /// The attempt in flight, at most one; aborted with the session or when not needed.
+    retry_task: Option<RetryTask>,
+    /// What an attempt needs besides the handler: the session's key, token and connection type.
+    retry_params: Option<(String, String, ConnType)>,
+    /// An attach of the retry pipeline ended: true if it produced a path.
+    attach_end_tx: mpsc::UnboundedSender<bool>,
+    attach_end_rx: mpsc::UnboundedReceiver<bool>,
+}
+
+type RetryResult = Result<
+    Result<client::DirectRetryLeg<Stream>, client::DirectRetryError>,
+    tokio::task::JoinError,
+>;
+
+/// A running attempt; dropping it aborts it (which drops the sockets and offerer it holds).
+struct RetryTask(tokio::task::JoinHandle<Result<client::DirectRetryLeg<Stream>, client::DirectRetryError>>);
+
+impl Drop for RetryTask {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn next_retry_result(task: &mut Option<RetryTask>) -> RetryResult {
+    match task {
+        Some(t) => (&mut t.0).await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn retry_sleep(at: Option<Instant>) {
+    match at {
+        Some(at) => time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// A leg that passed the attach handshake, on its way to the session's mux.
@@ -183,6 +221,7 @@ impl<T: InvokeUiSession> Remote<T> {
     ) -> Self {
         let (attached_tx, attached_rx) = mpsc::unbounded_channel();
         let (mux_events_tx, mux_events_rx) = mpsc::unbounded_channel();
+        let (attach_end_tx, attach_end_rx) = mpsc::unbounded_channel();
         Self {
             handler,
             audio_sender: crate::client::start_audio_thread(),
@@ -227,6 +266,11 @@ impl<T: InvokeUiSession> Remote<T> {
             early_control: Default::default(),
             mux_events_tx,
             mux_events_rx: Some(mux_events_rx),
+            retry: None,
+            retry_task: None,
+            retry_params: None,
+            attach_end_tx,
+            attach_end_rx,
         }
     }
 
@@ -275,6 +319,7 @@ impl<T: InvokeUiSession> Remote<T> {
             ConnType::default()
         };
 
+        self.retry_params = Some((key.to_owned(), token.to_owned(), conn_type));
         let connect_started = std::time::Instant::now();
         // With the local option on (a remote-desktop session only), the legs that do not win
         // the race keep running, for a later attach; see `session::legs`.
@@ -414,8 +459,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         // A leg that lost the race came in; once bound it may attach.
                         leg = next_late_leg(&mut self.legs), if self.multipath.as_ref().is_some_and(|b| b.is_bound()) => {
                             match leg {
-                                Some(leg) => self.spawn_attach(leg),
-                                None => self.legs = None,
+                                Some(leg) => self.attach_late_leg(leg),
+                                None => {
+                                    self.legs = None;
+                                    if let Some(r) = self.retry.as_mut() {
+                                        r.legs_finished(Instant::now());
+                                    }
+                                }
                             }
                         }
                         Some(ev) = mux_events.recv() => {
@@ -426,6 +476,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 log::info!("[CONN-PATH] transport now {name} (direct: {d})");
                             }
                             self.on_mux_event(ev, &mut peer).await;
+                            self.refresh_retry_paths(&peer);
                         }
                         Some(a) = self.attached_rx.recv() => {
                             let init = crate::session::mux::MuxInit {
@@ -439,6 +490,18 @@ impl<T: InvokeUiSession> Remote<T> {
                             if peer.add_path(init, a.id, a.kind, a.io, None) {
                                 log::info!("[CONN-MP] path {} attached", a.id.0);
                             }
+                            self.refresh_retry_paths(&peer);
+                        }
+                        // The next direct attempt is due.
+                        _ = retry_sleep(self.retry.as_ref().and_then(|r| r.deadline())), if self.retry.is_some() => {
+                            self.retry_tick();
+                        }
+                        r = next_retry_result(&mut self.retry_task) => {
+                            self.retry_task = None;
+                            self.on_retry_result(r);
+                        }
+                        Some(ok) = self.attach_end_rx.recv() => {
+                            self.on_attach_end(ok);
                         }
                         res = peer.next() => {
                             if let Some(res) = res {
@@ -505,6 +568,8 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            // A path that died without a switch is seen here at the latest.
+                            self.refresh_retry_paths(&peer);
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -586,6 +651,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // The session is over: no leg may go on.
                 self.cancel_legs("session closed");
+                if let Some(r) = self.retry.as_mut() {
+                    r.stop(StopReason::SessionEnded);
+                }
+                self.retry_task = None;
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
                     s.send(()).ok();
@@ -2940,27 +3009,135 @@ impl<T: InvokeUiSession> Remote<T> {
 
     /// Runs the attach handshake for a leg that finished after the race, in a task of its own so
     /// the session goes on meanwhile. Relays and TURN paths are dropped; a failure closes the leg.
-    fn spawn_attach(&mut self, leg: client::Leg) {
+    /// Returns whether an attach task was started.
+    fn spawn_attach(&mut self, leg: client::Leg) -> bool {
         let ((stream, direct, _pk, kcp, stream_type), _, _) = leg;
         let Some(kind) = leg_kind(direct, stream_type) else {
             log::info!("[CONN-MP] leg {stream_type} (direct: {direct}) is not attached");
-            return;
+            return false;
         };
         let Some(bind) = self.multipath.as_ref().filter(|b| b.is_bound()) else {
-            return;
+            return false;
         };
+        // With the retries (v2) one candidate attaches at a time: the task reports its end.
+        let end_tx = self.retry.is_some().then(|| self.attach_end_tx.clone());
         let client_id = self.handler.lc.read().unwrap().login_my_id();
         let params = bind.attach_params(client_id);
         let tx = self.attached_tx.clone();
         self.attaches.spawn(async move {
             let mut io = LegIo::new(stream, kcp);
-            match attach_client(&mut io, &params, kind, STEP_TIMEOUT).await {
+            let ok = match attach_client(&mut io, &params, kind, STEP_TIMEOUT).await {
                 Ok(id) => {
                     let _ = tx.send(AttachedLeg { id, kind, io });
+                    true
                 }
-                Err(e) => log::info!("[CONN-MP] attach of {stream_type} failed: {e:?}"),
+                Err(e) => {
+                    log::info!("[CONN-MP] attach of {stream_type} failed: {e:?}");
+                    false
+                }
+            };
+            if let Some(end) = end_tx {
+                let _ = end.send(ok);
             }
         });
+        true
+    }
+
+    /// A leg of the initial connect that came in late: attached at once (v1), or in its turn
+    /// with the retries' streams (v2).
+    fn attach_late_leg(&mut self, leg: client::Leg) {
+        match self.retry.as_mut() {
+            Some(r) => match r.late_leg(Instant::now(), leg) {
+                Some(leg) => self.start_attach(leg),
+                None => {}
+            },
+            None => {
+                self.spawn_attach(leg);
+            }
+        }
+    }
+
+    /// Starts the attach of a candidate the pipeline released; one that cannot attach (a relay, a
+    /// TURN path) gives its turn to the next.
+    fn start_attach(&mut self, mut leg: client::Leg) {
+        loop {
+            if self.spawn_attach(leg) {
+                return;
+            }
+            let Some(r) = self.retry.as_mut() else { return };
+            match r.attach_ended(Instant::now(), false, hbb_common::rand::random()) {
+                Some(next) => leg = next,
+                None => return,
+            }
+        }
+    }
+
+    fn on_attach_end(&mut self, ok: bool) {
+        let Some(r) = self.retry.as_mut() else { return };
+        if let Some(next) = r.attach_ended(Instant::now(), ok, hbb_common::rand::random()) {
+            self.start_attach(next);
+        }
+    }
+
+    /// The v2 bind succeeded: from now on a session that is on a relay looks for direct paths.
+    fn start_retries(&mut self) {
+        let primary_direct = !matches!(self.primary_kind, PathKind::Relay | PathKind::WebSocket);
+        let sym = crate::sym_punch::plan::enabled();
+        self.retry = Some(RetryDriver::new(Instant::now(), self.legs.is_some(), primary_direct, sym));
+        log::info!("[CONN-MP] direct retries on (primary direct: {primary_direct})");
+    }
+
+    /// Feeds the session's paths to the retry policy and drops an attempt that is not needed.
+    fn refresh_retry_paths(&mut self, peer: &SessionIo) {
+        let Some(r) = self.retry.as_mut() else { return };
+        if let Some(snap) = peer.paths() {
+            r.paths(Instant::now(), &snap);
+        }
+        if self.retry_task.is_some() && r.attempt_obsolete() {
+            log::info!("[CONN-MP] a direct path is back, the retry attempt is dropped");
+            self.retry_task = None;
+            r.attempt_cancelled(Instant::now());
+        }
+    }
+
+    fn retry_tick(&mut self) {
+        let Some(r) = self.retry.as_mut() else { return };
+        let Decision::Start(kind) = r.poll(Instant::now()) else { return };
+        let Some((key, token, conn_type)) = self.retry_params.clone() else { return };
+        // The initial legs had their time.
+        self.cancel_legs("a direct retry starts");
+        let handler = self.handler.clone();
+        let id = handler.get_id();
+        log::info!("[CONN-MP] direct retry: {kind:?}");
+        self.retry_task = Some(RetryTask(tokio::spawn(async move {
+            Client::start_direct_retry(&id, &key, &token, conn_type, &handler, kind).await
+        })));
+    }
+
+    fn on_retry_result(&mut self, res: RetryResult) {
+        let Some(r) = self.retry.as_mut() else { return };
+        let now = Instant::now();
+        let jitter: f64 = hbb_common::rand::random();
+        match res {
+            Ok(Ok(leg)) => {
+                log::info!("[CONN-MP] direct retry built a {:?} stream", leg.kind);
+                if let Some(leg) = r.attempt_built(now, leg.into_leg(), jitter) {
+                    self.start_attach(leg);
+                }
+            }
+            Ok(Err(e)) => {
+                log::info!("[CONN-MP] direct retry: {e}");
+                let not_allowed = match &e {
+                    client::DirectRetryError::NotAllowed(k) => Some(*k),
+                    _ => None,
+                };
+                r.attempt_failed(now, e.outcome(), not_allowed, jitter);
+            }
+            Err(e) => {
+                log::warn!("[CONN-MP] direct retry task ended: {e}");
+                r.attempt_failed(now, crate::session::retry::Outcome::Failed, None, jitter);
+            }
+        }
     }
 
     /// Stops the legs still running and forgets the ones that finished late.
@@ -2968,6 +3145,9 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Some(mut legs) = self.legs.take() {
             log::info!("[CONN-MP] legs cancelled: {why}");
             legs.cancel();
+        }
+        if let Some(r) = self.retry.as_mut() {
+            r.legs_finished(Instant::now());
         }
     }
 
@@ -2977,7 +3157,12 @@ impl<T: InvokeUiSession> Remote<T> {
             return;
         };
         match bind.on_ack(ack) {
-            Ok(true) => log::info!("[CONN-MP] bound, up to {:?} paths", bind.max_paths),
+            Ok(true) => {
+                log::info!("[CONN-MP] bound, up to {:?} paths", bind.max_paths);
+                if bind.version >= crate::session::negotiate::V2 {
+                    self.start_retries();
+                }
+            }
             Ok(false) => {
                 log::info!("[CONN-MP] bind declined, staying on one path");
                 self.multipath = None;

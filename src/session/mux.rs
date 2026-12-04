@@ -742,6 +742,14 @@ impl base::msg_sink::MsgSink for SessionIo {
 }
 
 impl SessionIo {
+    /// The session's paths now; `None` while it is still a plain stream (one path).
+    pub fn paths(&self) -> Option<PathSnapshot> {
+        match self {
+            SessionIo::Multipath(m) => Some(m.topology().borrow().clone()),
+            SessionIo::Single(_) => None,
+        }
+    }
+
     /// Adds a further path. A `Single` session becomes a `Multipath` one here, over the same
     /// stream, which turns into `INITIAL_PATH` (as `init` says): this is the only way into the mux,
     /// so a session pays for it only when it really gets a second path. `false` when the actor

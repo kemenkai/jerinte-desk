@@ -147,8 +147,11 @@ impl DirectRetry {
                 self.direct_since = Some(now);
             }
         } else if self.direct_since.take().is_some() {
-            // Fell back to the relay: look for a direct path again soon.
-            self.sooner(now + self.cfg.grace);
+            // Fell back to the relay: look for a direct path again soon (whatever was due
+            // before is long past or made for another situation).
+            if !self.in_flight {
+                self.due = Some(now + self.cfg.grace);
+            }
         }
     }
 
@@ -179,9 +182,17 @@ impl DirectRetry {
         self.expire(now);
         let kind = match self.pick() {
             Some(k) => k,
-            None if self.requests.is_empty() => return Decision::Idle, // nothing allowed at all
+            None if self.requests.is_empty() => {
+                // Nothing allowed at all: look again at the slowest pace.
+                self.due = Some(now + self.cfg.backoff[self.cfg.backoff.len() - 1]);
+                return Decision::Idle;
+            }
             // Quota spent: pause until the oldest request leaves the window.
-            None => return Decision::Wait(self.requests[0].0 + self.cfg.quota_window),
+            None => {
+                let at = self.requests[0].0 + self.cfg.quota_window;
+                self.due = Some(at);
+                return Decision::Wait(at);
+            }
         };
         self.requests.push_back((now, kind));
         self.next_kind = kind.index() + 1;
@@ -194,7 +205,8 @@ impl DirectRetry {
     pub fn finished(&mut self, now: Instant, outcome: Outcome, jitter: f64) {
         self.in_flight = false;
         match outcome {
-            Outcome::Success => {}
+            // The caller attaches the stream; if that comes to nothing, look again soon.
+            Outcome::Success => self.due = Some(now + self.cfg.grace),
             Outcome::Cancelled => self.due = Some(now + self.cfg.grace),
             Outcome::Failed => {
                 let base = self.cfg.backoff[self.step.min(self.cfg.backoff.len() - 1)];
@@ -210,6 +222,19 @@ impl DirectRetry {
 
     pub fn stopped(&self) -> Option<StopReason> {
         self.stopped
+    }
+
+    pub fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// When `poll` next has something to say; `None` while an attempt runs, a direct path is
+    /// active, or the retries are over.
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.stopped.is_some() || self.in_flight || self.direct_since.is_some() {
+            return None;
+        }
+        self.due
     }
 
     fn sooner(&mut self, at: Instant) {
@@ -241,6 +266,163 @@ impl DirectRetry {
                         || self.requests.iter().filter(|(_, r)| *r == RetryKind::Sym).count()
                             < self.cfg.quota_sym)
             })
+    }
+}
+
+/// What the client's session loop does with `DirectRetry`: when attempts may start, and the
+/// attach pipeline that the late legs of the initial connect and the retries' streams share.
+/// Pure (no network, no clock of its own): the loop feeds it the session's paths and results.
+///
+/// One candidate attaches at a time, so the initial legs and a retry never fill the 4-path limit
+/// together; the others wait in a short queue.
+pub struct RetryDriver<L> {
+    retry: DirectRetry,
+    /// A direct path is among the session's paths (carrying or not).
+    direct_present: bool,
+    free_slots: usize,
+    /// The attach in progress, and whether it is a retry's stream.
+    attaching: Option<bool>,
+    queue: VecDeque<(L, bool)>,
+}
+
+const QUEUE_MAX: usize = 4;
+
+fn is_direct(kind: super::path::PathKind) -> bool {
+    use super::path::PathKind;
+    !matches!(kind, PathKind::Relay | PathKind::WebSocket)
+}
+
+impl<L> RetryDriver<L> {
+    /// For a session whose v2 bind has just succeeded. `primary_direct`: the login path is a
+    /// direct one (nothing to look for until it is lost).
+    pub fn new(now: Instant, legs_running: bool, primary_direct: bool, sym: bool) -> Self {
+        let mut retry = DirectRetry::new(RetryConfig::default());
+        retry.set_allowed(RetryKind::Sym, sym);
+        retry.bound(now, legs_running);
+        if primary_direct {
+            retry.set_direct(now, true);
+        }
+        Self {
+            retry,
+            direct_present: primary_direct,
+            free_slots: usize::MAX,
+            attaching: None,
+            queue: VecDeque::new(),
+        }
+    }
+
+    pub fn legs_finished(&mut self, now: Instant) {
+        self.retry.legs_finished(now);
+    }
+
+    /// The session's paths as the mux reports them. A direct path that carries traffic keeps the
+    /// retries off (and, after 60 s, resets their backoff); losing it brings them back.
+    pub fn paths(&mut self, now: Instant, snap: &super::mux::PathSnapshot) {
+        self.free_slots = snap.free_slots;
+        self.direct_present = snap.paths.iter().any(|p| is_direct(p.kind));
+        let carrying = snap.paths.iter().any(|p| is_direct(p.kind) && (p.out || p.inbound));
+        self.retry.set_direct(now, carrying);
+    }
+
+    pub fn set_allowed(&mut self, kind: RetryKind, allowed: bool) {
+        self.retry.set_allowed(kind, allowed);
+    }
+
+    /// An attempt is running that is not needed any more: a direct path came back.
+    pub fn attempt_obsolete(&self) -> bool {
+        self.retry.in_flight() && self.direct_present && self.attaching.is_none()
+    }
+
+    fn gated(&self) -> bool {
+        self.attaching.is_some() || self.free_slots == 0 || self.direct_present
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.gated() {
+            return None;
+        }
+        self.retry.deadline()
+    }
+
+    /// Starts the next attempt when it is due.
+    pub fn poll(&mut self, now: Instant) -> Decision {
+        if self.gated() {
+            return match self.retry.stopped() {
+                Some(r) => Decision::Stopped(r),
+                None => Decision::Idle,
+            };
+        }
+        self.retry.poll(now)
+    }
+
+    /// The attempt failed. `not_allowed`: this transport is off at the moment; that is no
+    /// failure of the network (a symmetric punch's gate may open again, the others stay off).
+    pub fn attempt_failed(
+        &mut self,
+        now: Instant,
+        outcome: Outcome,
+        not_allowed: Option<RetryKind>,
+        jitter: f64,
+    ) {
+        match not_allowed {
+            Some(kind) => {
+                if kind != RetryKind::Sym {
+                    self.retry.set_allowed(kind, false);
+                }
+                self.retry.finished(now, Outcome::Cancelled, jitter);
+            }
+            None => self.retry.finished(now, outcome, jitter),
+        }
+    }
+
+    pub fn attempt_cancelled(&mut self, now: Instant) {
+        self.retry.finished(now, Outcome::Cancelled, 0.5);
+    }
+
+    /// The attempt built a stream: it goes to the attach pipeline. Returns it when it can attach
+    /// now.
+    pub fn attempt_built(&mut self, now: Instant, leg: L, jitter: f64) -> Option<L> {
+        self.offer(now, leg, true, jitter)
+    }
+
+    /// A leg of the initial connect that came in late.
+    pub fn late_leg(&mut self, now: Instant, leg: L) -> Option<L> {
+        self.offer(now, leg, false, 0.5)
+    }
+
+    fn offer(&mut self, now: Instant, leg: L, from_retry: bool, jitter: f64) -> Option<L> {
+        if self.free_slots == 0 || (self.attaching.is_some() && self.queue.len() >= QUEUE_MAX) {
+            if from_retry {
+                self.retry.finished(now, Outcome::Failed, jitter);
+            }
+            return None;
+        }
+        if self.attaching.is_some() {
+            self.queue.push_back((leg, from_retry));
+            return None;
+        }
+        self.attaching = Some(from_retry);
+        Some(leg)
+    }
+
+    /// The attach in progress ended (the path is on its way to the mux if `ok`). Returns the next
+    /// candidate to attach.
+    pub fn attach_ended(&mut self, now: Instant, ok: bool, jitter: f64) -> Option<L> {
+        if let Some(true) = self.attaching.take() {
+            let outcome = if ok { Outcome::Success } else { Outcome::Failed };
+            self.retry.finished(now, outcome, jitter);
+        }
+        let (leg, from_retry) = self.queue.pop_front()?;
+        self.attaching = Some(from_retry);
+        Some(leg)
+    }
+
+    pub fn stop(&mut self, reason: StopReason) {
+        self.retry.stop(reason);
+    }
+
+    pub fn stopped(&self) -> Option<StopReason> {
+        self.retry.stopped()
     }
 }
 
@@ -401,5 +583,125 @@ mod tests {
         }
         advance(secs(300)).await;
         assert!(matches!(s.poll(Instant::now()), Decision::Wait(_)));
+    }
+
+    use super::super::{
+        mux::{PathInfo, PathSnapshot},
+        path::{PathId, PathKind},
+    };
+
+    fn snap(paths: &[(u32, PathKind, bool)], free_slots: usize) -> PathSnapshot {
+        PathSnapshot {
+            paths: paths
+                .iter()
+                .map(|&(id, kind, active)| PathInfo { id: PathId(id), kind, out: active, inbound: active })
+                .collect(),
+            free_slots,
+        }
+    }
+
+    /// Advances to the driver's deadline and starts the attempt due there.
+    async fn start(d: &mut RetryDriver<u32>) -> RetryKind {
+        let at = d.deadline().expect("a deadline");
+        advance(at - Instant::now()).await;
+        match d.poll(Instant::now()) {
+            Decision::Start(k) => k,
+            x => panic!("{x:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_relay_only_bound_session_reacquires_direct() {
+        // Bound on the relay with nothing else: no mux, no event, no direct path ever seen. The
+        // first attempt is due after the grace.
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
+        assert_eq!(start(&mut d).await, RetryKind::Udp);
+        // Single flight: nothing else is due while it runs.
+        assert_eq!(d.deadline(), None);
+        // Built: it attaches at once, and when that is done the mux reports a direct path.
+        assert_eq!(d.attempt_built(Instant::now(), 11, 0.5), Some(11));
+        assert!(d.attach_ended(Instant::now(), true, 0.5).is_none());
+        d.paths(
+            Instant::now(),
+            &snap(&[(1, PathKind::Relay, false), (2, PathKind::Udp, true)], 2),
+        );
+        assert_eq!(d.deadline(), None);
+        assert_eq!(d.poll(Instant::now()), Decision::Idle);
+        // The direct path carries for 60 s: the backoff would restart (it had not advanced).
+        advance(secs(61)).await;
+        assert_eq!(d.poll(Instant::now()), Decision::Idle);
+        // It dies and the session is on the relay again: wanted again after the grace, with the
+        // next transport.
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true)], 3));
+        assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
+        assert_eq!(start(&mut d).await, RetryKind::Tcp);
+
+        // A failed attempt backs off; the session that started on a direct path waits for its loss.
+        d.attempt_failed(Instant::now(), Outcome::Failed, None, 0.5);
+        assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, true, false);
+        assert_eq!(d.deadline(), None);
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Tcp, true), (2, PathKind::Relay, false)], 2));
+        assert_eq!(d.deadline(), None);
+        d.paths(Instant::now(), &snap(&[(2, PathKind::Relay, true)], 3));
+        assert!(d.deadline().is_some());
+
+        // Initial legs still running: up to 20 s for them, 5 s once they are done.
+        let mut d = RetryDriver::<u32>::new(Instant::now(), true, false, false);
+        assert_eq!(d.deadline(), Some(Instant::now() + secs(20)));
+        d.legs_finished(Instant::now());
+        assert_eq!(d.deadline(), Some(Instant::now() + secs(5)));
+
+        // A transport that is off is skipped, not a failure; a policy ban ends it.
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        assert_eq!(start(&mut d).await, RetryKind::Udp);
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
+        assert_eq!(start(&mut d).await, RetryKind::Tcp);
+        d.attempt_failed(Instant::now(), Outcome::Forbidden, None, 0.5);
+        assert_eq!(d.poll(Instant::now()), Decision::Stopped(StopReason::PolicyForbidden));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_late_leg_and_retry_do_not_duplicate_candidates() {
+        let mut d = RetryDriver::<u32>::new(Instant::now(), true, false, false);
+        // A late leg of the initial connect attaches; nothing else starts meanwhile, though the
+        // retry is due.
+        assert_eq!(d.late_leg(Instant::now(), 1), Some(1));
+        advance(secs(30)).await;
+        assert_eq!(d.deadline(), None);
+        assert_eq!(d.poll(Instant::now()), Decision::Idle);
+        // It ended without a path: the retry goes on.
+        assert!(d.attach_ended(Instant::now(), false, 0.5).is_none());
+        let Decision::Start(_) = d.poll(Instant::now()) else { panic!() };
+        // The attempt is built while another late leg attaches: it waits its turn.
+        assert_eq!(d.late_leg(Instant::now(), 2), Some(2));
+        assert_eq!(d.attempt_built(Instant::now(), 3, 0.5), None);
+        assert_eq!(d.late_leg(Instant::now(), 4), None);
+        // Strictly one at a time, in arrival order.
+        assert_eq!(d.attach_ended(Instant::now(), true, 0.5), Some(3));
+        assert_eq!(d.attach_ended(Instant::now(), true, 0.5), Some(4));
+        assert_eq!(d.attach_ended(Instant::now(), true, 0.5), None);
+        // The attempt's attach is over (ok): the retry is not in flight any more.
+        assert!(!d.retry.in_flight());
+
+        // The 4-path limit: no room, the stream is dropped and counted as a failure.
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true)], 0));
+        assert_eq!(d.deadline(), None, "no slot, no attempt");
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true)], 1));
+        assert_eq!(start(&mut d).await, RetryKind::Udp);
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true), (2, PathKind::Tcp, false)], 0));
+        assert_eq!(d.attempt_built(Instant::now(), 9, 0.5), None);
+        assert!(!d.retry.in_flight());
+
+        // A direct path that came in by another way while an attempt runs makes it obsolete.
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        start(&mut d).await;
+        assert!(!d.attempt_obsolete());
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true), (2, PathKind::Udp, true)], 2));
+        assert!(d.attempt_obsolete());
+        d.attempt_cancelled(Instant::now());
+        assert!(!d.retry.in_flight());
     }
 }
