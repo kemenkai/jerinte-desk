@@ -231,6 +231,15 @@ impl DirectRetry {
         self.stopped
     }
 
+    /// The attempt `poll` started turned out not to have been tried (`NotAllowed`): its request
+    /// was never sent, so it does not count against the quota. Other ends of an attempt may come
+    /// after the request went out, and are not refunded.
+    pub fn refund(&mut self, kind: RetryKind) {
+        if let Some(i) = self.requests.iter().rposition(|(_, k)| *k == kind) {
+            self.requests.remove(i);
+        }
+    }
+
     pub fn in_flight(&self) -> bool {
         self.in_flight
     }
@@ -374,7 +383,10 @@ impl<L> RetryDriver<L> {
         match not_allowed {
             // Nothing was tried. The transport may be usable again later (the NAT class, the
             // failure memory, an option), so it stays enabled; the attempts only slow down.
-            Some(_) => self.retry.finished(now, Outcome::Failed, jitter),
+            Some(kind) => {
+                self.retry.refund(kind);
+                self.retry.finished(now, Outcome::Failed, jitter)
+            }
             None => self.retry.finished(now, outcome, jitter),
         }
     }
@@ -728,5 +740,33 @@ mod tests {
         assert!(d.attempt_obsolete());
         d.attempt_cancelled(Instant::now());
         assert!(!d.retry.in_flight());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_not_allowed_costs_no_quota() {
+        // A symmetric punch in its cooldown is turned away before anything is sent, again and
+        // again: the sym quota (4) and the total (24) stay whole.
+        let cfg = RetryConfig { backoff: [secs(1); 6], ..Default::default() };
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
+        d.retry.cfg = cfg;
+        for _ in 0..30 {
+            let k = start(&mut d).await;
+            d.attempt_failed(Instant::now(), Outcome::Failed, Some(k), 0.5);
+        }
+        assert!(d.retry.requests.is_empty(), "{:?}", d.retry.requests);
+        // A cancel is not refunded: its request may have gone out.
+        let k = start(&mut d).await;
+        d.attempt_cancelled(Instant::now());
+        assert_eq!(d.retry.requests.len(), 1, "{k:?}");
+        // The other kind's record stays when one kind is refunded.
+        let at = d.deadline().unwrap();
+        advance(at - Instant::now()).await;
+        let k2 = match d.poll(Instant::now()) {
+            Decision::Start(k) => k,
+            x => panic!("{x:?}"),
+        };
+        assert_ne!(k, k2);
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(k2), 0.5);
+        assert_eq!(d.retry.requests.len(), 1);
     }
 }
