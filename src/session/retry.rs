@@ -334,6 +334,12 @@ impl<L> RetryDriver<L> {
     /// The session's paths as the mux reports them. A direct path that carries traffic keeps the
     /// retries off (and, after 60 s, resets their backoff); losing it brings them back.
     pub fn paths(&mut self, now: Instant, snap: &super::mux::PathSnapshot) {
+        // A mux that has just been made reports an empty table with no free slots until its actor
+        // has published the first real one; a live session always has a path. Taking that for the
+        // truth would drop a candidate for want of room.
+        if snap.paths.is_empty() {
+            return;
+        }
         self.free_slots = snap.free_slots;
         self.direct_present = snap.paths.iter().any(|p| is_direct(p.kind));
         let carrying = snap.paths.iter().any(|p| is_direct(p.kind) && (p.out || p.inbound));
@@ -768,5 +774,18 @@ mod tests {
         assert_ne!(k, k2);
         d.attempt_failed(Instant::now(), Outcome::Failed, Some(k2), 0.5);
         assert_eq!(d.retry.requests.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_the_first_empty_snapshot_is_ignored() {
+        let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, false);
+        // `add_path` made the mux; its watch still holds the default value.
+        d.paths(Instant::now(), &PathSnapshot::default());
+        assert_eq!(d.late_leg(Instant::now(), 1), Some(1), "room is not 0");
+        assert!(d.attach_ended(Instant::now(), true, 0.5).is_none());
+        assert!(d.deadline().is_some());
+        // The real one counts, a full table included.
+        d.paths(Instant::now(), &snap(&[(1, PathKind::Relay, true), (2, PathKind::Udp, false)], 0));
+        assert_eq!(d.late_leg(Instant::now(), 2), None);
     }
 }
