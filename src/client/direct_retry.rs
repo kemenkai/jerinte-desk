@@ -959,4 +959,59 @@ mod tests {
         assert_eq!(e.outcome(), Outcome::Failed);
         assert!(net.calls().is_empty());
     }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_tcp_retry_allows_tcp_without_relay_fallback() {
+        // TCP is not the UDP leg: a TCP answer is taken (the UDP leg would refuse it), the
+        // request has no UDP port and no direct-only mark, and the rendezvous socket is gone
+        // before the punch binds its address.
+        let net = FakeNet::new(all(), vec![punch(false, "")]);
+        let leg = run(&net, RetryKind::Tcp).await.ok().unwrap();
+        assert_eq!(leg.kind, PathKind::Tcp);
+        assert_eq!(
+            net.calls(),
+            [
+                "open_rendezvous",
+                "ask",
+                "drop rv",
+                "connect_tcp from 10.0.0.2:40000",
+                "secure"
+            ]
+        );
+        {
+            let reqs = net.requests.lock().unwrap();
+            assert_eq!(reqs[0].udp_port, 0);
+            assert!(reqs[0].webrtc_sdp_offer.is_empty());
+            assert!(reqs[0].unknown_fields().iter().next().is_none());
+        }
+        assert_eq!(*net.rv_encrypted.lock().unwrap(), [false]);
+
+        // A relay answer is refused, the punch failing is a failure: neither asks for a relay.
+        let net = FakeNet::new(all(), vec![Reply::Relay]);
+        assert!(matches!(run(&net, RetryKind::Tcp).await, Err(DirectRetryError::Refused(_))));
+        no_relay(&net.calls());
+        assert!(!net.calls().iter().any(|c| c.starts_with("connect_tcp")));
+        let mut net = FakeNet::new(all(), vec![punch(false, "")]);
+        net.connect_ok = false;
+        let e = run(&net, RetryKind::Tcp).await.err().unwrap();
+        assert_eq!(e.outcome(), Outcome::Failed);
+        no_relay(&net.calls());
+        assert_eq!(net.requests.lock().unwrap().len(), 1);
+
+        // The secure handshake fails (a middlebox answered): the stream is discarded, backoff,
+        // and still no relay.
+        let mut net = FakeNet::new(all(), vec![punch(false, "")]);
+        net.secure_ok = false;
+        let e = run(&net, RetryKind::Tcp).await.err().unwrap();
+        assert_eq!(e.outcome(), Outcome::Failed);
+        assert!(net.calls().contains(&"discard".to_string()));
+        assert!(net.calls().contains(&"drop conn".to_string()));
+        no_relay(&net.calls());
+        assert_eq!(net.requests.lock().unwrap().len(), 1);
+
+        // No answer in time.
+        let mut net = FakeNet::new(all(), vec![]);
+        net.hang_ask = true;
+        assert!(matches!(run(&net, RetryKind::Tcp).await, Err(DirectRetryError::Timeout)));
+    }
 }
