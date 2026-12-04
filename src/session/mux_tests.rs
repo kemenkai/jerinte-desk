@@ -53,6 +53,9 @@ struct Log {
     /// Set when the end is dropped (its path task ended).
     dropped: AtomicBool,
     send_timeouts: Mutex<Vec<u64>>,
+    /// Every write takes this many milliseconds before it goes on (a slow link: what is queued
+    /// behind it, probes included, waits its turn).
+    delay_ms: std::sync::atomic::AtomicU64,
     progress: Mutex<Option<u64>>,
     lingers: AtomicUsize,
 }
@@ -114,6 +117,10 @@ impl PathIo for End {
             if self.log.block_writes.load(Ordering::SeqCst) {
                 self.log.fail.notified().await;
                 return Err(anyhow!("write timed out"));
+            }
+            let delay = self.log.delay_ms.load(Ordering::SeqCst);
+            if delay > 0 {
+                sleep(Duration::from_millis(delay)).await;
             }
             self.log.written.lock().unwrap().push(bytes.clone());
             *self.activity.lock().unwrap() = tokio::time::Instant::now();
@@ -1333,25 +1340,29 @@ async fn busy_video(d: &mut Duo, secs: u64) {
 async fn mp2_standby_has_fresh_samples_under_busy_video() {
     let mut d = duo_v(fast(), 2);
     let (direct_c, _) = add_direct(&d);
-    until_switched(&mut d).await;
-    busy_video(&mut d, 10).await;
-    let relay_c = &d.relay_logs.0;
+    // The direct path earns the session's traffic (samples, sustain); then watch ten seconds.
+    busy_video(&mut d, 15).await;
+    assert_eq!(d.c.active_paths().0, PathId(2), "the session is on the direct path");
+    let relay_c = d.relay_logs.0.clone();
     let seqs = |l: &Log, path: u32| -> Vec<u64> {
         pings_written(l).into_iter().filter(|(p, _)| *p == path).map(|(_, s)| s).collect()
     };
+    let (a0, s0) = (seqs(&direct_c, 2).len(), seqs(&relay_c, 1).len());
+    let (sa0, ss0) = (d.c.probe_samples(PathId(2)), d.c.probe_samples(PathId(1)));
+    busy_video(&mut d, 10).await;
     let active = seqs(&direct_c, 2);
-    let standby = seqs(relay_c, 1);
+    let standby = seqs(&relay_c, 1);
     // Active: about one a second although the path is never quiet; standby: about one per 2 s.
-    assert!(active.len() >= 8, "active probes: {active:?}");
-    assert!(standby.len() >= 4, "standby probes: {standby:?}");
-    assert!(standby.len() <= 6, "standby is not probed like the active path: {standby:?}");
+    assert!(active.len() - a0 >= 8, "active probes: {active:?}");
+    assert!(standby.len() - s0 >= 4, "standby probes: {standby:?}");
+    assert!(standby.len() - s0 <= 6, "standby is not probed like the active path: {standby:?}");
     for s in [&active, &standby] {
         assert!(s.iter().all(|x| *x != 0), "every probe has a seq of its own");
         assert!(s.windows(2).all(|w| w[0] < w[1]), "and they rise: {s:?}");
     }
     // The answers were taken, on both paths.
-    assert!(d.c.probe_samples(PathId(2)) >= 8, "{}", d.c.probe_samples(PathId(2)));
-    assert!(d.c.probe_samples(PathId(1)) >= 4, "{}", d.c.probe_samples(PathId(1)));
+    assert!(d.c.probe_samples(PathId(2)) - sa0 >= 8, "{}", d.c.probe_samples(PathId(2)));
+    assert!(d.c.probe_samples(PathId(1)) - ss0 >= 4, "{}", d.c.probe_samples(PathId(1)));
     // The controlled side does not probe.
     assert!(pings_written(&d.relay_logs.1).iter().all(|(_, s)| *s == 0));
 }
@@ -1369,4 +1380,110 @@ async fn mp2_v1_session_pings_as_before() {
     let standby = pings_written(&d.relay_logs.0);
     assert!(standby.len() <= 1 && standby.iter().all(|(_, s)| *s == 0), "{standby:?}");
     assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+}
+
+fn set_delay(logs: &[&Arc<Log>], ms: u64) {
+    for l in logs {
+        l.delay_ms.store(ms, Ordering::SeqCst);
+    }
+}
+
+/// Numbered messages both ways, one each per 100 ms, everything received kept.
+#[derive(Default)]
+struct Flow {
+    sent: usize,
+    got_c: Vec<String>,
+    got_s: Vec<String>,
+}
+
+impl Flow {
+    async fn run(&mut self, d: &mut Duo, ms: u64) {
+        for _ in 0..ms / 100 {
+            d.c.send_bytes(Bytes::from(format!("c{}", self.sent))).await.unwrap();
+            d.s.send_bytes(Bytes::from(format!("s{}", self.sent))).await.unwrap();
+            self.sent += 1;
+            sleep(Duration::from_millis(100)).await;
+            self.drain(d);
+        }
+    }
+
+    fn drain(&mut self, d: &mut Duo) {
+        use hbb_common::futures::FutureExt;
+        while let Some(Some(Ok(b))) = d.s.next().now_or_never() {
+            self.got_s.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+        while let Some(Some(Ok(b))) = d.c.next().now_or_never() {
+            self.got_c.push(String::from_utf8(b.to_vec()).unwrap());
+        }
+    }
+
+    /// Runs until `done` holds (at most `max_ms`); the time it took.
+    async fn until(&mut self, d: &mut Duo, max_ms: u64, done: impl Fn(&Duo) -> bool) -> u64 {
+        let mut t = 0;
+        while !done(d) {
+            assert!(t < max_ms, "not in {max_ms} ms: paths {:?} / {:?}", d.c.active_paths(), d.s.active_paths());
+            self.run(d, 100).await;
+            t += 100;
+        }
+        t
+    }
+
+    /// Everything sent arrived, once, in order, both ways.
+    async fn assert_whole(mut self, d: &mut Duo) {
+        sleep(Duration::from_secs(3)).await;
+        self.drain(d);
+        let want = |p: &str| (0..self.sent).map(|i| format!("{p}{i}")).collect::<Vec<_>>();
+        assert_eq!(self.got_s, want("c"), "client to server: once, in order");
+        assert_eq!(self.got_c, want("s"), "server to client: once, in order");
+    }
+}
+
+fn out_in(m: &SessionMux) -> (u32, u32) {
+    let (o, i) = m.active_paths();
+    (o.0, i.0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_live_direct_switches_to_better_relay_in_order() {
+    let mut d = duo_v(Timing::default(), 2);
+    let (dc, ds) = add_direct(&d);
+    let mut f = Flow::default();
+    // A fresh direct path does not take the session at once: it has to earn it.
+    f.run(&mut d, 1500).await;
+    assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)));
+    // It does earn it (as good as the relay, and direct): both directions, both ends.
+    f.until(&mut d, 30_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    f.run(&mut d, 20_000).await;
+    assert_eq!(out_in(&d.c), (2, 2), "no flapping on an equal pair");
+    // Now the direct path slows down, its queue growing step by step, bytes still coming.
+    for ms in [30, 60, 80] {
+        set_delay(&[&dc, &ds], ms);
+        f.run(&mut d, 2_000).await;
+    }
+    f.until(&mut d, 40_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+    f.run(&mut d, 3_000).await;
+    f.assert_whole(&mut d).await;
+    assert_eq!(out_in(&d.c), (1, 1), "and it stays on the healthy relay");
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_new_direct_beats_a_slow_relay_and_dwell_prevents_flapping() {
+    let mut d = duo_v(Timing::default(), 2);
+    let (rc, rs) = (d.relay_logs.0.clone(), d.relay_logs.1.clone());
+    set_delay(&[&rc, &rs], 80); // a slow relay
+    let (dc, ds) = add_direct(&d);
+    let mut f = Flow::default();
+    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    // Right after the switch the picture turns round: the direct path is slow, the relay fine.
+    set_delay(&[&rc, &rs], 0);
+    set_delay(&[&dc, &ds], 80);
+    let mut since = 0;
+    while out_in(&d.c).0 == 2 {
+        assert!(since < 60_000, "never went back");
+        f.run(&mut d, 100).await;
+        since += 100;
+    }
+    assert!(since >= 14_000, "the dwell holds the session on the new path for 15 s, not {since} ms");
+    f.until(&mut d, 20_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+    f.assert_whole(&mut d).await;
 }

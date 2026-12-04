@@ -50,7 +50,7 @@ use super::{
         PathSnapshot, Role, Shared, INITIAL_PATH, PATH_PENDING_LIMIT,
     },
     order::{Aborted, Delivery, RecvOrder},
-    quality::ProbeTracker,
+    quality::{Candidate, Decision, PathSelector, ProbeTracker, SelectorConfig},
     path::{Direction, PathId, PathKind, PathState},
     state::{SessionCore, SwitchPlan, DEFAULT_MAX_PATHS},
     wire,
@@ -190,6 +190,12 @@ impl Drop for Entry {
     }
 }
 
+/// A selection this side (the controlling one) made and has not seen finished.
+struct Selection {
+    target: PathId,
+    started: Instant,
+}
+
 /// This side's sending direction mid-switch.
 struct OutSwitch {
     plan: SwitchPlan,
@@ -203,6 +209,11 @@ struct Actor {
     /// Controlling side: the id of the last `path_select` sent. Controlled side: of the last one
     /// taken (the next must be higher).
     last_selection: u64,
+    /// Controlling side, v2: chooses the path to send on from what the probes say.
+    selector: PathSelector,
+    /// Controlling side: a selection in progress (until both directions are on its target, or
+    /// it timed out). While there is one no new selection is made.
+    sel: Option<Selection>,
     /// Epoch of `sent_at_ms` in the probes.
     started: Instant,
     /// The version the session was bound at: v2 behaviour runs only at 2 or more.
@@ -253,6 +264,8 @@ pub(super) async fn run(mut p: Parts) {
         role: p.role,
         started: Instant::now(),
         last_selection: 0,
+        selector: PathSelector::new(SelectorConfig::default()),
+        sel: None,
         version: p.version,
         timing: p.timing,
         core,
@@ -336,6 +349,7 @@ pub(super) async fn run(mut p: Parts) {
         }
         a.sync_active();
         a.sync_topology();
+        a.settle_selection();
         if a.ended {
             break;
         }
@@ -480,7 +494,11 @@ impl Actor {
     }
 
     fn next_deadline(&self) -> Option<Instant> {
-        [Some(self.next_liveness), self.out.as_ref().map(|s| s.deadline)]
+        [
+            Some(self.next_liveness),
+            self.out.as_ref().map(|s| s.deadline),
+            self.sel.as_ref().map(|s| s.started + self.selection_timeout()),
+        ]
             .into_iter()
             .flatten()
             .min()
@@ -667,6 +685,15 @@ impl Actor {
             Ok(()) => {
                 self.last_selection = s.selection_id;
                 log::info!("[CONN-MP] path select {}: target {}, retire {}", s.selection_id, s.target_path, s.retire_path);
+                if s.retire_path == 0 {
+                    // Not while a switch of this side's own is in flight; the controlling side
+                    // asks again when its decision still stands.
+                    if self.out.is_none() && self.core.active_path(self.out_dir()) != Some(target) {
+                        if let Err(e) = self.start_out_switch(target) {
+                            log::warn!("[CONN-MP] select: switch to {} not started: {e:?}", target.0);
+                        }
+                    }
+                }
             }
             Err(e) => log::info!("[CONN-MP] path select {} refused: {e:?}", s.selection_id),
         }
@@ -818,7 +845,9 @@ impl Actor {
     /// Phase 1 rule: when the sending direction is on a relay and a warm direct path exists, go
     /// to it.
     fn maybe_begin_switch(&mut self) {
-        if self.out.is_some() || self.ended {
+        // From version 2 on the controlling side chooses (`maybe_select`); nothing is switched
+        // to just because it is direct.
+        if self.out.is_some() || self.ended || self.version >= super::negotiate::V2 {
             return;
         }
         let out_dir = self.out_dir();
@@ -841,22 +870,78 @@ impl Actor {
         let Some(to) = target else {
             return;
         };
-        match self.core.begin_switch(out_dir, to) {
-            Ok(plan) => {
-                // Behind everything already written to the old path: its queue is in order.
-                self.write_control(
-                    plan.from,
-                    &wire::switch_marker(out_dir, plan.epoch, plan.from, plan.to),
-                );
-                log::info!("[CONN-MP] switching outbound {} -> {}", plan.from.0, plan.to.0);
-                self.out = Some(OutSwitch {
-                    plan,
-                    held: VecDeque::new(),
-                    held_bytes: 0,
-                    deadline: Instant::now() + self.timing.ack_timeout,
-                });
-            }
-            Err(e) => log::warn!("[CONN-MP] switch not started: {e:?}"),
+        if let Err(e) = self.start_out_switch(to) {
+            log::warn!("[CONN-MP] switch not started: {e:?}");
+        }
+    }
+
+    /// Starts moving this side's sending direction to `to`: the marker goes behind everything
+    /// already written to the old path, what the session sends meanwhile is held.
+    fn start_out_switch(&mut self, to: PathId) -> Result<(), super::state::SessionError> {
+        let out_dir = self.out_dir();
+        let plan = self.core.begin_switch(out_dir, to)?;
+        // Behind everything already written to the old path: its queue is in order.
+        self.write_control(plan.from, &wire::switch_marker(out_dir, plan.epoch, plan.from, plan.to));
+        log::info!("[CONN-MP] switching outbound {} -> {}", plan.from.0, plan.to.0);
+        self.out = Some(OutSwitch {
+            plan,
+            held: VecDeque::new(),
+            held_bytes: 0,
+            deadline: Instant::now() + self.timing.ack_timeout,
+        });
+        Ok(())
+    }
+
+    /// How long a selection may take before it is forgotten: the peer's own switch gives up
+    /// after `ack_timeout`.
+    fn selection_timeout(&self) -> Duration {
+        self.timing.ack_timeout + Duration::from_secs(2)
+    }
+
+    /// Controlling side, v2: asks the selector which path to send on; on a switch, moves this
+    /// side's sending direction with the marker and tells the peer, on the target, to do the same.
+    /// Nothing is asked while a selection is in progress.
+    fn maybe_select(&mut self, now: Instant) {
+        if !self.probing() || self.out.is_some() || self.sel.is_some() || self.ended {
+            return;
+        }
+        let cands: Vec<Candidate> = self
+            .paths
+            .iter()
+            .filter(|(id, _)| self.core.path(**id).map_or(false, |p| p.state != PathState::Pending))
+            .map(|(_, e)| Candidate::of(&e.probes, e.kind != PathKind::Relay, now))
+            .collect();
+        let current = self.core.active_path(self.out_dir());
+        if let Decision::Switch(to) = self.selector.decide(now, current, &cands) {
+            self.start_selection(to, now);
+        }
+    }
+
+    fn start_selection(&mut self, to: PathId, now: Instant) {
+        if let Err(e) = self.start_out_switch(to) {
+            log::warn!("[CONN-MP] selection of path {} not started: {e:?}", to.0);
+            return;
+        }
+        self.last_selection += 1;
+        log::info!("[CONN-MP] selection {}: path {}", self.last_selection, to.0);
+        // Written on the target: that is how the peer knows it is reachable.
+        self.write_control(to, &wire::path_select(self.last_selection, to, None));
+        self.sel = Some(Selection { target: to, started: now });
+    }
+
+    /// Ends the selection in progress when both directions are on its target, its target is
+    /// gone, or it has taken too long.
+    fn settle_selection(&mut self) {
+        let Some(sel) = &self.sel else {
+            return;
+        };
+        let on_target = |d| self.core.active_path(d) == Some(sel.target);
+        let done = on_target(self.out_dir()) && on_target(self.in_dir());
+        let gone = !self.paths.contains_key(&sel.target);
+        let late = Instant::now().saturating_duration_since(sel.started) >= self.selection_timeout();
+        if done || gone || late {
+            log::info!("[CONN-MP] selection of path {} over (done {done}, target gone {gone}, late {late})", sel.target.0);
+            self.sel = None;
         }
     }
 
@@ -878,6 +963,7 @@ impl Actor {
         if now >= self.next_liveness {
             self.next_liveness = now + self.timing.tick;
             self.check_liveness(now);
+            self.maybe_select(now);
         }
     }
 

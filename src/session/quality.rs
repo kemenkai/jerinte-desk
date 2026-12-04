@@ -259,7 +259,15 @@ impl PathSelector {
             let need = self.cfg.min_gain_ms.max(cs * self.cfg.min_gain_frac);
             let others: Vec<Candidate> = paths
                 .iter()
-                .filter(|p| p.id != cur.id && p.score.map_or(false, |s| s <= cs - need))
+                .filter(|p| {
+                    p.id != cur.id
+                        && p.score.map_or(false, |s| {
+                            // Clearly better; or, for a direct path against a relay, as good
+                            // (within a tie): else a session that began on the relay never
+                            // leaves it, since a new path is as quick as an idle one.
+                            s <= cs - need || (p.direct && !cur.direct && s <= cs + self.cfg.tie_ms)
+                        })
+                })
                 .copied()
                 .collect();
             self.best(now, &others, true)
@@ -469,14 +477,18 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mp2_selector_needs_a_clear_gain_and_trusted_samples() {
         let mut sel = PathSelector::new(SelectorConfig::default());
-        // Better by 50 ms only (the need is 100): never.
+        // Another relay (no preference for direct) better by 50 ms only (the need is 100): never.
+        let relays = |r: f64, d: f64| {
+            let now = Instant::now();
+            [cand(1, false, r, now), cand(2, false, d, now)]
+        };
         for _ in 0..10 {
-            assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 250.0)), Decision::Stay);
+            assert_eq!(sel.decide(Instant::now(), Some(R), &relays(300.0, 250.0)), Decision::Stay);
             advance(Duration::from_secs(1)).await;
         }
         // 25 % of a big score is the need: 1000 vs 800 is not enough, 1000 vs 700 is.
         for _ in 0..5 {
-            assert_eq!(sel.decide(Instant::now(), Some(R), &two(1000.0, 800.0)), Decision::Stay);
+            assert_eq!(sel.decide(Instant::now(), Some(R), &relays(1000.0, 800.0)), Decision::Stay);
             advance(Duration::from_secs(1)).await;
         }
         let mut fresh = PathSelector::new(SelectorConfig::default());
@@ -504,6 +516,29 @@ mod tests {
         assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 100.0)), Decision::Stay);
         advance(Duration::from_millis(200)).await;
         assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 100.0)), Decision::Switch(D));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_selector_leaves_the_relay_for_a_direct_path_that_is_as_good() {
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        // Tied (the direct one is 10 ms worse, within 20): after the sustain, it goes direct.
+        for i in 0..3 {
+            assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 310.0)), Decision::Stay, "{i}");
+            advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 310.0)), Decision::Switch(D));
+        // 30 ms worse is not a tie.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        for _ in 0..8 {
+            assert_eq!(sel.decide(Instant::now(), Some(R), &two(300.0, 330.0)), Decision::Stay);
+            advance(Duration::from_secs(1)).await;
+        }
+        // The other way round the tie keeps the direct path: a relay must be clearly better.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        for _ in 0..8 {
+            assert_eq!(sel.decide(Instant::now(), Some(D), &two(290.0, 300.0)), Decision::Stay);
+            advance(Duration::from_secs(1)).await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
