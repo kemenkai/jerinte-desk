@@ -1568,3 +1568,138 @@ async fn mp2_trickling_congested_path_cannot_block_takeover() {
         assert!(idx.iter().filter(|i| **i < began).count() > 0);
     }
 }
+
+/// A further path on both ends of a duo.
+fn add_path_pair(d: &Duo, id: u32, kind: PathKind) -> (Arc<Log>, Arc<Log>) {
+    let ((ca, la), (sa, lb)) = pair();
+    assert!(d.c.add_path(PathId(id), kind, ca, None));
+    assert!(d.s.add_path(PathId(id), kind, sa, None));
+    (la, lb)
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_three_paths_use_announced_target() {
+    let mut f = Flow::default();
+    let mut d = duo_v(Timing::default(), 2);
+    // Path 3 is a direct path that is never good enough to be picked (80 ms per message).
+    let (l3c, l3s) = add_path_pair(&d, 3, PathKind::Udp);
+    set_delay(&[&l3c, &l3s], 80);
+    let (l2c, l2s) = add_path_pair(&d, 2, PathKind::Tcp);
+    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    f.run(&mut d, 20_000).await;
+    // Path 2 turns into a trickle. The relay (1) is clearly the best path left, and the
+    // selection names it; the best path "left" by the old rule would be the direct path 3.
+    set_delay(&[&l2c, &l2s], 1500);
+    f.until(&mut d, 20_000, |d| out_in(&d.c) != (2, 2) && out_in(&d.s) != (2, 2)).await;
+    f.run(&mut d, 3_000).await;
+    assert_eq!((out_in(&d.c), out_in(&d.s)), ((1, 1), (1, 1)), "both ends use the announced target");
+    assert_eq!((d.c.path_count(), d.s.path_count()), (2, 2));
+}
+
+/// A controlled side (v2) whose paths are fed by hand: path 1 is the login path (a relay).
+struct Srv {
+    m: SessionMux,
+    ev: mpsc::UnboundedReceiver<MuxEvent>,
+    inject: Vec<mpsc::UnboundedSender<BytesMut>>,
+    logs: Vec<Arc<Log>>,
+    _peers: Vec<End>,
+}
+
+impl Srv {
+    async fn new(kinds: &[PathKind]) -> Srv {
+        let (ev_tx, ev) = mpsc::unbounded_channel();
+        let mut s = Srv { m: closed_mux(), ev, inject: vec![], logs: vec![], _peers: vec![] };
+        for (i, kind) in kinds.iter().enumerate() {
+            let (a, la, inj, b, _lb) = injectable();
+            s.inject.push(inj);
+            s.logs.push(la);
+            s._peers.push(b);
+            if i == 0 {
+                s.m = SessionMux::with_version(Role::Server, *kind, a, ev_tx.clone(), Timing::default(), 2);
+            } else {
+                assert!(s.m.add_path(PathId(i as u32 + 1), *kind, a, None));
+            }
+        }
+        sleep(Duration::from_millis(50)).await;
+        s
+    }
+
+    /// A frame the client wrote on path `id`.
+    fn on(&self, id: u32, m: &Message) {
+        let _ = self.inject[id as usize - 1].send(BytesMut::from(&m.write_to_bytes().unwrap()[..]));
+    }
+
+    async fn settle(&self) {
+        sleep(Duration::from_millis(100)).await;
+    }
+
+    fn paths(&self) -> (u32, u32) {
+        out_in(&self.m)
+    }
+
+    fn data_written(&self, id: u32) -> usize {
+        self.logs[id as usize - 1].written.lock().unwrap().iter().filter(|b| !is_control(b)).count()
+    }
+}
+
+fn closed_mux() -> SessionMux {
+    SessionMux::new(Role::Server, PathKind::Relay, injectable().0, mpsc::unbounded_channel().0)
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_retire_during_marker_and_target_failure() {
+    use super::{path::Direction, wire};
+    let sel = wire::path_select;
+    let marker = |e, from, to| wire::switch_marker(Direction::ClientToServer, e, PathId(from), PathId(to));
+    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+
+    // The marker came before the retire: the inbound direction is on the target already.
+    let mut s = Srv::new(&kinds).await;
+    s.on(1, &marker(1, 1, 2));
+    s.settle().await;
+    assert_eq!(s.paths(), (1, 2), "the marker moved the inbound direction");
+    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+    s.settle().await;
+    assert_eq!(s.paths(), (2, 2));
+    s.on(2, &wire::path_ping(PathId(2), 0, 0)); // keeps path 2 quiet-proof, nothing else
+    s.inject[1].send(BytesMut::from(&b"after"[..])).unwrap();
+    assert_eq!(recv_n(&mut s.m, 1).await, ["after"]);
+    assert_eq!(s.m.path_count(), 2, "the old path is gone, the other two stay");
+
+    // The marker comes after the retire (its path is cut by then: it is lost, not obeyed).
+    let mut s = Srv::new(&kinds).await;
+    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+    s.on(1, &marker(1, 1, 3)); // names path 3, not the announced target
+    s.settle().await;
+    assert_eq!(s.paths(), (2, 2), "the announced target, whatever the old path says later");
+    // The retired id is not taken again, and a repeated retire changes nothing.
+    let (x, _, _inj, _peer, _) = injectable();
+    assert!(s.m.add_path(PathId(1), PathKind::Relay, x, None));
+    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+    s.on(2, &sel(0, PathId(2), Some(PathId(3))));
+    s.settle().await;
+    assert_eq!((s.paths(), s.m.path_count()), ((2, 2), 2));
+
+    // The target dies right after: the directions go on to a path that is left.
+    let mut s = Srv::new(&kinds).await;
+    s.on(2, &sel(1, PathId(2), Some(PathId(1))));
+    s.settle().await;
+    assert_eq!(s.paths(), (2, 2));
+    s.m.close_path_for_test(PathId(2));
+    s.settle().await;
+    assert_eq!(s.paths(), (3, 3));
+    s.m.send_bytes(Bytes::from("z")).await.unwrap();
+    s.settle().await;
+    assert_eq!((s.data_written(3), s.data_written(1)), (1, 0));
+    let mut fell = 0;
+    while let Ok(e) = s.ev.try_recv() {
+        fell += matches!(e, MuxEvent::FellBack { to: PathId(3), .. }) as usize;
+    }
+    assert_eq!(fell, 2, "both directions fell back to 3 in the end");
+
+    // Several paths, the retire names the third: not the lowest direct one.
+    let s = Srv::new(&kinds).await;
+    s.on(3, &sel(1, PathId(3), Some(PathId(1))));
+    s.settle().await;
+    assert_eq!(s.paths(), (3, 3), "the announced target, not best_remaining() (path 2)");
+}
