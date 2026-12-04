@@ -894,7 +894,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   Text(translate('Enable WebRTC P2P connection')),
                   if (isOptionFixed(kOptionEnableWebrtc))
                     Text(
-                      translate('Custom'),
+                      translate('option-set-by-org-tip'),
                       style: Theme.of(context).textTheme.bodySmall,
                     ),
                 ],
