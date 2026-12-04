@@ -1178,6 +1178,19 @@ fn the_early_control_buffer_is_bounded_and_says_so() {
     assert_eq!(b.offer(&marker(1)), Offered::Kept, "and it has room again");
 }
 
+#[test]
+fn mp2_early_path_select_is_kept_for_v2_sessions_only() {
+    let frame = super::wire::path_select(1, PathId(1), None).write_to_bytes().unwrap();
+    assert_eq!(EarlyControl::default().offer(&frame), Offered::NotControl, "v1 does not know it");
+    assert_eq!(EarlyControl::default().offer_v(&frame, 1), Offered::NotControl);
+    let mut b = EarlyControl::default();
+    assert_eq!(b.offer_v(&frame, 2), Offered::Kept);
+    // The same caps as for any other early frame.
+    for _ in 0..15 {
+        assert_eq!(b.offer_v(&frame, 2), Offered::Kept);
+    }
+    assert_eq!(b.offer_v(&frame, 2), Offered::Dropped);
+}
 
 // ---- multipath phase 2 ----
 

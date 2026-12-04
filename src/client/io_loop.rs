@@ -2884,7 +2884,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         _ => None,
                     }) {
                         self.on_bind_ack(ack);
-                    } else if self.early_control.offer(data) == crate::session::mux::Offered::Kept {
+                    } else if self.early_control.offer_v(data, self.multipath.as_ref().map_or(1, |b| b.version)) == crate::session::mux::Offered::Kept {
                         // A switch of the peer's began before this side has the second path
                         // (or a mux): kept for the mux to take first.
                         log::info!("[CONN-MP] control frame before the mux, kept");

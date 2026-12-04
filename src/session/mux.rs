@@ -415,7 +415,14 @@ pub enum Offered {
 
 impl EarlyControl {
     /// Keeps `data` if it is a mux control frame other than a bind ack and there is room.
+    /// For a session bound at version 1.
     pub fn offer(&mut self, data: &[u8]) -> Offered {
+        self.offer_v(data, 1)
+    }
+
+    /// As `offer`, for a session bound at `version`: a frame of a later version than that is not
+    /// taken (it is a peer breaking the agreement).
+    pub fn offer_v(&mut self, data: &[u8], version: u32) -> Offered {
         if !actor::is_control(data) {
             return Offered::NotControl;
         }
@@ -423,10 +430,11 @@ impl EarlyControl {
             return Offered::NotControl;
         };
         use base::message_proto::multipath_message::Union;
-        let wanted = matches!(
-            super::wire::multipath(&msg).and_then(|m| m.union.as_ref()),
-            Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_))
-        );
+        let wanted = match super::wire::multipath(&msg).and_then(|m| m.union.as_ref()) {
+            Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_)) => true,
+            Some(Union::PathSelect(_)) => version >= super::negotiate::V2,
+            _ => false,
+        };
         if !wanted {
             return Offered::NotControl;
         }

@@ -3401,13 +3401,16 @@ impl Connection {
         let Some(Union::Bind(b)) = mp.union else {
             // A mux control frame while the session is a plain stream: the peer has its second
             // path before this side has (`EarlyControl`). Anything else is not for a login connection.
-            if matches!(mp.union, Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_))) {
+            if matches!(
+                mp.union,
+                Some(Union::SwitchMarker(_) | Union::SwitchMarkerAck(_) | Union::PathEvent(_) | Union::PathSelect(_))
+            ) {
                 let mut m = base::message_proto::MultipathMessage::new();
                 m.union = mp.union;
                 let mut msg = Message::new();
                 msg.set_multipath(m);
                 if let Ok(bytes) = msg.write_to_bytes() {
-                    if self.early_control.offer(&bytes) == crate::session::mux::Offered::Kept {
+                    if self.early_control.offer_v(&bytes, self.multipath.as_ref().map_or(1, |r| r.handle().version())) == crate::session::mux::Offered::Kept {
                         log::info!("#{} [CONN-MP] control frame before the mux, kept", self.inner.id());
                     }
                 }

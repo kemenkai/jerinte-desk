@@ -32,7 +32,7 @@ use std::{
     time::Duration,
 };
 
-use base::message_proto::{multipath_message::Union, Message, MpSwitchMarker};
+use base::message_proto::{multipath_message::Union, Message, MpPathSelect, MpSwitchMarker};
 use hbb_common::{
     bytes::{Bytes, BytesMut},
     log,
@@ -200,6 +200,9 @@ struct OutSwitch {
 
 struct Actor {
     role: Role,
+    /// Controlling side: the id of the last `path_select` sent. Controlled side: of the last one
+    /// taken (the next must be higher).
+    last_selection: u64,
     /// Epoch of `sent_at_ms` in the probes.
     started: Instant,
     /// The version the session was bound at: v2 behaviour runs only at 2 or more.
@@ -249,6 +252,7 @@ pub(super) async fn run(mut p: Parts) {
     let mut a = Actor {
         role: p.role,
         started: Instant::now(),
+        last_selection: 0,
         version: p.version,
         timing: p.timing,
         core,
@@ -342,6 +346,61 @@ pub(super) async fn run(mut p: Parts) {
             break;
         }
     }
+}
+
+/// What the controlled side knows when a `path_select` arrives.
+pub(super) struct SelectView {
+    pub version: u32,
+    pub role: Role,
+    pub last_selection: u64,
+    /// The path the frame came on.
+    pub arrived_on: PathId,
+    /// `None` when the target is not attached, else whether it is still pending.
+    pub target_pending: Option<bool>,
+    /// Whether the path to retire (if any) is attached.
+    pub retire_present: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SelectError {
+    /// The session is not bound at version 2.
+    NotV2,
+    /// Only the controlled side takes a selection.
+    WrongRole,
+    /// Not higher than the last one taken (a replay or a reordering).
+    Stale,
+    /// Not written on the path it names as the target.
+    WrongPath,
+    UnknownTarget,
+    PendingTarget,
+    /// It retires the target itself, or a path that is not here.
+    BadRetire,
+}
+
+/// Whether a `path_select` may be acted on. Pure, so every refusal can be tested alone.
+pub(super) fn validate_select(v: &SelectView, s: &MpPathSelect) -> Result<(), SelectError> {
+    if v.version < super::negotiate::V2 {
+        return Err(SelectError::NotV2);
+    }
+    if v.role != Role::Server {
+        return Err(SelectError::WrongRole);
+    }
+    if s.selection_id <= v.last_selection {
+        return Err(SelectError::Stale);
+    }
+    let target = PathId(s.target_path);
+    if v.arrived_on != target {
+        return Err(SelectError::WrongPath);
+    }
+    match v.target_pending {
+        None => return Err(SelectError::UnknownTarget),
+        Some(true) => return Err(SelectError::PendingTarget),
+        Some(false) => {}
+    }
+    if s.retire_path != 0 && (s.retire_path == s.target_path || !v.retire_present) {
+        return Err(SelectError::BadRetire);
+    }
+    Ok(())
 }
 
 pub(super) fn is_control(data: &[u8]) -> bool {
@@ -577,6 +636,7 @@ impl Actor {
             }
             Some(Union::PathEvent(ev)) => self.on_path_event(path, ev),
             // Any frame is the path alive (the task noted it); a ping is answered on its path.
+            Some(Union::PathSelect(s)) => self.on_path_select(path, s),
             Some(Union::PathPing(p)) => self.write_control(path, &wire::path_pong(p)),
             Some(Union::PathPong(p)) => {
                 if self.probing() {
@@ -589,6 +649,26 @@ impl Actor {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The controlling side chose a path (protocol v2). Taken only if it checks out.
+    fn on_path_select(&mut self, path: PathId, s: &MpPathSelect) {
+        let target = PathId(s.target_path);
+        let view = SelectView {
+            version: self.version,
+            role: self.role,
+            last_selection: self.last_selection,
+            arrived_on: path,
+            target_pending: self.core.path(target).map(|p| p.state == PathState::Pending),
+            retire_present: self.paths.contains_key(&PathId(s.retire_path)),
+        };
+        match validate_select(&view, s) {
+            Ok(()) => {
+                self.last_selection = s.selection_id;
+                log::info!("[CONN-MP] path select {}: target {}, retire {}", s.selection_id, s.target_path, s.retire_path);
+            }
+            Err(e) => log::info!("[CONN-MP] path select {} refused: {e:?}", s.selection_id),
         }
     }
 
@@ -1042,5 +1122,55 @@ impl Actor {
             _ => {}
         }
         self.ended = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view() -> SelectView {
+        SelectView {
+            version: 2,
+            role: Role::Server,
+            last_selection: 4,
+            arrived_on: PathId(2),
+            target_pending: Some(false),
+            retire_present: true,
+        }
+    }
+
+    fn select(id: u64, target: u32, retire: u32) -> MpPathSelect {
+        let m = wire::path_select(id, PathId(target), (retire != 0).then_some(PathId(retire)));
+        wire::multipath(&m).unwrap().path_select().clone()
+    }
+
+    #[test]
+    fn mp2_path_select_roundtrip_and_validation() {
+        // On the wire: the frame is a control frame, and what was put in comes out.
+        let m = wire::path_select(9, PathId(2), Some(PathId(1)));
+        let bytes = m.write_to_bytes().unwrap();
+        assert!(is_control(&bytes));
+        let back = Message::parse_from_bytes(&bytes).unwrap();
+        let s = wire::multipath(&back).unwrap().path_select().clone();
+        assert_eq!((s.selection_id, s.target_path, s.retire_path), (9, 2, 1));
+        assert_eq!(wire::multipath(&wire::path_select(1, PathId(2), None)).unwrap().path_select().retire_path, 0);
+
+        assert_eq!(validate_select(&view(), &select(5, 2, 0)), Ok(()));
+        assert_eq!(validate_select(&view(), &select(5, 2, 1)), Ok(()));
+        let bad = |f: &dyn Fn(&mut SelectView), s: MpPathSelect| {
+            let mut v = view();
+            f(&mut v);
+            validate_select(&v, &s)
+        };
+        assert_eq!(bad(&|v| v.version = 1, select(5, 2, 0)), Err(SelectError::NotV2));
+        assert_eq!(bad(&|v| v.role = Role::Client, select(5, 2, 0)), Err(SelectError::WrongRole));
+        assert_eq!(bad(&|_| {}, select(4, 2, 0)), Err(SelectError::Stale), "not higher");
+        assert_eq!(bad(&|_| {}, select(3, 2, 0)), Err(SelectError::Stale), "older");
+        assert_eq!(bad(&|v| v.arrived_on = PathId(1), select(5, 2, 0)), Err(SelectError::WrongPath));
+        assert_eq!(bad(&|v| v.target_pending = None, select(5, 2, 0)), Err(SelectError::UnknownTarget));
+        assert_eq!(bad(&|v| v.target_pending = Some(true), select(5, 2, 0)), Err(SelectError::PendingTarget));
+        assert_eq!(bad(&|_| {}, select(5, 2, 2)), Err(SelectError::BadRetire), "retires its own target");
+        assert_eq!(bad(&|v| v.retire_present = false, select(5, 2, 1)), Err(SelectError::BadRetire));
     }
 }

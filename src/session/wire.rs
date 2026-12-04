@@ -183,6 +183,18 @@ pub fn path_pong(ping: &MpPathPing) -> Message {
     })
 }
 
+/// v2: asks the peer to move its sending direction to `target` (and, when `retire` is not 0, to
+/// close that path and fall back to `target`). Written on `target`.
+pub fn path_select(selection_id: u64, target: PathId, retire: Option<PathId>) -> Message {
+    wrap(|m| {
+        let mut b = MpPathSelect::new();
+        b.selection_id = selection_id;
+        b.target_path = target.0;
+        b.retire_path = retire.map_or(0, |p| p.0);
+        m.set_path_select(b);
+    })
+}
+
 pub fn path_event(path: PathId, kind: mp_path_event::Kind, reason: &str) -> Message {
     wrap(|m| {
         let mut b = MpPathEvent::new();

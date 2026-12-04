@@ -1127,7 +1127,8 @@ message Message {
 message MultipathMessage {
   // Field numbers of the oneof (the wrapper itself is `Message` tag 100):
   //  1 bind, 2 bind_ack, 3 attach_init, 4 attach_challenge, 5 attach_hello, 6 attach_ack,
-  //  7 switch_marker, 8 switch_marker_ack, 9 path_ping, 10 path_pong, 11 path_event.
+  //  7 switch_marker, 8 switch_marker_ack, 9 path_ping, 10 path_pong, 11 path_event,
+  //  12 path_select (protocol v2).
   oneof union {
     MpBind bind = 1;
     MpBindAck bind_ack = 2;
@@ -1140,6 +1141,7 @@ message MultipathMessage {
     MpPathPing path_ping = 9;
     MpPathPong path_pong = 10;
     MpPathEvent path_event = 11;
+    MpPathSelect path_select = 12;
   }
 }
 
@@ -1246,6 +1248,16 @@ message MpPathPong {
   uint32 path_id = 1;
   uint64 seq = 2;
   uint64 sent_at_ms = 3;
+}
+
+// Protocol v2, controlling side to controlled side: both directions go to `target_path`, which
+// the frame is written on. With `retire_path` set, that path is closed on both sides at once
+// and what it carried falls back to `target_path` (a lossy hand-over for a path that is
+// congested beyond use; 0 for the normal, marker-ordered selection).
+message MpPathSelect {
+  uint64 selection_id = 1; // rises with every selection of a session
+  uint32 target_path = 2;
+  uint32 retire_path = 3;
 }
 
 message MpPathEvent {
