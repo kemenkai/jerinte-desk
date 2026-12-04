@@ -105,6 +105,8 @@ pub struct DirectRetry {
     cfg: RetryConfig,
     allowed: [bool; 4],
     next_kind: usize,
+    /// Kinds that turned out `NotAllowed` in the slot being run: skipped until it ends.
+    skipped: [bool; 4],
     step: usize,
     due: Option<Instant>,
     in_flight: bool,
@@ -120,6 +122,7 @@ impl DirectRetry {
             // Sym is enabled by its own wiring.
             allowed: [true, false, false, false],
             next_kind: 0,
+            skipped: [false; 4],
             step: 0,
             due: None,
             in_flight: false,
@@ -216,6 +219,7 @@ impl DirectRetry {
     /// The attempt `poll` started ended. `jitter` is uniform in [0, 1).
     pub fn finished(&mut self, now: Instant, outcome: Outcome, jitter: f64) {
         self.in_flight = false;
+        self.skipped = [false; 4];
         match outcome {
             // The caller attaches the stream; if that comes to nothing, look again soon.
             Outcome::Success => self.due = Some(now + self.cfg.grace),
@@ -234,6 +238,21 @@ impl DirectRetry {
 
     pub fn stopped(&self) -> Option<StopReason> {
         self.stopped
+    }
+
+    /// The attempt `poll` started was turned away before anything was sent (`NotAllowed`): the
+    /// request is refunded and the next scheduled kind starts in the same slot, at once and with
+    /// no backoff step. Once every kind that could still run has been turned away in this slot,
+    /// the slot ends as a failure (the normal backoff), so this never spins.
+    pub fn not_allowed(&mut self, now: Instant, kind: RetryKind, jitter: f64) {
+        self.refund(kind);
+        self.skipped[kind.index()] = true;
+        if self.pick().is_some() {
+            self.in_flight = false;
+            self.due = Some(now);
+        } else {
+            self.finished(now, Outcome::Failed, jitter);
+        }
     }
 
     /// The attempt `poll` started turned out not to have been tried (`NotAllowed`): its request
@@ -283,6 +302,7 @@ impl DirectRetry {
             .map(|i| KINDS[(self.next_kind + i) % KINDS.len()])
             .find(|k| {
                 self.allowed[k.index()]
+                    && !self.skipped[k.index()]
                     && (*k != RetryKind::Sym
                         || self.requests.iter().filter(|(_, r)| *r == RetryKind::Sym).count()
                             < self.cfg.quota_sym)
@@ -393,11 +413,9 @@ impl<L> RetryDriver<L> {
     ) {
         match not_allowed {
             // Nothing was tried. The transport may be usable again later (the NAT class, the
-            // failure memory, an option), so it stays enabled; the attempts only slow down.
-            Some(kind) => {
-                self.retry.refund(kind);
-                self.retry.finished(now, Outcome::Failed, jitter)
-            }
+            // failure memory, an option), so it stays enabled; the slot goes on to the next
+            // scheduled kind at once, and only when none is left does it back off.
+            Some(kind) => self.retry.not_allowed(now, kind, jitter),
             None => self.retry.finished(now, outcome, jitter),
         }
     }
@@ -779,6 +797,76 @@ mod tests {
         assert_ne!(k, k2);
         d.attempt_failed(Instant::now(), Outcome::Failed, Some(k2), 0.5);
         assert_eq!(d.retry.requests.len(), 1);
+    }
+
+    /// Starts at the driver's deadline, at the current instant or after waiting for it.
+    async fn start_any(d: &mut RetryDriver<u32>) -> RetryKind {
+        if let Some(at) = d.deadline() {
+            advance(at.saturating_duration_since(Instant::now())).await;
+        }
+        match d.poll(Instant::now()) {
+            Decision::Start(k) => k,
+            x => panic!("{x:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_not_allowed_kind_does_not_waste_the_slot() {
+        // UDP is never allowed (a symmetric NAT); Sym is. Every backoff slot ends in a Sym
+        // attempt: the turned-away UDP turn moves on to it at the same instant.
+        let t0 = Instant::now();
+        let mut d = RetryDriver::<u32>::new(t0, false, false, true);
+        let mut sym_at = vec![];
+        // (The Sym quota is 4 per hour.)
+        for _ in 0..4 {
+            let mut k = start_any(&mut d).await;
+            let slot_at = Instant::now();
+            let mut turned_away = 0;
+            while k == RetryKind::Udp {
+                turned_away += 1;
+                assert!(turned_away <= 1, "UDP comes round once per slot");
+                d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
+                k = start_any(&mut d).await;
+                assert_eq!(Instant::now(), slot_at, "no wait between the kinds of one slot");
+            }
+            assert_eq!(k, RetryKind::Sym);
+            sym_at.push(Instant::now() - t0);
+            d.attempt_failed(Instant::now(), Outcome::Failed, None, 0.5);
+        }
+        // Grace, then the backoff table: a Sym attempt at every slot, not at every second one.
+        let gaps: Vec<u64> = sym_at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(sym_at[0], secs(5));
+        assert_eq!(gaps, vec![5, 15, 30]);
+        // Nothing was sent for the turned-away turns: the quota holds the Sym attempts only.
+        assert_eq!(d.retry.requests.len(), 4);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_all_kinds_not_allowed_falls_back_to_backoff() {
+        let t0 = Instant::now();
+        let mut d = RetryDriver::<u32>::new(t0, false, false, true);
+        let mut slots = vec![];
+        for _ in 0..5 {
+            let at = d.deadline().expect("a deadline");
+            advance(at - Instant::now()).await;
+            slots.push(Instant::now() - t0);
+            // One pass: each scheduled kind once, at the same instant, then the backoff wait.
+            let mut tried = vec![];
+            while let Decision::Start(k) = d.poll(Instant::now()) {
+                assert!(tried.len() < 2, "a tight loop: {tried:?}");
+                tried.push(k);
+                d.attempt_failed(Instant::now(), Outcome::Failed, Some(k), 0.5);
+            }
+            assert_eq!(tried.len(), 2, "{tried:?}");
+            assert!(tried.contains(&RetryKind::Udp) && tried.contains(&RetryKind::Sym));
+            assert!(d.deadline().unwrap() > Instant::now(), "backs off");
+            assert!(matches!(d.poll(Instant::now()), Decision::Wait(_)));
+        }
+        let gaps: Vec<u64> = slots.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+        assert_eq!(slots[0], secs(5));
+        assert_eq!(gaps, vec![5, 15, 30, 60], "the normal backoff steps");
+        // Nothing counted against the quota.
+        assert!(d.retry.requests.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
