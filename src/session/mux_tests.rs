@@ -1751,3 +1751,55 @@ async fn mp2_a_selection_ends_when_a_path_dies_under_it() {
     f.run(&mut d, 300).await;
     assert!(!d.c.selecting(), "a selection about a path that is gone is dropped");
 }
+
+#[tokio::test(start_paused = true)]
+async fn mp2_a_select_during_the_servers_own_switch_is_applied_afterwards() {
+    use super::{path::Direction, wire};
+    let kinds = [PathKind::Relay, PathKind::Tcp, PathKind::Udp];
+    let s = Srv::new(&kinds).await;
+    s.on(2, &wire::path_select(1, PathId(2), None));
+    s.settle().await;
+    assert_eq!(markers_written(&s.logs[0]), 1, "the first select starts a switch 1 -> 2");
+    // Another select, for path 3, while that switch waits for its ack.
+    s.on(3, &wire::path_select(2, PathId(3), None));
+    s.settle().await;
+    assert_eq!(markers_written(&s.logs[1]), 0, "not started yet");
+    s.on(1, &wire::switch_marker_ack(Direction::ServerToClient, 1));
+    s.settle().await;
+    assert_eq!(s.paths().0, 2);
+    assert_eq!(markers_written(&s.logs[1]), 1, "the remembered select is applied once the switch is over");
+    s.on(2, &wire::switch_marker_ack(Direction::ServerToClient, 2));
+    s.settle().await;
+    assert_eq!(s.paths().0, 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_directions_that_stayed_apart_are_brought_together() {
+    let mut f = Flow::default();
+    let mut d = duo_v(Timing::default(), 2);
+    let (dc, ds) = add_direct(&d);
+    f.until(&mut d, 40_000, |d| out_in(&d.c) == (2, 2) && out_in(&d.s) == (2, 2)).await;
+    f.run(&mut d, 20_000).await;
+    // The server's markers do not reach the client on the direct path, which then slows down:
+    // the client's switch to the relay goes through, the server's never gets its ack.
+    dc.swallow_markers.store(true, Ordering::SeqCst);
+    for ms in [20, 40, 60] {
+        set_delay(&[&dc, &ds], ms);
+        f.run(&mut d, 2_000).await;
+    }
+    let mut waited = 0;
+    while markers_written(&dc) == 0 {
+        assert!(waited < 40_000, "no selection began");
+        f.run(&mut d, 100).await;
+        waited += 100;
+    }
+    // The direct path is only slow for as long as it takes to be given up on, not congested.
+    set_delay(&[&dc, &ds], 0);
+    f.run(&mut d, 16_000).await;
+    assert_eq!(out_in(&d.c), (1, 2), "the client sends on the relay but still receives on the direct path");
+    // The loss ends; the client asks again and both directions come together on the relay.
+    dc.swallow_markers.store(false, Ordering::SeqCst);
+    f.until(&mut d, 60_000, |d| out_in(&d.c) == (1, 1) && out_in(&d.s) == (1, 1)).await;
+    f.run(&mut d, 2_000).await;
+    f.assert_whole(&mut d).await;
+}

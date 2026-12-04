@@ -83,6 +83,9 @@ pub const PROBE_STANDBY: Duration = Duration::from_secs(2);
 pub const RETIRE_AFTER: Duration = Duration::from_secs(2);
 /// How many retired path ids are remembered (ids are never reused, so a few are enough).
 const RETIRED_KEPT: usize = 16;
+/// Protocol v2: how often the controlling side asks the peer to follow when its two directions
+/// are on different paths.
+const RECONCILE_EVERY: Duration = Duration::from_secs(3);
 /// Most messages held while a switch is in flight (either way).
 const HOLD_CAP: usize = 1024;
 /// Most markers kept for a path the peer named before this side has it.
@@ -223,6 +226,12 @@ struct Actor {
     /// Controlling side: a selection in progress (until both directions are on its target, or
     /// it timed out). While there is one no new selection is made.
     sel: Option<Selection>,
+    /// Controlled side, v2: the path the controlling side last asked this side's sending direction
+    /// to go to, kept while a switch of this side's own is in flight and applied when it is over.
+    want_out: Option<PathId>,
+    /// Controlling side, v2: when the directions were last found on different paths and a
+    /// selection was sent to bring them together.
+    last_reconcile: Option<Instant>,
     /// Paths ended on purpose by a retire (v2): nothing they say afterwards is taken as control,
     /// so a late frame cannot bring one back.
     retired: VecDeque<PathId>,
@@ -284,6 +293,8 @@ pub(super) async fn run(mut p: Parts) {
         last_selection: 0,
         selector: PathSelector::new(SelectorConfig::default()),
         sel: None,
+        want_out: None,
+        last_reconcile: None,
         retired: VecDeque::new(),
         forced_target: None,
         inbound_fallback_to: None,
@@ -722,16 +733,31 @@ impl Actor {
                 if s.retire_path != 0 {
                     self.retire(PathId(s.retire_path), target);
                 } else {
-                    // Not while a switch of this side's own is in flight; the controlling side
-                    // asks again when its decision still stands.
-                    if self.out.is_none() && self.core.active_path(self.out_dir()) != Some(target) {
-                        if let Err(e) = self.start_out_switch(target) {
-                            log::warn!("[CONN-MP] select: switch to {} not started: {e:?}", target.0);
-                        }
-                    }
+                    // Not while a switch of this side's own is in flight: it is applied when
+                    // that one is over (`apply_wanted`).
+                    self.want_out = Some(target);
+                    self.apply_wanted();
                 }
             }
             Err(e) => log::info!("[CONN-MP] path select {} refused: {e:?}", s.selection_id),
+        }
+    }
+
+    /// The latest target the controlling side asked for, once no switch of this side's own is in
+    /// flight: switched to if it is still attached, ready and not the path in use.
+    fn apply_wanted(&mut self) {
+        if self.out.is_some() || self.ended {
+            return;
+        }
+        let Some(to) = self.want_out.take() else {
+            return;
+        };
+        let ready = self.paths.contains_key(&to) && self.core.path(to).map_or(false, |p| p.state != PathState::Pending);
+        if !ready || self.core.active_path(self.out_dir()) == Some(to) {
+            return;
+        }
+        if let Err(e) = self.start_out_switch(to) {
+            log::warn!("[CONN-MP] select: switch to {} not started: {e:?}", to.0);
         }
     }
 
@@ -874,6 +900,7 @@ impl Actor {
         log::info!("[CONN-MP] outbound moved {} -> {}", plan.from.0, plan.to.0);
         self.emit(MuxEvent::OutSwitched { to: plan.to, kind: self.kind_of(plan.to) });
         self.note_active(plan.to);
+        self.apply_wanted();
     }
 
     // ---- switching ----
@@ -940,6 +967,27 @@ impl Actor {
     fn maybe_select(&mut self, now: Instant) {
         if !self.probing() || self.out.is_some() || self.sel.is_some() || self.ended {
             return;
+        }
+        // The directions on different paths (a switch of the peer's that did not go through while
+        // ours did): ask again for the path ours is on, not more than every 3 s.
+        let (out, inb) = (self.core.active_path(self.out_dir()), self.core.active_path(self.in_dir()));
+        if let (Some(out), Some(inb)) = (out, inb) {
+            if out != inb {
+                let due = self.last_reconcile.map_or(true, |t| now.saturating_duration_since(t) >= RECONCILE_EVERY);
+                if due && self.core.path(out).map_or(false, |p| p.state != PathState::Pending) {
+                    self.last_reconcile = Some(now);
+                    self.last_selection += 1;
+                    log::info!(
+                        "[CONN-MP] sending on {} but receiving on {}: selection {} asks the peer to follow",
+                        out.0,
+                        inb.0,
+                        self.last_selection
+                    );
+                    self.write_control(out, &wire::path_select(self.last_selection, out, None));
+                    self.sel = Some(Selection { target: out, started: now, retired: false });
+                }
+                return;
+            }
         }
         let cands: Vec<Candidate> = self
             .paths
@@ -1037,6 +1085,7 @@ impl Actor {
             self.retired.pop_front();
         }
         self.retired.push_back(old);
+        self.want_out = None;
         self.forced_target = Some(target);
         self.force_close(old, super::mux::CloseReason::Requested);
         self.forced_target = None;
@@ -1220,6 +1269,7 @@ impl Actor {
         for o in sw.held {
             self.on_outbound(o);
         }
+        self.apply_wanted();
     }
 
     // ---- paths that end ----
@@ -1305,6 +1355,7 @@ impl Actor {
         if let Some(to) = fallback {
             self.note_active(to);
         }
+        self.apply_wanted();
         self.maybe_begin_switch();
     }
 
