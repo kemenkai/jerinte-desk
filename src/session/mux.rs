@@ -195,6 +195,7 @@ pub struct Life {
 }
 
 const NO_PROGRESS: u64 = u64::MAX;
+const NO_WRITE: u64 = u64::MAX;
 
 /// The actor's handle on a running path task.
 #[derive(Debug, Clone)]
@@ -213,9 +214,29 @@ pub struct PathHandle {
     /// session that is slow to take messages does not make a healthy path look dead.
     born: tokio::time::Instant,
     last_read_ms: Arc<AtomicU64>,
+    /// When the write now in flight began, in milliseconds after `born` (`NO_WRITE` for none).
+    writing_since_ms: Arc<AtomicU64>,
+    /// When the last write completed, in the same unit (`NO_WRITE` for none yet).
+    last_write_done_ms: Arc<AtomicU64>,
 }
 
 impl PathHandle {
+    /// When the write now in flight began; `None` when the task is not inside a write.
+    pub fn writing_since(&self) -> Option<tokio::time::Instant> {
+        match self.writing_since_ms.load(Ordering::Acquire) {
+            NO_WRITE => None,
+            ms => Some(self.born + Duration::from_millis(ms)),
+        }
+    }
+
+    /// When the last write completed (successfully or not); `None` before the first.
+    pub fn last_write_done(&self) -> Option<tokio::time::Instant> {
+        match self.last_write_done_ms.load(Ordering::Acquire) {
+            NO_WRITE => None,
+            ms => Some(self.born + Duration::from_millis(ms)),
+        }
+    }
+
     /// `false` when the path is gone.
     pub fn send(&self, bytes: Bytes) -> bool {
         self.pending.fetch_add(bytes.len(), Ordering::AcqRel);
@@ -279,9 +300,13 @@ pub fn spawn_path(
     let born = tokio::time::Instant::now();
     let last_read_ms = Arc::new(AtomicU64::new(0));
     let lr2 = last_read_ms.clone();
+    let writing_since_ms = Arc::new(AtomicU64::new(NO_WRITE));
+    let last_write_done_ms = Arc::new(AtomicU64::new(NO_WRITE));
+    let (ws2, wd2) = (writing_since_ms.clone(), last_write_done_ms.clone());
     let join = tokio::spawn(async move {
         let (pending, progress, sent) = (p2, pr2, s2);
         let last_read_ms = lr2;
+        let (writing_since_ms, last_write_done_ms) = (ws2, wd2);
         let mut stash: Option<BytesMut> = None;
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         // Liveness is bytes arriving, not only whole messages: a key frame of megabytes on a slow
@@ -305,7 +330,12 @@ pub fn spawn_path(
                 c = cmd_rx.recv() => match c {
                     Some(PathCommand::Send(b)) => {
                         let n = b.len();
+                        // Told to the actor: while this write is in flight nothing is read, so
+                        // silence on the read side is judged with it (`check_liveness`).
+                        writing_since_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
                         let r = io.send_message(b).await;
+                        last_write_done_ms.store(born.elapsed().as_millis() as u64, Ordering::Release);
+                        writing_since_ms.store(NO_WRITE, Ordering::Release);
                         let before = pending.fetch_sub(n, Ordering::AcqRel);
                         // The writer has room again: whoever waited for that is told.
                         if before >= PATH_PENDING_LIMIT && before - n < PATH_PENDING_LIMIT {
@@ -371,7 +401,12 @@ pub fn spawn_path(
             }
         }
     });
-    PathHandle { id, cmd, pending, progress, sent, abort: join.abort_handle(), born, last_read_ms }
+    PathHandle { id, cmd, pending, progress, sent, abort: join.abort_handle(),
+        born,
+        last_read_ms,
+        writing_since_ms,
+        last_write_done_ms,
+    }
 }
 
 /// What the session hands the actor to send.

@@ -1472,6 +1472,67 @@ async fn mp2_close_is_prompt_while_the_reader_is_busy_and_stays_behind_earlier_s
     .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn mp2_slow_writes_do_not_kill_a_path() {
+    bounded(async {
+        // The controlled side's relay takes 4 s per write; a backlog keeps it writing for 20 s+.
+        // Its reads wait behind each write, yet the peer is pinging all along. The peer itself is
+        // patient (its view of the slow sender is not what is tested).
+        let ((ca, la), (sa, lb)) = pair();
+        let ((etc, _ec), (ets, _es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+        let patient = Timing { dead_after: Duration::from_secs(120), ..fast() };
+        let mut c = SessionMux::with_version(Role::Client, PathKind::Relay, ca, etc, patient, 2);
+        let mut s = SessionMux::with_version(Role::Server, PathKind::Relay, sa, ets, fast(), 2);
+        lb.write_delay_ms.store(4000, Ordering::SeqCst);
+        for i in 0..6 {
+            s.send_bytes(Bytes::from(format!("v{i}"))).await.unwrap();
+        }
+        use hbb_common::futures::FutureExt;
+        for _ in 0..260 {
+            sleep(Duration::from_millis(100)).await;
+            while let Some(Some(Ok(_))) = c.next().now_or_never() {}
+            while let Some(Some(Ok(_))) = s.next().now_or_never() {}
+            assert_eq!(s.path_count(), 1, "the slow writer's path was declared dead");
+        }
+        assert!(!pings_written(&la).is_empty(), "the peer pinged");
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_a_write_that_never_completes_kills_the_path() {
+    bounded(async {
+        let mut d = duo(fast());
+        // The client's writes hang for good; the server says nothing.
+        d.relay_logs.0.block_writes.store(true, Ordering::SeqCst);
+        d.relay_logs.1.mute_writes.store(true, Ordering::SeqCst);
+        let t = tokio::time::Instant::now();
+        d.c.send_bytes(Bytes::from("stuck")).await.unwrap();
+        let r = timeout(Duration::from_secs(60), d.c.next()).await.expect("the stream ends");
+        assert!(matches!(r, Some(Err(_)) | None), "{r:?}");
+        let el = t.elapsed();
+        assert!(el >= Duration::from_secs(10) && el <= Duration::from_secs(12), "ended after {el:?}");
+    })
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_idle_silent_path_still_dies_in_3s() {
+    bounded(async {
+        let mut d = duo(fast());
+        // Nothing is read; the pings the client writes complete but are not progress when nothing
+        // is queued.
+        d.relay_logs.0.mute_writes.store(true, Ordering::SeqCst);
+        d.relay_logs.1.mute_writes.store(true, Ordering::SeqCst);
+        let t = tokio::time::Instant::now();
+        let r = timeout(Duration::from_secs(60), d.c.next()).await.expect("the stream ends");
+        assert!(matches!(r, Some(Err(_)) | None), "{r:?}");
+        let el = t.elapsed();
+        assert!(el >= Duration::from_secs(3) && el <= Duration::from_millis(4500), "ended after {el:?}");
+    })
+    .await
+}
+
 fn set_delay(logs: &[&Arc<Log>], ms: u64) {
     for l in logs {
         l.delay_ms.store(ms, Ordering::SeqCst);

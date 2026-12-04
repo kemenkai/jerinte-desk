@@ -73,6 +73,9 @@ pub const STANDBY_PING: Duration = Duration::from_secs(10);
 /// A standby silent this long (two pings missed and some) is dead.
 pub const STANDBY_DEAD_AFTER: Duration = Duration::from_secs(25);
 /// How often liveness is looked at.
+/// A write in flight this long is stalled (the transport takes nothing): until then a path busy
+/// writing is not judged dead for read silence, since the task reads nothing during a write.
+pub const WRITE_STALL: Duration = Duration::from_secs(10);
 pub const LIVENESS_TICK: Duration = Duration::from_millis(500);
 /// Protocol v2, controlling side: a path that carries a direction is probed this often, busy or
 /// not (the probes are what measures its queue), and a standby this often.
@@ -108,6 +111,7 @@ pub struct Timing {
     pub probe_active: Duration,
     pub probe_standby: Duration,
     pub retire_after: Duration,
+    pub write_stall: Duration,
 }
 
 impl Default for Timing {
@@ -125,6 +129,7 @@ impl Default for Timing {
             probe_active: PROBE_ACTIVE,
             probe_standby: PROBE_STANDBY,
             retire_after: RETIRE_AFTER,
+            write_stall: WRITE_STALL,
         }
     }
 }
@@ -1209,7 +1214,24 @@ impl Actor {
                 (last, t.standby_dead_after, every, Duration::ZERO)
             };
             let silent = now.saturating_duration_since(base);
-            if silent > dead_after {
+            // What counts as silence for the verdict. The task reads nothing while a write is in
+            // flight, so a path draining a backlog (a relay across an ocean) looks mute though
+            // the peer is talking: a write in flight for less than `write_stall` suspends the
+            // verdict; a stalled one (`write_stall` or more) does not, and reads decide alone.
+            // A write that completed counts as transport progress only while bytes are still
+            // queued: an idle path gets nothing from it and dies in `dead_after` as ever.
+            // Writes alone cannot keep a dead peer alive: once the kernel buffer is full a write
+            // stalls, so the worst case is the time to fill the buffer plus `write_stall`
+            // (and `dead_after` of read silence, already elapsed by then).
+            let judged = match e.h.writing_since() {
+                Some(ws) if now.saturating_duration_since(ws) < t.write_stall => Duration::ZERO,
+                Some(_) => silent,
+                None => match e.h.last_write_done() {
+                    Some(wd) if e.h.pending_bytes() > 0 => silent.min(now.saturating_duration_since(wd)),
+                    _ => silent,
+                },
+            };
+            if judged > dead_after {
                 dead.push((*id, silent));
             } else if (silent >= quiet
                 || (carrying.contains(id)
