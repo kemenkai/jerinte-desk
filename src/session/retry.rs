@@ -95,7 +95,10 @@ impl Default for RetryConfig {
             jitter_pct: 20,
             quota_window: s(3600),
             quota_total: 24,
-            quota_sym: 4,
+            // As many as the backoff's steady state (one per 300 s) gives in an hour: with the
+            // other kinds not allowed every slot is a symmetric punch, and a smaller cap would
+            // stop a session behind a symmetric NAT from retrying after its first minutes.
+            quota_sym: 12,
             stable_after: s(60),
         }
     }
@@ -630,8 +633,8 @@ mod tests {
             assert_eq!(s.poll(Instant::now()), Decision::Stopped(why));
         }
 
-        // A forbidden transport is skipped; sym is capped at 4 per window.
-        let mut s = DirectRetry::new(RetryConfig::default());
+        // A forbidden transport is skipped; sym is capped per window (4 here).
+        let mut s = DirectRetry::new(RetryConfig { quota_sym: 4, ..Default::default() });
         s.set_allowed(RetryKind::Udp, false);
         s.set_allowed(RetryKind::Tcp, false);
         s.set_allowed(RetryKind::WebRtc, false);
@@ -774,7 +777,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn mp2_not_allowed_costs_no_quota() {
         // A symmetric punch in its cooldown is turned away before anything is sent, again and
-        // again: the sym quota (4) and the total (24) stay whole.
+        // again: the sym quota and the total stay whole.
         let cfg = RetryConfig { backoff: [secs(1); 6], ..Default::default() };
         let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
         d.retry.cfg = cfg;
