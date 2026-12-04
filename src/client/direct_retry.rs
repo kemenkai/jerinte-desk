@@ -281,6 +281,9 @@ pub(crate) trait DirectNet: Send + Sync {
     type Offer: Send;
 
     fn allowed(&self) -> Allowed;
+    /// An explicit relay or proxy policy, as of now: no direct path at all. Asked before anything
+    /// is opened, on every attempt, since a proxy can be switched on in the middle of a session.
+    fn policy_forbids_direct(&self) -> bool;
     fn ctx(&self) -> &DirectRetryCtx;
     fn my_nat_type(&self) -> i32;
     /// A new connection to the rendezvous server, end-to-end keyed when `encrypted`; its local
@@ -340,6 +343,9 @@ pub(crate) async fn run_direct_retry<N: DirectNet>(
     kind: RetryKind,
     budget: Duration,
 ) -> Result<DirectLeg<N::Conn>, DirectRetryError> {
+    if net.policy_forbids_direct() {
+        return Err(DirectRetryError::Forbidden("relay policy or proxy"));
+    }
     let allowed = net.allowed();
     if !allowed.any() {
         return Err(DirectRetryError::Forbidden("forced relay, proxy or relay policy"));
@@ -550,6 +556,12 @@ impl DirectNet for RealNet {
             Config::get_nat_type() == NatType::SYMMETRIC as i32,
             crate::sym_punch::plan::decide_for(&self.ctx.peer, self.ctx.policy_relay).wanted,
         )
+    }
+
+    fn policy_forbids_direct(&self) -> bool {
+        // `policy_relay` was read from the session just now; the proxy is looked at live (the
+        // session's flag was set when it logged in).
+        self.ctx.policy_relay || Config::is_proxy()
     }
 
     fn ctx(&self) -> &DirectRetryCtx {
@@ -819,6 +831,7 @@ mod tests {
         ice_seen: Mutex<Vec<String>>,
         hang_sym: bool,
         secured: bool,
+        forbid: bool,
         no_pk: bool,
         sym_fail: Option<FailKind>,
         sym_notes: Mutex<Vec<Result<(), FailKind>>>,
@@ -850,6 +863,7 @@ mod tests {
                 ice_seen: Default::default(),
                 hang_sym: false,
                 secured: true,
+                forbid: false,
                 no_pk: false,
                 sym_fail: None,
                 sym_notes: Default::default(),
@@ -892,6 +906,9 @@ mod tests {
 
         fn allowed(&self) -> Allowed {
             self.allowed
+        }
+        fn policy_forbids_direct(&self) -> bool {
+            self.forbid
         }
         fn ctx(&self) -> &DirectRetryCtx {
             &self.ctx
@@ -1331,5 +1348,22 @@ mod tests {
         net.no_pk = true;
         let e = run(&net, RetryKind::Udp).await.err().unwrap();
         assert_eq!(e.outcome(), Outcome::AuthFailed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_proxy_policy_is_checked_at_every_attempt() {
+        // The first attempt is allowed; the proxy is switched on; the next attempt opens nothing
+        // (no UDP socket, no NAT probe, no rendezvous connection) and the retries stop.
+        let mut net = FakeNet::new(all(), vec![punch(true, "")]);
+        assert!(run(&net, RetryKind::Udp).await.is_ok());
+        let before = net.calls().len();
+        net.forbid = true;
+        net.replies.lock().unwrap().push_back(punch(true, ""));
+        for kind in [RetryKind::Udp, RetryKind::Sym] {
+            let e = run(&net, kind).await.err().unwrap();
+            assert_eq!(e.outcome(), Outcome::Forbidden, "{kind:?}");
+        }
+        assert_eq!(net.calls().len(), before, "nothing was opened");
+        assert!(net.sym_notes.lock().unwrap().is_empty());
     }
 }
