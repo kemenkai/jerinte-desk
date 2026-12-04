@@ -1275,3 +1275,85 @@ async fn mp2_initial_and_attached_slots_are_reusable() {
         h.release(id);
     }
 }
+
+/// A duo whose two ends were bound at `version`.
+fn duo_v(t: Timing, version: u32) -> Duo {
+    let ((ca, la), (sa, lb)) = pair();
+    let ((etc, ec), (ets, es)) = (mpsc::unbounded_channel(), mpsc::unbounded_channel());
+    Duo {
+        c: SessionMux::with_version(Role::Client, PathKind::Relay, ca, etc, t, version),
+        s: SessionMux::with_version(Role::Server, PathKind::Relay, sa, ets, t, version),
+        ec,
+        es,
+        relay_logs: (la, lb),
+    }
+}
+
+/// Pings written on an end, as (path id, seq).
+fn pings_written(l: &Log) -> Vec<(u32, u64)> {
+    use base::message_proto::multipath_message::Union;
+    l.written
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| is_control(b))
+        .filter_map(|b| {
+            let m = Message::parse_from_bytes(b).ok()?;
+            match super::wire::multipath(&m)?.union.as_ref()? {
+                Union::PathPing(p) => Some((p.path_id, p.seq)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Busy video from the server for `secs` seconds, the client taking it all.
+async fn busy_video(d: &mut Duo, secs: u64) {
+    for i in 0..secs * 100 {
+        d.s.send_bytes(Bytes::from(format!("v{i}"))).await.unwrap();
+        sleep(Duration::from_millis(10)).await;
+        while let Ok(Some(Ok(_))) = timeout(Duration::ZERO, d.c.next()).await {}
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_standby_has_fresh_samples_under_busy_video() {
+    let mut d = duo_v(fast(), 2);
+    let (direct_c, _) = add_direct(&d);
+    until_switched(&mut d).await;
+    busy_video(&mut d, 10).await;
+    let relay_c = &d.relay_logs.0;
+    let seqs = |l: &Log, path: u32| -> Vec<u64> {
+        pings_written(l).into_iter().filter(|(p, _)| *p == path).map(|(_, s)| s).collect()
+    };
+    let active = seqs(&direct_c, 2);
+    let standby = seqs(relay_c, 1);
+    // Active: about one a second although the path is never quiet; standby: about one per 2 s.
+    assert!(active.len() >= 8, "active probes: {active:?}");
+    assert!(standby.len() >= 4, "standby probes: {standby:?}");
+    assert!(standby.len() <= 6, "standby is not probed like the active path: {standby:?}");
+    for s in [&active, &standby] {
+        assert!(s.iter().all(|x| *x != 0), "every probe has a seq of its own");
+        assert!(s.windows(2).all(|w| w[0] < w[1]), "and they rise: {s:?}");
+    }
+    // The answers were taken, on both paths.
+    assert!(d.c.probe_samples(PathId(2)) >= 8, "{}", d.c.probe_samples(PathId(2)));
+    assert!(d.c.probe_samples(PathId(1)) >= 4, "{}", d.c.probe_samples(PathId(1)));
+    // The controlled side does not probe.
+    assert!(pings_written(&d.relay_logs.1).iter().all(|(_, s)| *s == 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_v1_session_pings_as_before() {
+    let mut d = duo_v(fast(), 1);
+    let (direct_c, _) = add_direct(&d);
+    until_switched(&mut d).await;
+    busy_video(&mut d, 10).await;
+    // The phase 1 pings: the client writes nothing, so its active path is pinged when
+    // written-to-idle; the standby every 10 s; all with seq 0 and none measured.
+    let active = pings_written(&direct_c);
+    assert!(active.iter().all(|(_, s)| *s == 0), "{active:?}");
+    let standby = pings_written(&d.relay_logs.0);
+    assert!(standby.len() <= 1 && standby.iter().all(|(_, s)| *s == 0), "{standby:?}");
+    assert_eq!(d.c.probe_samples(PathId(1)) + d.c.probe_samples(PathId(2)), 0);
+}

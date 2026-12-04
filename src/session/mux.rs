@@ -530,6 +530,9 @@ pub(super) struct Shared {
     /// The paths this side's two directions are on now (ids; 0 for none).
     pub(super) out_path: AtomicUsize,
     pub(super) in_path: AtomicUsize,
+    /// Test only: answers taken per path by the quality probes.
+    #[cfg(test)]
+    pub(super) samples: Mutex<std::collections::HashMap<PathId, u64>>,
 }
 
 /// The multi-path side of a session.
@@ -625,6 +628,12 @@ impl SessionMux {
         let (_, inbound) = mpsc::channel(1);
         let topology = watch::channel(PathSnapshot::default()).1;
         Self { out_tx, ctl_tx, inbound, shared: Default::default(), topology, task: None }
+    }
+
+    /// Test only: answers the quality probes of path `id` have got.
+    #[cfg(test)]
+    pub(super) fn probe_samples(&self, id: PathId) -> u64 {
+        self.shared.samples.lock().unwrap().get(&id).copied().unwrap_or(0)
     }
 
     pub fn path_count(&self) -> usize {

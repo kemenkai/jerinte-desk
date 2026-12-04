@@ -50,6 +50,7 @@ use super::{
         PathSnapshot, Role, Shared, INITIAL_PATH, PATH_PENDING_LIMIT,
     },
     order::{Aborted, Delivery, RecvOrder},
+    quality::ProbeTracker,
     path::{Direction, PathId, PathKind, PathState},
     state::{SessionCore, SwitchPlan, DEFAULT_MAX_PATHS},
     wire,
@@ -73,6 +74,10 @@ pub const STANDBY_PING: Duration = Duration::from_secs(10);
 pub const STANDBY_DEAD_AFTER: Duration = Duration::from_secs(25);
 /// How often liveness is looked at.
 pub const LIVENESS_TICK: Duration = Duration::from_millis(500);
+/// Protocol v2, controlling side: a path that carries a direction is probed this often, busy or
+/// not (the probes are what measures its queue), and a standby this often.
+pub const PROBE_ACTIVE: Duration = Duration::from_secs(1);
+pub const PROBE_STANDBY: Duration = Duration::from_secs(2);
 /// Most messages held while a switch is in flight (either way).
 const HOLD_CAP: usize = 1024;
 /// Most markers kept for a path the peer named before this side has it.
@@ -92,6 +97,8 @@ pub struct Timing {
     pub standby_ping: Duration,
     pub standby_dead_after: Duration,
     pub tick: Duration,
+    pub probe_active: Duration,
+    pub probe_standby: Duration,
 }
 
 impl Default for Timing {
@@ -106,6 +113,8 @@ impl Default for Timing {
             standby_ping: STANDBY_PING,
             standby_dead_after: STANDBY_DEAD_AFTER,
             tick: LIVENESS_TICK,
+            probe_active: PROBE_ACTIVE,
+            probe_standby: PROBE_STANDBY,
         }
     }
 }
@@ -170,6 +179,8 @@ struct Entry {
     /// While the session is suspect (a path that carries a direction went quiet) a standby is
     /// being asked whether it is there: since when. Its silence counts from then.
     probe_since: Option<Instant>,
+    /// Quality probes (protocol v2, controlling side only; unused otherwise).
+    probes: ProbeTracker,
 }
 
 impl Drop for Entry {
@@ -189,6 +200,8 @@ struct OutSwitch {
 
 struct Actor {
     role: Role,
+    /// Epoch of `sent_at_ms` in the probes.
+    started: Instant,
     /// The version the session was bound at: v2 behaviour runs only at 2 or more.
     version: u32,
     timing: Timing,
@@ -235,6 +248,7 @@ pub(super) async fn run(mut p: Parts) {
     );
     let mut a = Actor {
         role: p.role,
+        started: Instant::now(),
         version: p.version,
         timing: p.timing,
         core,
@@ -356,7 +370,7 @@ impl Actor {
             h.knob(*k);
         }
         let now = Instant::now();
-        self.paths.insert(id, Entry { h, kind, _guard: guard, active_since: now, last_ping: now, last_write: std::cell::Cell::new(now), probe_since: None });
+        self.paths.insert(id, Entry { h, kind, _guard: guard, active_since: now, last_ping: now, last_write: std::cell::Cell::new(now), probe_since: None, probes: ProbeTracker::new(id) });
         self.shared
             .path_count
             .store(self.paths.len(), std::sync::atomic::Ordering::Release);
@@ -564,7 +578,16 @@ impl Actor {
             Some(Union::PathEvent(ev)) => self.on_path_event(path, ev),
             // Any frame is the path alive (the task noted it); a ping is answered on its path.
             Some(Union::PathPing(p)) => self.write_control(path, &wire::path_pong(p)),
-            Some(Union::PathPong(_)) => {}
+            Some(Union::PathPong(p)) => {
+                if self.probing() {
+                    let now = Instant::now();
+                    if let Some(e) = self.paths.get_mut(&path) {
+                        e.probes.pong(path, p.path_id, p.seq, now);
+                        #[cfg(test)]
+                        self.shared.samples.lock().unwrap().insert(path, e.probes.samples());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -778,6 +801,12 @@ impl Actor {
         }
     }
 
+    /// Whether this side measures path quality with its pings: protocol v2, and the controlling
+    /// side, which is the one that chooses paths. Everything else pings exactly as phase 1 did.
+    fn probing(&self) -> bool {
+        self.version >= super::negotiate::V2 && self.role == Role::Client
+    }
+
     /// Pings the paths that need it and lets go of the ones that went silent.
     fn check_liveness(&mut self, now: Instant) {
         let carrying: Vec<PathId> = [self.out_dir(), self.in_dir()]
@@ -785,6 +814,7 @@ impl Actor {
             .filter_map(|d| self.core.active_path(*d))
             .collect();
         let t = self.timing;
+        let probing = self.probing();
         // Suspect: a path that carries a direction has been quiet. Then the standbys are asked
         // too, and judged as sharply, so that a session whose paths are all gone ends at once
         // rather than after the standby's own long patience.
@@ -797,14 +827,21 @@ impl Actor {
         let mut pings = Vec::new();
         for (id, e) in self.paths.iter_mut() {
             let last = e.h.last_read();
-            let (base, dead_after, every, quiet) = if carrying.contains(id) {
+            if probing {
+                e.probes.tick(now);
+            }
+            let (base, dead_after, every, quiet) = if carrying.contains(id) && probing {
+                // Probed on a schedule of its own, busy or idle.
+                (last.max(e.active_since), t.dead_after, t.probe_active, Duration::ZERO)
+            } else if carrying.contains(id) {
                 (last.max(e.active_since), t.dead_after, t.ping_every, t.ping_after)
             } else if suspect {
                 let since = *e.probe_since.get_or_insert(now);
                 (last.max(since), t.dead_after, t.ping_every, Duration::ZERO)
             } else {
                 e.probe_since = None;
-                (last, t.standby_dead_after, t.standby_ping, Duration::ZERO)
+                let every = if probing { t.probe_standby } else { t.standby_ping };
+                (last, t.standby_dead_after, every, Duration::ZERO)
             };
             let silent = now.saturating_duration_since(base);
             if silent > dead_after {
@@ -815,11 +852,17 @@ impl Actor {
                 && now.saturating_duration_since(e.last_ping) >= every
             {
                 e.last_ping = now;
-                pings.push(*id);
+                // A probe carries a seq of its own; none while too many are unanswered. A path
+                // that is not probed gets the phase 1 ping, which says nothing (seq 0).
+                let seq = if probing { e.probes.sent(now) } else { Some(0) };
+                if let Some(seq) = seq {
+                    pings.push((*id, seq));
+                }
             }
         }
-        for id in pings {
-            self.write_control(id, &wire::path_ping(id, 0, 0));
+        let sent_at_ms = now.saturating_duration_since(self.started).as_millis() as u64;
+        for (id, seq) in pings {
+            self.write_control(id, &wire::path_ping(id, seq, if seq == 0 { 0 } else { sent_at_ms }));
         }
         for (id, silent) in dead {
             self.declare_dead(id, silent);
