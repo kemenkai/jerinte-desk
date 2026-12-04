@@ -112,7 +112,7 @@ impl Default for Timing {
 
 pub(super) struct Parts {
     pub role: Role,
-    pub first: (PathKind, Box<dyn PathIo>),
+    pub first: (PathKind, Box<dyn PathIo>, Option<Box<dyn Any + Send>>),
     pub out_rx: mpsc::Receiver<Outbound>,
     pub ctl_rx: mpsc::UnboundedReceiver<Ctl>,
     pub inbound_tx: mpsc::Sender<Inbound>,
@@ -260,9 +260,9 @@ pub(super) async fn run(mut p: Parts) {
         ended: false,
         topology: p.topology,
     };
-    let (kind, io) = p.first;
+    let (kind, io, guard) = p.first;
     let _ = a.core.attach_initial(INITIAL_PATH, kind);
-    a.start_path(INITIAL_PATH, kind, io, None);
+    a.start_path(INITIAL_PATH, kind, io, guard);
     a.sync_in_progress();
     a.sync_active();
     a.sync_topology();

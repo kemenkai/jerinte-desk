@@ -379,6 +379,8 @@ pub struct MuxInit {
     pub initial: PathKind,
     /// The version the session was bound at (what `negotiate` gave), not this build's highest.
     pub version: u32,
+    /// Lives as long as the login path does (the controlled side's slot in the registry).
+    pub initial_guard: Option<Box<dyn Any + Send>>,
     pub events: mpsc::UnboundedSender<MuxEvent>,
     /// Mux control frames the login path delivered before there was a mux (`EarlyControl`):
     /// the peer may start a switch the moment it has the new path, before this side has.
@@ -569,7 +571,7 @@ impl SessionMux {
         ev_tx: mpsc::UnboundedSender<MuxEvent>,
         timing: actor::Timing,
     ) -> Self {
-        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, 1)
+        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, 1, None)
     }
 
     /// As `with_timing`, for a session bound at `version`.
@@ -581,7 +583,7 @@ impl SessionMux {
         timing: actor::Timing,
         version: u32,
     ) -> Self {
-        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, version)
+        Self::new_with(role, kind, first, ev_tx, Vec::new(), timing, version, None)
     }
 
     pub fn new_with(
@@ -592,6 +594,7 @@ impl SessionMux {
         replay: Vec<BytesMut>,
         timing: actor::Timing,
         version: u32,
+        first_guard: Option<Box<dyn Any + Send>>,
     ) -> Self {
         let (out_tx, out_rx) = mpsc::channel(SESSION_QUEUE);
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
@@ -600,7 +603,7 @@ impl SessionMux {
         let (topology_tx, topology) = watch::channel(PathSnapshot::default());
         let task = tokio::spawn(actor::run(actor::Parts {
             role,
-            first: (kind, Box::new(first)),
+            first: (kind, Box::new(first), first_guard),
             out_rx,
             ctl_rx,
             inbound_tx,
@@ -738,6 +741,7 @@ impl SessionIo {
                     init.replay,
                     actor::Timing::default(),
                     init.version,
+                    init.initial_guard,
                 ));
             }
         }

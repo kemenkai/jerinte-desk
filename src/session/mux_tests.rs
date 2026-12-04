@@ -468,7 +468,7 @@ async fn a_single_session_becomes_multipath_on_its_first_extra_path() {
     let mut io = SessionIo::from(Stream::Tcp(hbb_common::tcp::FramedStream::from(accepted, addr)));
     assert!(io.single_mut().is_some());
     let ((extra, _), _x) = pair();
-    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, version: 1, events: mpsc::unbounded_channel().0, replay: Vec::new() };
+    let init = MuxInit { role: Role::Server, initial: PathKind::Tcp, version: 1, initial_guard: None, events: mpsc::unbounded_channel().0, replay: Vec::new() };
     assert!(io.add_path(init, PathId(2), PathKind::Tcp, extra, None));
     assert!(io.single_mut().is_none());
     // The login path goes on carrying the session, now through the mux.
@@ -949,6 +949,7 @@ async fn a_marker_that_comes_before_the_mux_exists_is_kept_and_the_switch_comple
             role: Role::Client,
             initial: PathKind::Relay,
             version: 1,
+            initial_guard: None,
             events: ect,
             replay: if keep_early { early.take() } else { Vec::new() },
         };
@@ -1221,4 +1222,56 @@ async fn mp2_topology_tracks_attach_close() {
     let s = snapshot_until(&mut rx, |s| s.paths.len() == 1).await;
     assert_eq!(ids(&s), [(1, PathKind::Relay, true, true)]);
     assert_eq!(s.free_slots, 3);
+}
+
+/// Gives a reserved place back when dropped, as a delivered path's slot does.
+struct Release(std::sync::Arc<super::registry::AttachHandle>, PathId);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        self.0.release(self.1);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mp2_initial_and_attached_slots_are_reusable() {
+    use super::{bind::{server_accept, ClientBind}, registry::Registry};
+    use super::auth::AttachError;
+    let client = ClientBind::start(2, 2).unwrap();
+    let b = super::wire::multipath(&client.message()).unwrap().bind().clone();
+    let bound = server_accept(2, 2, false, &b).unwrap();
+    let r = Registry::new();
+    // Room for the login path and one more.
+    let (reg, _rx) = r.register(bound, "peer".into(), 1, 2, PathKind::Relay, Default::default()).unwrap();
+    let h = reg.handle().clone();
+    let initial = h.take_initial_slot().expect("the login path's slot, once");
+    assert!(h.take_initial_slot().is_none(), "handed out once");
+    // Full: the login path and the second one hold the two places.
+    let second = h.reserve(PathKind::Tcp).unwrap();
+    assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
+
+    let ((ca, _), _k1) = pair();
+    let ((cb, _), _k2) = pair();
+    let (ect, _ec) = mpsc::unbounded_channel();
+    let c = SessionMux::new_with(
+        Role::Server, PathKind::Relay, ca, ect, Vec::new(), fast(), 2, Some(Box::new(initial)),
+    );
+    assert!(c.add_path(second, PathKind::Tcp, cb, Some(Box::new(Release(h.clone(), second)))));
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.path_count(), 2, "a single live login path never gives its place back early");
+    assert_eq!(h.reserve(PathKind::Udp).unwrap_err(), AttachError::PathLimit);
+
+    // The login path ends: its place is free again, the session is still registered.
+    c.close_path_for_test(INITIAL_PATH);
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.path_count(), 1);
+    assert!(!h.is_closing());
+    // Reserve and give back far more often than the path limit (the ids only grow).
+    let mut last = second;
+    for _ in 0..10 {
+        let id = h.reserve(PathKind::Udp).expect("a place is free again");
+        assert!(id > last);
+        last = id;
+        h.release(id);
+    }
 }

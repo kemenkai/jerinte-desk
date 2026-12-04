@@ -114,6 +114,8 @@ pub struct AttachHandle {
 struct State {
     core: SessionCore,
     closing: bool,
+    /// The login path's slot was handed to the connection's mux (once).
+    initial_taken: bool,
 }
 
 impl AttachHandle {
@@ -133,6 +135,18 @@ impl AttachHandle {
     /// The version the session was bound at.
     pub fn version(&self) -> u32 {
         self.version
+    }
+
+    /// The slot of the login path, for the mux that carries it: dropped when that path ends, it
+    /// gives its place back like any later path's slot does. The session stays registered; only
+    /// the place is freed. Handed out once (`None` after that).
+    pub fn take_initial_slot(self: &Arc<Self>) -> Option<PathSlot> {
+        let mut st = self.state.lock().unwrap();
+        if st.initial_taken || st.closing {
+            return None;
+        }
+        st.initial_taken = true;
+        Some(PathSlot { handle: self.clone(), id: INITIAL_PATH, armed: true, closer: None })
     }
 
     /// Takes a place for a verified path of `kind`: its id, within the session's path limit and
@@ -282,7 +296,7 @@ impl Registry {
                 bound.version,
                 limits,
             )),
-            state: Mutex::new(State { core, closing: false }),
+            state: Mutex::new(State { core, closing: false, initial_taken: false }),
             to_connection,
         });
         let mut map = self.sessions.lock().unwrap();

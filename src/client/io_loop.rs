@@ -432,6 +432,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 role: Role::Client,
                                 initial: self.primary_kind,
                                 version: self.multipath.as_ref().map_or(1, |b| b.version),
+                                initial_guard: None,
                                 events: self.mux_events_tx.clone(),
                                 replay: self.early_control.take(),
                             };

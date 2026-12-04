@@ -1428,6 +1428,12 @@ impl Connection {
                                 role: Role::Server,
                                 initial,
                                 version: conn.multipath.as_ref().map_or(1, |r| r.handle().version()),
+                                // Only the call that makes the mux takes it (once); a later call's is dropped unused.
+                                initial_guard: conn
+                                    .multipath
+                                    .as_ref()
+                                    .and_then(|r| r.handle().take_initial_slot())
+                                    .map(|s| Box::new(s) as Box<dyn std::any::Any + Send>),
                                 events: conn.mux_events_tx.clone(),
                                 replay: conn.early_control.take(),
                             };
