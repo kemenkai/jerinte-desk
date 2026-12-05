@@ -280,9 +280,11 @@ pub(crate) trait DirectNet: Send + Sync {
     /// A WebRTC offerer.
     type Offer: Send;
 
+    /// The transports usable now. Asked before anything is opened, on every attempt, since a
+    /// proxy can be switched on in the middle of a session: while it is on, nothing is.
     fn allowed(&self) -> Allowed;
-    /// An explicit relay or proxy policy, as of now: no direct path at all. Asked before anything
-    /// is opened, on every attempt, since a proxy can be switched on in the middle of a session.
+    /// The session's own relay policy (the peer's option, or a proxy that was on at login): no
+    /// direct path at all, for the rest of the session.
     fn policy_forbids_direct(&self) -> bool;
     fn ctx(&self) -> &DirectRetryCtx;
     fn my_nat_type(&self) -> i32;
@@ -344,7 +346,7 @@ pub(crate) async fn run_direct_retry<N: DirectNet>(
     budget: Duration,
 ) -> Result<DirectLeg<N::Conn>, DirectRetryError> {
     if net.policy_forbids_direct() {
-        return Err(DirectRetryError::Forbidden("relay policy or proxy"));
+        return Err(DirectRetryError::Forbidden("relay policy"));
     }
     // Not `Forbidden` when no transport is usable right now (the NAT class is not known yet, the
     // symmetric punch is in its cooldown): that passes, and `Forbidden` ends the retries for good.
@@ -551,7 +553,9 @@ impl DirectNet for RealNet {
     fn allowed(&self) -> Allowed {
         allowed_transports(
             self.ctx.force_relay,
-            self.ctx.policy_relay,
+            // A proxy switched on since login closes every direct transport while it is on: the
+            // retries pause (each slot turned away, refunded) and go on once it is off again.
+            self.ctx.policy_relay || Config::is_proxy(),
             crate::get_udp_punch_enabled(),
             tcp_punch_allowed(),
             Client::webrtc_offer_allowed(self.ctx.policy_relay),
@@ -561,9 +565,9 @@ impl DirectNet for RealNet {
     }
 
     fn policy_forbids_direct(&self) -> bool {
-        // `policy_relay` was read from the session just now; the proxy is looked at live (the
-        // session's flag was set when it logged in).
-        self.ctx.policy_relay || Config::is_proxy()
+        // Read from the session just now. A proxy that is on now but was not at login is in
+        // `allowed`: it pauses the retries, where this ends them.
+        self.ctx.policy_relay
     }
 
     fn ctx(&self) -> &DirectRetryCtx {
