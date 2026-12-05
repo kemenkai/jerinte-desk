@@ -1257,10 +1257,20 @@ impl RendezvousMediator {
         if last.0 == peer_addr && last.1.elapsed().as_millis() < 100 {
             return Ok(());
         }
-        // Fork: a request that carries a symmetric punch is answered by that alone when this end
-        // takes it: it is a direct-only request of its own, so none of the legs below apply.
-        if let Some(started) = self.sym_punch_hole(&ph, peer_addr, &server) {
-            return started;
+        // Fork: a request that carries a symmetric punch is a direct-only request of its own (the
+        // requester's other legs are requests of their own): it gets the punch or no answer at
+        // all. The legs below would set up a relay that nobody joins, or answer without the
+        // symmetric field, which the requester takes for a peer that cannot punch.
+        if crate::sym_punch::wire::SymHole::from_punch_hole(&ph).is_some() {
+            if let Some(started) = self.sym_punch_hole(&ph, peer_addr, &server) {
+                return started;
+            }
+            hbb_common::throttled_log!(
+                PUNCH_LOG_INTERVAL,
+                info,
+                "a symmetric punch request this end does not take gets no other answer"
+            );
+            return Ok(());
         }
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&ph.socket_addr_v6);
         let local_proxy = use_ws() || Config::is_proxy();
@@ -1489,10 +1499,10 @@ impl RendezvousMediator {
 
     /// The symmetric punch `ph` asks for, if it asks for one this end answers: `Some` once the
     /// session is started (it runs on its own task and holds its place until it ends), `None`
-    /// to let the request go on as any other. A request that carries no valid 1006, or that this
-    /// end does not answer (option off, a proxy, the relay forced, no capability, a controller
-    /// that is not at a public IPv4 address, no place or the source's turn not yet come) is none
-    /// of this path's business. A symmetric controller is answered as the cone end (T); a cone
+    /// when there is none to start: a request that carries no valid 1006, or one this end does
+    /// not answer (option off, a proxy, the relay forced, no capability, a controller that is
+    /// not at a public IPv4 address, no place or the source's turn not yet come). The caller
+    /// answers a valid one that is not taken with nothing at all. A symmetric controller is answered as the cone end (T); a cone
     /// one, which names the port it is probed at, as the symmetric end (S), if the NAT test says
     /// this end is an easy symmetric one.
     fn sym_punch_hole(

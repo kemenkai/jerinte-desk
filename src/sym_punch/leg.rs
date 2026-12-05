@@ -288,8 +288,8 @@ pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> 
         };
         match msg.union {
             Some(rendezvous_message::Union::PunchHoleResponse(ph)) => break ph,
-            // The classic handling answered with a relay for the other legs. It says nothing
-            // about this target's capability, and its sym answer may still come: keep waiting.
+            // An older target's classic handling answered with a relay. It says nothing about
+            // this target's capability, and its sym answer may still come: keep waiting.
             Some(rendezvous_message::Union::RelayResponse(_)) => {
                 log::info!(
                     "sym punch: the target also answered with a relay, still waiting for the symmetric answer"

@@ -2380,8 +2380,8 @@ impl Client {
         let mut punch = PunchHoleRequest {
             id: peer.to_owned(),
             token: token.to_owned(),
-            // A symmetric end's target that does not take the symmetric punch answers with a
-            // relay, which this direct-only leg turns down at once.
+            // A target that does not take the symmetric punch gives no answer (an older one
+            // answers with a relay, which this direct-only leg does not join).
             nat_type: if cone {
                 NatType::ASYMMETRIC
             } else {
