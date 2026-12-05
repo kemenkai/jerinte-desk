@@ -79,16 +79,16 @@ class InputService : AccessibilityService() {
     }
 
     private fun notifyInputState() {
-        val inputState = isOpen.toString()
         Handler(Looper.getMainLooper()).post {
             MainActivity.flutterMethodChannel?.invokeMethod(
                 "on_state_changed",
-                mapOf("name" to "input", "value" to inputState)
+                mapOf("name" to "input", "value" to isOpen.toString())
             )
         }
     }
 
     private val logTag = "input service"
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var leftIsDown = false
     private var touchPath = Path()
     private var stroke: GestureDescription.StrokeDescription? = null
@@ -96,6 +96,7 @@ class InputService : AccessibilityService() {
     private var mouseX = 0
     private var mouseY = 0
     private var timer = Timer()
+    private var longPressTask: TimerTask? = null
     private var recentActionTask: TimerTask? = null
     // 100(tap timeout) + 400(long press timeout)
     private val longPressDuration = ViewConfiguration.getTapTimeout().toLong() + ViewConfiguration.getLongPressTimeout().toLong()
@@ -111,6 +112,32 @@ class InputService : AccessibilityService() {
 
     private val volumeController: VolumeController by lazy { VolumeController(applicationContext.getSystemService(AUDIO_SERVICE) as AudioManager) }
 
+    private fun clearRemoteInputState() {
+        longPressTask?.cancel()
+        longPressTask = null
+        recentActionTask?.cancel()
+        recentActionTask = null
+        wheelActionsQueue.clear()
+        isWaitingLongPress = false
+        leftIsDown = false
+        touchPath.reset()
+        stroke = null
+        lastTouchGestureStartTime = 0L
+        lastX = 0
+        lastY = 0
+    }
+
+    private inline fun <T> runRemoteInputAction(action: () -> T): T? {
+        return synchronized(MainService.remoteInputLock) {
+            if (MainService.remoteInputBlocked()) {
+                clearRemoteInputState()
+                null
+            } else {
+                action()
+            }
+        }
+    }
+
     /**
      * Handles a remote mouse event on the gesture path. [mask] is the
      * button/phase mask of the mouse protocol ([MOUSE_TYPE_WHEEL] ticks carry
@@ -119,6 +146,13 @@ class InputService : AccessibilityService() {
      */
     @RequiresApi(Build.VERSION_CODES.N)
     fun onMouseInput(mask: Int, _x: Int, _y: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onMouseInput(mask, _x, _y) }
+            return
+        }
+        if (runRemoteInputAction { true } != true) {
+            return
+        }
         val x = max(0, _x)
         val y = max(0, _y)
 
@@ -139,14 +173,25 @@ class InputService : AccessibilityService() {
         // left button down, was up
         if (mask == LEFT_DOWN) {
             isWaitingLongPress = true
-            timer.schedule(object : TimerTask() {
+            longPressTask?.cancel()
+            longPressTask = object : TimerTask() {
                 override fun run() {
-                    if (isWaitingLongPress) {
-                        isWaitingLongPress = false
-                        continueGesture(mouseX, mouseY)
+                    mainHandler.post {
+                        if (longPressTask !== this) {
+                            return@post
+                        }
+                        if (runRemoteInputAction { true } != true) {
+                            return@post
+                        }
+                        longPressTask = null
+                        if (isWaitingLongPress) {
+                            isWaitingLongPress = false
+                            continueGesture(mouseX, mouseY)
+                        }
                     }
                 }
-            }, longPressDuration)
+            }
+            timer.schedule(longPressTask, longPressDuration)
 
             leftIsDown = true
             startGesture(mouseX, mouseY)
@@ -174,7 +219,7 @@ class InputService : AccessibilityService() {
         }
 
         if (mask == BACK_UP) {
-            performGlobalAction(GLOBAL_ACTION_BACK)
+            runRemoteInputAction { performGlobalAction(GLOBAL_ACTION_BACK) }
             return
         }
 
@@ -183,8 +228,16 @@ class InputService : AccessibilityService() {
             timer.purge()
             recentActionTask = object : TimerTask() {
                 override fun run() {
-                    performGlobalAction(GLOBAL_ACTION_RECENTS)
-                    recentActionTask = null
+                    mainHandler.post {
+                        if (recentActionTask !== this) {
+                            return@post
+                        }
+                        if (runRemoteInputAction { true } != true) {
+                            return@post
+                        }
+                        recentActionTask = null
+                        runRemoteInputAction { performGlobalAction(GLOBAL_ACTION_RECENTS) }
+                    }
                 }
             }
             timer.schedule(recentActionTask, LONG_TAP_DELAY)
@@ -194,7 +247,8 @@ class InputService : AccessibilityService() {
         if (mask == WHEEL_BUTTON_UP) {
             if (recentActionTask != null) {
                 recentActionTask!!.cancel()
-                performGlobalAction(GLOBAL_ACTION_HOME)
+                recentActionTask = null
+                runRemoteInputAction { performGlobalAction(GLOBAL_ACTION_HOME) }
             }
             return
         }
@@ -271,6 +325,13 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     fun onTouchInput(mask: Int, _x: Int, _y: Int) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onTouchInput(mask, _x, _y) }
+            return
+        }
+        if (runRemoteInputAction { true } != true) {
+            return
+        }
         when (mask) {
             TOUCH_PAN_UPDATE -> {
                 mouseX -= _x * SCREEN_INFO.scale
@@ -295,18 +356,31 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     private fun consumeWheelActions() {
+        if (runRemoteInputAction { true } != true) {
+            isWheelActionsPolling = false
+            return
+        }
         if (isWheelActionsPolling) {
             return
         } else {
             isWheelActionsPolling = true
         }
         wheelActionsQueue.poll()?.let {
-            dispatchGesture(it, null, null)
+            if (runRemoteInputAction { dispatchGesture(it, null, null) } == null) {
+                isWheelActionsPolling = false
+                return
+            }
             timer.purge()
             timer.schedule(object : TimerTask() {
                 override fun run() {
-                    isWheelActionsPolling = false
-                    consumeWheelActions()
+                    mainHandler.post {
+                        if (runRemoteInputAction { true } != true) {
+                            isWheelActionsPolling = false
+                            return@post
+                        }
+                        isWheelActionsPolling = false
+                        consumeWheelActions()
+                    }
                 }
             }, WHEEL_DURATION + 10)
         } ?: let {
@@ -324,7 +398,7 @@ class InputService : AccessibilityService() {
             val builder = GestureDescription.Builder()
             builder.addStroke(longPressStroke)
             Log.d(logTag, "performClick x:$x y:$y time:$duration")
-            dispatchGesture(builder.build(), null, null)
+            runRemoteInputAction { dispatchGesture(builder.build(), null, null) }
         } catch (e: Exception) {
             Log.e(logTag, "performClick, error:$e")
         }
@@ -348,7 +422,7 @@ class InputService : AccessibilityService() {
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
-    private fun doDispatchGesture(x: Int, y: Int, willContinue: Boolean) {
+    private fun doDispatchGesture(x: Int, y: Int, willContinue: Boolean): Boolean {
         touchPath.lineTo(x.toFloat(), y.toFloat())
         var duration = System.currentTimeMillis() - lastTouchGestureStartTime
         if (duration <= 0) {
@@ -386,17 +460,25 @@ class InputService : AccessibilityService() {
                 val builder = GestureDescription.Builder()
                 builder.addStroke(it)
                 Log.d(logTag, "doDispatchGesture x:$x y:$y time:$duration")
-                dispatchGesture(builder.build(), null, null)
+                if (runRemoteInputAction { dispatchGesture(builder.build(), null, null) } == null) {
+                    return false
+                }
             }
         } catch (e: Exception) {
             Log.e(logTag, "doDispatchGesture, willContinue:$willContinue, error:$e")
         }
+        return true
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
     private fun continueGesture(x: Int, y: Int) {
+        if (lastTouchGestureStartTime == 0L) {
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            doDispatchGesture(x, y, true)
+            if (!doDispatchGesture(x, y, true)) {
+                return
+            }
             touchPath.reset()
             touchPath.moveTo(x.toFloat(), y.toFloat())
             lastTouchGestureStartTime = System.currentTimeMillis()
@@ -423,7 +505,7 @@ class InputService : AccessibilityService() {
             val builder = GestureDescription.Builder()
             builder.addStroke(stroke)
             Log.d(logTag, "end gesture x:$x y:$y time:$duration")
-            dispatchGesture(builder.build(), null, null)
+            runRemoteInputAction { dispatchGesture(builder.build(), null, null) }
         } catch (e: Exception) {
             Log.e(logTag, "endGesture error:$e")
         }
@@ -431,6 +513,9 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     private fun endGesture(x: Int, y: Int) {
+        if (lastTouchGestureStartTime == 0L) {
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             doDispatchGesture(x, y, false)
             touchPath.reset()
@@ -442,6 +527,13 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     fun onKeyEvent(data: ByteArray) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { onKeyEvent(data) }
+            return
+        }
+        if (runRemoteInputAction { true } != true) {
+            return
+        }
         val keyEvent = KeyEvent.parseFrom(data)
         val keyboardMode = keyEvent.getMode()
 
@@ -482,14 +574,16 @@ class InputService : AccessibilityService() {
                 inputMethod.getCurrentInputConnection()?.let { inputConnection ->
                     if (textToCommit != null) {
                         textToCommit?.let { text ->
-                            inputConnection.commitText(text, 1, null)
+                            runRemoteInputAction { inputConnection.commitText(text, 1, null) }
                         }
                     } else {
                         ke?.let { event ->
-                            inputConnection.sendKeyEvent(event)
+                            if (runRemoteInputAction { inputConnection.sendKeyEvent(event) } == null) {
+                                return
+                            }
                             if (keyEvent.getPress()) {
                                 val actionUpEvent = KeyEventAndroid(KeyEventAndroid.ACTION_UP, event.keyCode)
-                                inputConnection.sendKeyEvent(actionUpEvent)
+                                runRemoteInputAction { inputConnection.sendKeyEvent(actionUpEvent) }
                             }
                         }
                     }
@@ -498,6 +592,9 @@ class InputService : AccessibilityService() {
         } else {
             val handler = Handler(Looper.getMainLooper())
             handler.post {
+                if (runRemoteInputAction { true } != true) {
+                    return@post
+                }
                 ke?.let { event ->
                     val possibleNodes = possibleAccessibiltyNodes()
                     Log.d(logTag, "possibleNodes:$possibleNodes")
@@ -520,19 +617,19 @@ class InputService : AccessibilityService() {
         when (event.keyCode) {
             KeyEventAndroid.KEYCODE_VOLUME_UP -> {
                 if (event.action == KeyEventAndroid.ACTION_DOWN) {
-                    volumeController.raiseVolume(null, true, AudioManager.STREAM_SYSTEM)
+                    runRemoteInputAction { volumeController.raiseVolume(null, true, AudioManager.STREAM_SYSTEM) }
                 }
                 return true
             }
             KeyEventAndroid.KEYCODE_VOLUME_DOWN -> {
                 if (event.action == KeyEventAndroid.ACTION_DOWN) {
-                    volumeController.lowerVolume(null, true, AudioManager.STREAM_SYSTEM)
+                    runRemoteInputAction { volumeController.lowerVolume(null, true, AudioManager.STREAM_SYSTEM) }
                 }
                 return true
             }
             KeyEventAndroid.KEYCODE_VOLUME_MUTE -> {
                 if (event.action == KeyEventAndroid.ACTION_DOWN) {
-                    volumeController.toggleMute(true, AudioManager.STREAM_SYSTEM)
+                    runRemoteInputAction { volumeController.toggleMute(true, AudioManager.STREAM_SYSTEM) }
                 }
                 return true
             }
@@ -546,7 +643,7 @@ class InputService : AccessibilityService() {
         if (event.keyCode == KeyEventAndroid.KEYCODE_POWER) {
             // Perform power dialog action when action is up
             if (event.action == KeyEventAndroid.ACTION_UP) {
-                performGlobalAction(GLOBAL_ACTION_POWER_DIALOG);
+                runRemoteInputAction { performGlobalAction(GLOBAL_ACTION_POWER_DIALOG) }
             }
             return true
         }
@@ -737,7 +834,9 @@ class InputService : AccessibilityService() {
                 AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                 it.toString()
             )
-            success = node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            success = runRemoteInputAction {
+                node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments)
+            } ?: false
         }
         return success
     }
@@ -759,7 +858,9 @@ class InputService : AccessibilityService() {
                     AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT,
                     selectionEnd
                 )
-                success = node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, arguments)
+                success = runRemoteInputAction {
+                    node.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, arguments)
+                } ?: false
                 Log.d(logTag, "Update selection to $selectionStart $selectionEnd success:$success")
             }
         }
@@ -788,18 +889,24 @@ class InputService : AccessibilityService() {
         fakeEditTextForTextStateCalculation?.onPreDraw()
         val layout = fakeEditTextForTextStateCalculation?.getLayout()
         Log.d(logTag, "fakeEditTextForTextStateCalculation layout:$layout")
-        Log.d(logTag, "onServiceConnected!")
+        Log.d(logTag, "onServiceConnected instance:${System.identityHashCode(this)}")
     }
 
     override fun onDestroy() {
-        ctx = null
+        Log.d(logTag, "onDestroy instance:${System.identityHashCode(this)}")
+        if (ctx === this) {
+            ctx = null
+        }
         // Keep this fallback even though onUnbind usually notifies first.
         notifyInputState()
         super.onDestroy()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
-        ctx = null
+        Log.d(logTag, "onUnbind instance:${System.identityHashCode(this)}")
+        if (ctx === this) {
+            ctx = null
+        }
         notifyInputState()
         return super.onUnbind(intent)
     }

@@ -65,7 +65,7 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustPointerInput(kind: Int, mask: Int, x: Int, y: Int) {
-        if (shouldBlockRemoteInput(mediaProjectionRequestPending, mediaProjection != null)) {
+        if (remoteInputBlocked()) {
             return
         }
         // turn on screen with LEFT_DOWN when screen off
@@ -93,7 +93,7 @@ class MainService : Service() {
     @Keep
     @RequiresApi(Build.VERSION_CODES.N)
     fun rustKeyEventInput(input: ByteArray) {
-        if (shouldBlockRemoteInput(mediaProjectionRequestPending, mediaProjection != null)) {
+        if (remoteInputBlocked()) {
             return
         }
         InputService.ctx?.onKeyEvent(input)
@@ -198,7 +198,11 @@ class MainService : Service() {
         private var _isReady = false // media permission ready status
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
-        @Volatile private var mediaProjectionRequestPending = false
+        internal const val MEDIA_PROJECTION_REQUEST_ID = "media_projection_request_id"
+        internal val remoteInputLock = Any()
+        private val mediaProjectionRequests = mutableSetOf<Long>()
+        private var nextMediaProjectionRequestId = 0L
+        @Volatile private var projectionAvailable = false
         val isReady: Boolean
             get() = _isReady
         val isStart: Boolean
@@ -206,11 +210,32 @@ class MainService : Service() {
         val isAudioStart: Boolean
             get() = _isAudioStart
 
-        internal fun setMediaProjectionRequestPending(pending: Boolean) {
-            mediaProjectionRequestPending = pending
+        internal fun beginMediaProjectionRequest(onlyIfNonePending: Boolean = false): Long? {
+            return synchronized(remoteInputLock) {
+                if (onlyIfNonePending && mediaProjectionRequests.isNotEmpty()) {
+                    null
+                } else {
+                    val requestId = ++nextMediaProjectionRequestId
+                    mediaProjectionRequests.add(requestId)
+                    requestId
+                }
+            }
+        }
+
+        internal fun finishMediaProjectionRequest(requestId: Long) {
+            synchronized(remoteInputLock) {
+                mediaProjectionRequests.remove(requestId)
+            }
+        }
+
+        fun remoteInputBlocked(): Boolean {
+            return synchronized(remoteInputLock) {
+                shouldBlockRemoteInput(mediaProjectionRequests.isNotEmpty(), projectionAvailable)
+            }
         }
 
         internal fun shouldBlockRemoteInput(requestPending: Boolean, projectionAvailable: Boolean): Boolean {
+            // Existing capture gains nothing from new consent; this also keeps a stuck request from disabling input forever.
             return !projectionAvailable && requestPending
         }
     }
@@ -254,6 +279,9 @@ class MainService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        synchronized(remoteInputLock) {
+            projectionAvailable = mediaProjection != null
+        }
         Log.d(logTag,"MainService onCreate, sdk int:${Build.VERSION.SDK_INT} reuseVirtualDisplay:$reuseVirtualDisplay")
         FFI.init(this)
         HandlerThread("Service", Process.THREAD_PRIORITY_BACKGROUND).apply {
@@ -386,23 +414,25 @@ class MainService : Service() {
     }
 
     private fun requestMediaProjection(recovery: Boolean = false) {
-        if (mediaProjectionRequestPending) {
-            return
-        }
-        mediaProjectionRequestPending = true
+        val requestId = beginMediaProjectionRequest(onlyIfNonePending = true) ?: return
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
+            putExtra(MEDIA_PROJECTION_REQUEST_ID, requestId)
             flags = Intent.FLAG_ACTIVITY_NEW_TASK
             if (recovery) {
                 putExtra(EXT_MEDIA_PROJECTION_RESULT_RECEIVER, mediaProjectionResultReceiver)
             }
         }
-        startActivity(intent)
+        try {
+            startActivity(intent)
+        } catch (error: RuntimeException) {
+            finishMediaProjectionRequest(requestId)
+            throw error
+        }
     }
 
     @Synchronized
     private fun cancelMediaProjectionRecovery() {
-        mediaProjectionRequestPending = false
         captureRestartPending = false
         captureRestartInVoiceCall = false
     }
@@ -443,7 +473,10 @@ class MainService : Service() {
     private fun releaseMediaProjection() {
         val projection = mediaProjection
         val callback = mediaProjectionCallback
-        mediaProjection = null
+        synchronized(remoteInputLock) {
+            mediaProjection = null
+            projectionAvailable = false
+        }
         mediaProjectionCallback = null
         if (projection != null && callback != null) {
             projection.unregisterCallback(callback)
@@ -469,7 +502,10 @@ class MainService : Service() {
         captureRestartInVoiceCall = restartInVoiceCall
         virtualDisplay?.release()
         virtualDisplay = null
-        mediaProjection = null
+        synchronized(remoteInputLock) {
+            mediaProjection = null
+            projectionAvailable = false
+        }
         mediaProjectionCallback = null
         _isReady = false
         checkMediaPermission()
@@ -520,10 +556,15 @@ class MainService : Service() {
             }
         }
         projection.registerCallback(callback, Handler(Looper.getMainLooper()))
-        mediaProjection = projection
+        synchronized(remoteInputLock) {
+            mediaProjection = projection
+            projectionAvailable = true
+            // A request whose prompt never showed (a blocked background start) would otherwise
+            // stay outstanding and suppress every later recovery request.
+            mediaProjectionRequests.clear()
+        }
         mediaProjectionCallback = callback
         _isReady = true
-        mediaProjectionRequestPending = false
         checkMediaPermission()
         if (restartCapture) {
             captureRestartPending = false

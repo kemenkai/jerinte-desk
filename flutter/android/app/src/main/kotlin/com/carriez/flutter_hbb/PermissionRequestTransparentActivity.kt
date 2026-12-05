@@ -18,6 +18,9 @@ class PermissionRequestTransparentActivity: Activity() {
 
         when (intent.action) {
             ACT_REQUEST_MEDIA_PROJECTION -> {
+                if (savedInstanceState != null) {
+                    return
+                }
                 val mediaProjectionManager =
                     getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -34,11 +37,10 @@ class PermissionRequestTransparentActivity: Activity() {
     }
 
     override fun onDestroy() {
-        // However the consent prompt ended (granted, refused, dismissed, or this activity killed),
-        // nothing is pending any more: remote input is let through again and a later request is
-        // not taken for a duplicate. A granted projection is published by the service.
         if (!isChangingConfigurations) {
-            MainService.setMediaProjectionRequestPending(false)
+            MainService.finishMediaProjectionRequest(
+                intent.getLongExtra(MainService.MEDIA_PROJECTION_REQUEST_ID, 0L)
+            )
         }
         super.onDestroy()
     }

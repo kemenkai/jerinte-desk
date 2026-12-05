@@ -123,11 +123,17 @@ class MainActivity : FlutterActivity() {
 
     private fun requestMediaProjection(keepServiceOnCancel: Boolean = false) {
         keepServiceOnMediaProjectionCancel = keepServiceOnCancel
-        MainService.setMediaProjectionRequestPending(true)
+        val requestId = MainService.beginMediaProjectionRequest() ?: return
         val intent = Intent(this, PermissionRequestTransparentActivity::class.java).apply {
             action = ACT_REQUEST_MEDIA_PROJECTION
+            putExtra(MainService.MEDIA_PROJECTION_REQUEST_ID, requestId)
         }
-        startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+        try {
+            startActivityForResult(intent, REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION)
+        } catch (error: RuntimeException) {
+            MainService.finishMediaProjectionRequest(requestId)
+            throw error
+        }
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -244,7 +250,7 @@ class MainActivity : FlutterActivity() {
             return
         }
         if (requestCode == REQ_INVOKE_PERMISSION_ACTIVITY_MEDIA_PROJECTION && resultCode == RES_FAILED) {
-            MainService.setMediaProjectionRequestPending(false)
+            // The permission activity always finishes after this result; its onDestroy removes only its own request id.
             if (!keepServiceOnMediaProjectionCancel) {
                 flutterMethodChannel?.invokeMethod("on_media_projection_canceled", null)
             }
