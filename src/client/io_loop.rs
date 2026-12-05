@@ -594,12 +594,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             // this loop, so one in progress delays this tick - bounded on WebRTC
                             // by the timeout the stream was built with, not bounded at all on
                             // KCP. The 30s watchdog above shares the loop and the same delay.
+                            // The KCP handle is the initial leg's. In a multipath session that
+                            // leg may be dead while the session lives on another path, so its
+                            // silence counts only while it is the session's one stream.
                             peer_gone = webrtc_suspect_since
                                 .map_or(false, |since| since.elapsed() >= WEBRTC_SUSPECT_GRACE)
-                                || kcp
-                                    .as_ref()
-                                    .and_then(|k| k.peer_silent_for())
-                                    .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT);
+                                || (peer.is_single()
+                                    && kcp
+                                        .as_ref()
+                                        .and_then(|k| k.peer_silent_for())
+                                        .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT));
                             if peer_gone {
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(feature = "flutter")]

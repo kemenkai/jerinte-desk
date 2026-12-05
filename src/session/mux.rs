@@ -794,6 +794,14 @@ impl base::msg_sink::MsgSink for SessionIo {
 }
 
 impl SessionIo {
+    /// Whether this is still one plain stream. Only then do the stream's own liveness hints
+    /// (KCP silence, WebRTC disconnected) speak for the session: once it is multipath the actor
+    /// judges every path, the last one included, and a dead initial leg is just a path that ended.
+    #[inline]
+    pub fn is_single(&self) -> bool {
+        matches!(self, SessionIo::Single(_))
+    }
+
     /// The session's paths now; `None` while it is still a plain stream (one path).
     pub fn paths(&self) -> Option<PathSnapshot> {
         match self {
