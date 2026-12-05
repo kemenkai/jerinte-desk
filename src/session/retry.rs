@@ -83,6 +83,9 @@ pub struct RetryConfig {
     pub quota_sym: usize,
     /// A direct path must carry traffic this long before the backoff restarts.
     pub stable_after: Duration,
+    /// Least time between two symmetric punch requests: the target takes one per source per
+    /// `sym_punch::plan::SOURCE_COOLDOWN` and answers one that comes sooner with nothing.
+    pub sym_spacing: Duration,
 }
 
 impl Default for RetryConfig {
@@ -100,6 +103,9 @@ impl Default for RetryConfig {
             // stop a session behind a symmetric NAT from retrying after its first minutes.
             quota_sym: 12,
             stable_after: s(60),
+            // The cooldown is counted from when the target got the last one; this end counts
+            // from when it sent it, so a margin for the way there.
+            sym_spacing: crate::sym_punch::plan::SOURCE_COOLDOWN + s(2),
         }
     }
 }
@@ -115,6 +121,8 @@ pub struct DirectRetry {
     in_flight: bool,
     direct_since: Option<Instant>,
     requests: VecDeque<(Instant, RetryKind)>,
+    /// The bind, standing for the symmetric punch the initial connect may have sent just before.
+    sym_since_bind: Option<Instant>,
     stopped: Option<StopReason>,
 }
 
@@ -131,6 +139,7 @@ impl DirectRetry {
             in_flight: false,
             direct_since: None,
             requests: VecDeque::new(),
+            sym_since_bind: None,
             stopped: None,
         }
     }
@@ -146,6 +155,7 @@ impl DirectRetry {
     pub fn bound(&mut self, now: Instant, legs_running: bool) {
         let wait = if legs_running { self.cfg.legs_grace } else { self.cfg.grace };
         self.due = Some(now + wait);
+        self.sym_since_bind = Some(now);
     }
 
     /// The initial legs are all done.
@@ -212,6 +222,12 @@ impl DirectRetry {
                 return Decision::Wait(at);
             }
         };
+        // One sent sooner than the target's cooldown allows would be answered with nothing: wait
+        // for its turn rather than spend the slot and the request on it.
+        if let Some(at) = self.sym_ready_at().filter(|at| kind == RetryKind::Sym && now < *at) {
+            self.due = Some(at);
+            return Decision::Wait(at);
+        }
         self.requests.push_back((now, kind));
         self.next_kind = kind.index() + 1;
         self.in_flight = true;
@@ -297,6 +313,13 @@ impl DirectRetry {
     }
 
     /// The next allowed transport in rotation whose quota is not spent.
+    /// When a symmetric punch may go out again: `sym_spacing` after the last one sent (a
+    /// refunded one was not), or after the bind.
+    fn sym_ready_at(&self) -> Option<Instant> {
+        let last = self.requests.iter().rev().find(|(_, k)| *k == RetryKind::Sym).map(|(at, _)| *at);
+        last.max(self.sym_since_bind).map(|at| at + self.cfg.sym_spacing)
+    }
+
     fn pick(&self) -> Option<RetryKind> {
         if self.requests.len() >= self.cfg.quota_total {
             return None;
@@ -569,7 +592,12 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn mp2_retry_rotation_never_yields_tcp_or_webrtc() {
-        let mut r = DirectRetry::new(RetryConfig { backoff: [secs(1); 6], ..Default::default() });
+        // (No sym spacing: the rotation is what is looked at.)
+        let mut r = DirectRetry::new(RetryConfig {
+            backoff: [secs(1); 6],
+            sym_spacing: Duration::ZERO,
+            ..Default::default()
+        });
         // Asking for everything changes nothing for TCP and WebRTC.
         for k in [RetryKind::Udp, RetryKind::Tcp, RetryKind::WebRtc, RetryKind::Sym] {
             r.set_allowed(k, true);
@@ -649,6 +677,61 @@ mod tests {
         assert!(matches!(s.poll(Instant::now()), Decision::Wait(_)));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn mp2_sym_retries_keep_the_targets_source_cooldown() {
+        use RetryKind::*;
+        let spacing = RetryConfig::default().sym_spacing;
+        assert!(spacing > crate::sym_punch::plan::SOURCE_COOLDOWN);
+        let mut s = DirectRetry::new(RetryConfig { backoff: [secs(1); 6], ..Default::default() });
+        s.set_allowed(Udp, false);
+        s.set_allowed(Sym, true);
+        let bound = Instant::now();
+        s.bound(bound, false);
+        // The grace is up, but the initial connect's own punch went out around the bind.
+        advance(secs(5)).await;
+        assert_eq!(s.poll(Instant::now()), Decision::Wait(bound + spacing));
+        advance(bound + spacing - Instant::now()).await;
+        assert_eq!(s.poll(Instant::now()), Decision::Start(Sym));
+        let sent = Instant::now();
+        s.finished(Instant::now(), Outcome::Failed, 0.5);
+        // The backoff (1 s) is shorter than the spacing: the next one waits for the spacing.
+        advance(secs(1)).await;
+        assert_eq!(s.poll(Instant::now()), Decision::Wait(sent + spacing));
+        advance(sent + spacing - Instant::now()).await;
+        assert_eq!(s.poll(Instant::now()), Decision::Start(Sym));
+        // Turned away before it was sent: it does not count, the one before still does.
+        s.not_allowed(Instant::now(), Sym, 0.5);
+        advance(secs(1)).await;
+        assert_eq!(s.poll(Instant::now()), Decision::Start(Sym));
+        // UDP is not held back by it.
+        let mut u = DirectRetry::new(RetryConfig::default());
+        u.bound(Instant::now(), false);
+        advance(secs(5)).await;
+        assert_eq!(u.poll(Instant::now()), Decision::Start(Udp));
+
+        // Behind a symmetric NAT (UDP turned away in every slot): the slot's Sym turn waits for
+        // the spacing, and no backoff step is spent on the wait.
+        let t0 = Instant::now();
+        let mut d = RetryDriver::<u32>::new(t0, false, false, true);
+        assert_eq!(start_when_due(&mut d).await, Udp);
+        assert_eq!(Instant::now(), t0 + secs(5));
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(Udp), 0.5);
+        assert_eq!(start_when_due(&mut d).await, Sym);
+        assert_eq!(Instant::now(), t0 + spacing);
+        d.attempt_failed(Instant::now(), Outcome::Failed, None, 0.5);
+        // The first backoff step (5 s) would come sooner than the spacing allows.
+        assert_eq!(start_when_due(&mut d).await, Udp);
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(Udp), 0.5);
+        assert_eq!(start_when_due(&mut d).await, Sym);
+        assert_eq!(Instant::now(), t0 + spacing * 2);
+        d.attempt_failed(Instant::now(), Outcome::Failed, None, 0.5);
+        // The second step (15 s) is longer than the spacing: as before.
+        assert_eq!(start_when_due(&mut d).await, Udp);
+        d.attempt_failed(Instant::now(), Outcome::Failed, Some(Udp), 0.5);
+        assert_eq!(start_when_due(&mut d).await, Sym);
+        assert_eq!(Instant::now(), t0 + spacing * 2 + secs(15));
+    }
+
     use super::super::{
         mux::{PathInfo, PathSnapshot},
         path::{PathId, PathKind},
@@ -719,6 +802,7 @@ mod tests {
 
         // A transport that could not be tried is not a failure of the network; a policy ban ends it.
         let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
+        d.retry.cfg.sym_spacing = Duration::ZERO;
         assert_eq!(start(&mut d).await, RetryKind::Udp);
         d.attempt_failed(Instant::now(), Outcome::Failed, Some(RetryKind::Udp), 0.5);
         assert_eq!(start(&mut d).await, RetryKind::Sym);
@@ -778,7 +862,7 @@ mod tests {
     async fn mp2_not_allowed_costs_no_quota() {
         // A symmetric punch in its cooldown is turned away before anything is sent, again and
         // again: the sym quota and the total stay whole.
-        let cfg = RetryConfig { backoff: [secs(1); 6], ..Default::default() };
+        let cfg = RetryConfig { backoff: [secs(1); 6], sym_spacing: Duration::ZERO, ..Default::default() };
         let mut d = RetryDriver::<u32>::new(Instant::now(), false, false, true);
         d.retry.cfg = cfg;
         for _ in 0..30 {
@@ -802,6 +886,22 @@ mod tests {
         assert_eq!(d.retry.requests.len(), 1);
     }
 
+    /// Starts at the driver's deadline, following it where it moves (a `Wait`), as the session
+    /// loop does.
+    async fn start_when_due(d: &mut RetryDriver<u32>) -> RetryKind {
+        for _ in 0..3 {
+            if let Some(at) = d.deadline() {
+                advance(at.saturating_duration_since(Instant::now())).await;
+            }
+            match d.poll(Instant::now()) {
+                Decision::Start(k) => return k,
+                Decision::Wait(_) => {}
+                x => panic!("{x:?}"),
+            }
+        }
+        panic!("never started");
+    }
+
     /// Starts at the driver's deadline, at the current instant or after waiting for it.
     async fn start_any(d: &mut RetryDriver<u32>) -> RetryKind {
         if let Some(at) = d.deadline() {
@@ -817,10 +917,11 @@ mod tests {
     async fn mp2_not_allowed_kind_does_not_waste_the_slot() {
         // UDP is never allowed (a symmetric NAT); Sym is. Every backoff slot ends in a Sym
         // attempt: the turned-away UDP turn moves on to it at the same instant.
+        // (No sym spacing here: `mp2_sym_retries_keep_the_targets_source_cooldown` has it.)
         let t0 = Instant::now();
         let mut d = RetryDriver::<u32>::new(t0, false, false, true);
+        d.retry.cfg.sym_spacing = Duration::ZERO;
         let mut sym_at = vec![];
-        // (The Sym quota is 4 per hour.)
         for _ in 0..4 {
             let mut k = start_any(&mut d).await;
             let slot_at = Instant::now();
@@ -848,6 +949,7 @@ mod tests {
     async fn mp2_all_kinds_not_allowed_falls_back_to_backoff() {
         let t0 = Instant::now();
         let mut d = RetryDriver::<u32>::new(t0, false, false, true);
+        d.retry.cfg.sym_spacing = Duration::ZERO;
         let mut slots = vec![];
         for _ in 0..5 {
             let at = d.deadline().expect("a deadline");
