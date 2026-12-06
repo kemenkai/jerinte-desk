@@ -193,7 +193,11 @@ class ServerModel with ChangeNotifier {
 
     // Initial keyboard status is off on mobile
     if (isMobile) {
-      bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
+      bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N').then((_) {
+        // Ask for the service states once this reset is in, so the answer is not overwritten by
+        // it; the service page that also asks may not be built for a while.
+        if (isAndroid) checkService();
+      });
     }
   }
 

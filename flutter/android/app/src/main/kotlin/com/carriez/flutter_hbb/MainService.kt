@@ -344,6 +344,11 @@ class MainService : Service() {
     override fun onTaskRemoved(rootIntent: Intent?) {
         Log.d(logTag, "onTaskRemoved, closing outgoing sessions")
         FFI.closeAllSessions()
+        // Prompts went with the task; one whose activity was reclaimed earlier never finishes.
+        synchronized(remoteInputLock) {
+            mediaProjectionRequests.clear()
+            shownMediaProjectionRequests.clear()
+        }
         super.onTaskRemoved(rootIntent)
     }
 
