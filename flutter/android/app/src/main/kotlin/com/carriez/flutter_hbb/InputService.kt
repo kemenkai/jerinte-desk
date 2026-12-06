@@ -103,6 +103,7 @@ class InputService : AccessibilityService() {
 
     private val wheelActionsQueue = LinkedList<GestureDescription>()
     private var isWheelActionsPolling = false
+    private var wheelPollingTask: TimerTask? = null
     private var isWaitingLongPress = false
 
     private var fakeEditTextForTextStateCalculation: EditText? = null
@@ -118,6 +119,9 @@ class InputService : AccessibilityService() {
         recentActionTask?.cancel()
         recentActionTask = null
         wheelActionsQueue.clear()
+        wheelPollingTask?.cancel()
+        wheelPollingTask = null
+        isWheelActionsPolling = false
         isWaitingLongPress = false
         leftIsDown = false
         touchPath.reset()
@@ -127,15 +131,23 @@ class InputService : AccessibilityService() {
         lastY = 0
     }
 
+    /**
+     * Runs one device effect unless remote input is blocked, in which case everything queued is
+     * dropped. Main thread only. The check is not held across [action]: the effect may be a
+     * blocking binder call (into this very process when its own window has focus), and a prompt
+     * registered in between is not on screen yet for the effect to reach.
+     */
     private inline fun <T> runRemoteInputAction(action: () -> T): T? {
-        return synchronized(MainService.remoteInputLock) {
-            if (MainService.remoteInputBlocked()) {
-                clearRemoteInputState()
-                null
-            } else {
-                action()
-            }
+        if (MainService.remoteInputBlocked()) {
+            clearRemoteInputState()
+            return null
         }
+        return action()
+    }
+
+    /** Drops queued remote input once a consent prompt is being requested. */
+    fun dropQueuedRemoteInputIfBlocked() {
+        mainHandler.post { runRemoteInputAction { } }
     }
 
     /**
@@ -356,37 +368,30 @@ class InputService : AccessibilityService() {
 
     @RequiresApi(Build.VERSION_CODES.N)
     private fun consumeWheelActions() {
-        if (runRemoteInputAction { true } != true) {
-            isWheelActionsPolling = false
-            return
-        }
         if (isWheelActionsPolling) {
             return
-        } else {
-            isWheelActionsPolling = true
         }
-        wheelActionsQueue.poll()?.let {
-            if (runRemoteInputAction { dispatchGesture(it, null, null) } == null) {
-                isWheelActionsPolling = false
-                return
-            }
-            timer.purge()
-            timer.schedule(object : TimerTask() {
-                override fun run() {
-                    mainHandler.post {
-                        if (runRemoteInputAction { true } != true) {
-                            isWheelActionsPolling = false
-                            return@post
-                        }
-                        isWheelActionsPolling = false
-                        consumeWheelActions()
-                    }
-                }
-            }, WHEEL_DURATION + 10)
-        } ?: let {
-            isWheelActionsPolling = false
+        val gesture = wheelActionsQueue.poll() ?: return
+        // A blocked dispatch has already cleared the queue and the polling state.
+        if (runRemoteInputAction { dispatchGesture(gesture, null, null) } == null) {
             return
         }
+        isWheelActionsPolling = true
+        timer.purge()
+        val task = object : TimerTask() {
+            override fun run() {
+                mainHandler.post {
+                    if (wheelPollingTask !== this) {
+                        return@post
+                    }
+                    wheelPollingTask = null
+                    isWheelActionsPolling = false
+                    consumeWheelActions()
+                }
+            }
+        }
+        wheelPollingTask = task
+        timer.schedule(task, WHEEL_DURATION + 10)
     }
 
     @RequiresApi(Build.VERSION_CODES.N)
@@ -590,23 +595,18 @@ class InputService : AccessibilityService() {
                 }
             }
         } else {
-            val handler = Handler(Looper.getMainLooper())
-            handler.post {
-                if (runRemoteInputAction { true } != true) {
-                    return@post
-                }
-                ke?.let { event ->
-                    val possibleNodes = possibleAccessibiltyNodes()
-                    Log.d(logTag, "possibleNodes:$possibleNodes")
-                    for (item in possibleNodes) {
-                        val success = trySendKeyEvent(event, item, textToCommit)
-                        if (success) {
-                            if (keyEvent.getPress()) {
-                                val actionUpEvent = KeyEventAndroid(KeyEventAndroid.ACTION_UP, event.keyCode)
-                                trySendKeyEvent(actionUpEvent, item, textToCommit)
-                            }
-                            break
+            // Already on the main thread: posting again would let later mouse input overtake this key.
+            ke?.let { event ->
+                val possibleNodes = possibleAccessibiltyNodes()
+                Log.d(logTag, "possibleNodes:$possibleNodes")
+                for (item in possibleNodes) {
+                    val success = trySendKeyEvent(event, item, textToCommit)
+                    if (success) {
+                        if (keyEvent.getPress()) {
+                            val actionUpEvent = KeyEventAndroid(KeyEventAndroid.ACTION_UP, event.keyCode)
+                            trySendKeyEvent(actionUpEvent, item, textToCommit)
                         }
+                        break
                     }
                 }
             }

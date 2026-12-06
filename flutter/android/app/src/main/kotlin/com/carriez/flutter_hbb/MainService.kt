@@ -199,8 +199,12 @@ class MainService : Service() {
         private var _isStart = false // screen capture start status
         private var _isAudioStart = false // audio capture start status
         internal const val MEDIA_PROJECTION_REQUEST_ID = "media_projection_request_id"
-        internal val remoteInputLock = Any()
+        // How long a prompt the service asked for may take to show before the request is taken
+        // for one the system silently refused to start from the background.
+        private const val MEDIA_PROJECTION_PROMPT_SHOW_TIMEOUT_MS = 5000L
+        private val remoteInputLock = Any()
         private val mediaProjectionRequests = mutableSetOf<Long>()
+        private val shownMediaProjectionRequests = mutableSetOf<Long>()
         private var nextMediaProjectionRequestId = 0L
         @Volatile private var projectionAvailable = false
         val isReady: Boolean
@@ -211,13 +215,37 @@ class MainService : Service() {
             get() = _isAudioStart
 
         internal fun beginMediaProjectionRequest(onlyIfNonePending: Boolean = false): Long? {
-            return synchronized(remoteInputLock) {
+            val requestId = synchronized(remoteInputLock) {
                 if (onlyIfNonePending && mediaProjectionRequests.isNotEmpty()) {
-                    null
-                } else {
-                    val requestId = ++nextMediaProjectionRequestId
-                    mediaProjectionRequests.add(requestId)
-                    requestId
+                    return null
+                }
+                val id = ++nextMediaProjectionRequestId
+                mediaProjectionRequests.add(id)
+                id
+            }
+            // Input the remote sent before the prompt (a held button, a queued long press) must not
+            // play out while the prompt shows, nor resume half-done once it is gone.
+            InputService.ctx?.dropQueuedRemoteInputIfBlocked()
+            return requestId
+        }
+
+        /** The prompt for [requestId] is on its way to the screen; it stays pending until it finishes. */
+        internal fun mediaProjectionRequestShown(requestId: Long) {
+            if (requestId <= 0L) {
+                return
+            }
+            synchronized(remoteInputLock) {
+                shownMediaProjectionRequests.add(requestId)
+                // Shown after the show timeout dropped it: pending again.
+                mediaProjectionRequests.add(requestId)
+            }
+        }
+
+        /** Drops [requestId] if its prompt never started, e.g. a background start the system refused without an error. */
+        private fun dropMediaProjectionRequestIfNotShown(requestId: Long) {
+            synchronized(remoteInputLock) {
+                if (requestId !in shownMediaProjectionRequests) {
+                    mediaProjectionRequests.remove(requestId)
                 }
             }
         }
@@ -225,6 +253,7 @@ class MainService : Service() {
         internal fun finishMediaProjectionRequest(requestId: Long) {
             synchronized(remoteInputLock) {
                 mediaProjectionRequests.remove(requestId)
+                shownMediaProjectionRequests.remove(requestId)
             }
         }
 
@@ -429,6 +458,10 @@ class MainService : Service() {
             finishMediaProjectionRequest(requestId)
             throw error
         }
+        Handler(Looper.getMainLooper()).postDelayed(
+            { dropMediaProjectionRequestIfNotShown(requestId) },
+            MEDIA_PROJECTION_PROMPT_SHOW_TIMEOUT_MS
+        )
     }
 
     @Synchronized
@@ -559,9 +592,10 @@ class MainService : Service() {
         synchronized(remoteInputLock) {
             mediaProjection = projection
             projectionAvailable = true
-            // A request whose prompt never showed (a blocked background start) would otherwise
-            // stay outstanding and suppress every later recovery request.
+            // Consent is given: whatever prompt is still around (one left in the background, say)
+            // must not suppress a later recovery request.
             mediaProjectionRequests.clear()
+            shownMediaProjectionRequests.clear()
         }
         mediaProjectionCallback = callback
         _isReady = true

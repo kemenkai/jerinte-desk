@@ -182,7 +182,7 @@ class _DropDownAction extends StatelessWidget {
 
 class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
   Timer? _updateTimer;
-  final _metricsCheckStopwatch = Stopwatch();
+  Timer? _metricsCheckTimer;
 
   @override
   void initState() {
@@ -198,19 +198,17 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _updateTimer?.cancel();
+    _metricsCheckTimer?.cancel();
     super.dispose();
   }
 
   @override
   void didChangeMetrics() {
-    if (_metricsCheckStopwatch.isRunning &&
-        _metricsCheckStopwatch.elapsed < const Duration(milliseconds: 500)) {
-      return;
-    }
-    _metricsCheckStopwatch
-      ..reset()
-      ..start();
-    checkService();
+    // A resize (e.g. `wm size`) can come with the accessibility service reconnecting; ask for the
+    // service states again once the metrics have settled.
+    _metricsCheckTimer?.cancel();
+    _metricsCheckTimer =
+        Timer(const Duration(milliseconds: 500), () => checkService());
   }
 
   @override
@@ -1044,7 +1042,6 @@ void androidChannelInit() {
     }
     return "";
   });
-  checkService();
 }
 
 void showScamWarning(BuildContext context, ServerModel serverModel) {

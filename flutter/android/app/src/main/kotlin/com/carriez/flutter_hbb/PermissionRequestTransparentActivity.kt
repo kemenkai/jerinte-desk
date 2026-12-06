@@ -19,8 +19,10 @@ class PermissionRequestTransparentActivity: Activity() {
         when (intent.action) {
             ACT_REQUEST_MEDIA_PROJECTION -> {
                 if (savedInstanceState != null) {
+                    // Recreated while the system prompt is up: its result comes back to this instance.
                     return
                 }
+                MainService.mediaProjectionRequestShown(requestId())
                 val mediaProjectionManager =
                     getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                 val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -37,13 +39,15 @@ class PermissionRequestTransparentActivity: Activity() {
     }
 
     override fun onDestroy() {
-        if (!isChangingConfigurations) {
-            MainService.finishMediaProjectionRequest(
-                intent.getLongExtra(MainService.MEDIA_PROJECTION_REQUEST_ID, 0L)
-            )
+        // Only a finished prompt is over; a configuration change or the system reclaiming this
+        // activity behind the prompt recreates it, and that instance gets the result.
+        if (isFinishing) {
+            MainService.finishMediaProjectionRequest(requestId())
         }
         super.onDestroy()
     }
+
+    private fun requestId() = intent.getLongExtra(MainService.MEDIA_PROJECTION_REQUEST_ID, 0L)
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
