@@ -267,6 +267,7 @@ async fn write(conn: &mut Stream, msg: &RendezvousMessage) -> ResultType<()> {
 /// field already in it (`mark_request`).
 pub async fn run(mut conn: Stream, request: RendezvousMessage, p: LegParams) -> ResultType<LegHit> {
     conn.send(&request).await?;
+    super::plan::note_sent(&p.peer_id);
     let started = Instant::now();
     log::info!(
         "sym punch: request sent (class {:?}, window {}), waiting for the answer for up to {:?}",
@@ -468,6 +469,7 @@ pub async fn run_cone(
     p: ConeParams,
 ) -> ResultType<LegHit> {
     conn.send(&request).await?;
+    super::plan::note_sent(&p.peer_id);
     let started = Instant::now();
     log::info!(
         "sym punch: request sent as a cone end, waiting for the answer for up to {:?}",

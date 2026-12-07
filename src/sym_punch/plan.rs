@@ -54,6 +54,8 @@ pub mod detail {
     pub const RELAY_ONLY: &str = "sym_relay_only";
     pub const KCP_FAIL: &str = "sym_kcp_fail";
     pub const COOLDOWN: &str = "sym_cooldown";
+    /// Fork: skipped because a request went to this peer inside the target's `SOURCE_COOLDOWN`.
+    pub const SOURCE_COOLDOWN: &str = "sym_source_cooldown";
 
     pub fn miss(round: u8) -> Option<&'static str> {
         match round {
@@ -468,12 +470,20 @@ pub fn decide(
     }
 }
 
+fn initial_skip_reason(peer: &str) -> Option<&'static str> {
+    fail_skip_reason(peer).or_else(|| sent_cooldown(peer).map(|_| detail::SOURCE_COOLDOWN))
+}
+
+
 /// `decide` from the live state for `peer`; starts a background NAT test when nothing is cached.
 pub fn decide_for(peer: &str, policy_relay: bool) -> LegDecision {
-    decide_live(peer, policy_relay, fail_skip_reason)
+    decide_live(peer, policy_relay, initial_skip_reason)
 }
 
 /// `decide_for` for an in-session retry: only a capability block of the failure memory counts.
+/// Fork: not `sent_cooldown` either: the retry spaces its own symmetric punches (`sym_spacing`,
+/// counted from the bind), and this end's send time comes a second or more after that, so the
+/// cooldown would turn its due attempt into a skipped one and push its backoff a step further.
 pub fn decide_for_retry(peer: &str, policy_relay: bool) -> LegDecision {
     decide_live(peer, policy_relay, fail_capability_block)
 }
@@ -501,6 +511,15 @@ fn decide_live(
 
 /// The connection's line about the leg: this end's class, and whether the leg starts or why not.
 pub fn log_decision(d: &LegDecision) {
+    log_decision_inner(None, d);
+}
+
+/// Fork: like `log_decision`, adding how long `sent_cooldown` has left when skipped for it.
+pub fn log_decision_for(peer: &str, d: &LegDecision) {
+    log_decision_inner(Some(peer), d);
+}
+
+fn log_decision_inner(peer: Option<&str>, d: &LegDecision) {
     if !enabled() {
         return;
     }
@@ -514,14 +533,18 @@ pub fn log_decision(d: &LegDecision) {
                 if c.ip_varies { " (exit IP varies)" } else { "" }
             )
         });
+    let leg = match (d.wanted, d.skip) {
+        (true, _) => "started".to_owned(),
+        (false, Some(why)) if why == detail::SOURCE_COOLDOWN => match peer.and_then(sent_cooldown) {
+            Some(left) => format!("skipped ({why}, {:.1}s left)", left.as_secs_f32()),
+            None => format!("skipped ({why})"),
+        },
+        (false, Some(why)) => format!("skipped ({why})"),
+        (false, None) => "not wanted".to_owned(),
+    };
     hbb_common::log::info!(
-        "sym punch: own class {}, leg {}",
+        "sym punch: own class {}, leg {leg}",
         class.as_deref().unwrap_or("not measured yet"),
-        match (d.wanted, d.skip) {
-            (true, _) => "started".to_owned(),
-            (false, Some(why)) => format!("skipped ({why})"),
-            (false, None) => "not wanted".to_owned(),
-        }
     );
 }
 
@@ -660,7 +683,55 @@ pub fn note_success(peer: &str) {
 
 /// How long after admitting a request from one source IP the next is refused.
 pub const SOURCE_COOLDOWN: Duration = Duration::from_secs(10);
+/// Fork: controller-side wait between sym requests to the same peer (`SOURCE_COOLDOWN` runs from
+/// target receipt, so +2 s covers transit from send time).
+pub const PEER_COOLDOWN: Duration = Duration::from_secs(SOURCE_COOLDOWN.as_secs() + 2);
 const COOLDOWN_MAX_ENTRIES: usize = 256;
+const SENT_MAX_ENTRIES: usize = 256;
+
+/// Fork: last time a sym request was actually sent to each peer, bounded like `FailMemory`.
+#[derive(Default)]
+pub struct SentMemory(HashMap<String, Instant>);
+
+impl SentMemory {
+    fn remaining(at: Instant, now: Instant) -> Option<Duration> {
+        PEER_COOLDOWN
+            .checked_sub(now.saturating_duration_since(at))
+            .filter(|d| !d.is_zero())
+    }
+
+    pub fn record(&mut self, id: &str, now: Instant) {
+        self.0.retain(|_, at| Self::remaining(*at, now).is_some());
+        if !self.0.contains_key(id) && self.0.len() >= SENT_MAX_ENTRIES {
+            if let Some(oldest) = self.0.iter().min_by_key(|e| *e.1).map(|e| e.0.clone()) {
+                self.0.remove(&oldest);
+            }
+        }
+        self.0.insert(id.to_owned(), now);
+    }
+
+    pub fn cooldown(&mut self, id: &str, now: Instant) -> Option<Duration> {
+        let left = self.0.get(id).and_then(|at| Self::remaining(*at, now));
+        if left.is_none() {
+            self.0.remove(id);
+        }
+        left
+    }
+}
+
+static SENT: Mutex<Option<SentMemory>> = Mutex::new(None);
+
+fn with_sent<R>(f: impl FnOnce(&mut SentMemory) -> R) -> R {
+    f(SENT.lock().unwrap().get_or_insert_with(Default::default))
+}
+
+pub fn note_sent(peer: &str) {
+    with_sent(|m| m.record(peer, Instant::now()));
+}
+
+pub fn sent_cooldown(peer: &str) -> Option<Duration> {
+    with_sent(|m| m.cooldown(peer, Instant::now()))
+}
 
 /// One admission per source IP per `SOURCE_COOLDOWN`: whoever asks hbbs for a punch can make us
 /// open sockets, and the two places are no protection against one source taking both again and
@@ -887,6 +958,83 @@ mod tests {
             m.record(&format!("id{i}"), FailKind::PeerOld, t0 + Duration::from_millis(i as u64));
         }
         assert_eq!(m.0.len(), FAIL_MAX_ENTRIES);
+    }
+
+    #[test]
+    fn sent_memory_tracks_cooldown_expiry_and_bound() {
+        assert_eq!(PEER_COOLDOWN, SOURCE_COOLDOWN + Duration::from_secs(2));
+        let t0 = Instant::now();
+        let mut m = SentMemory::default();
+        assert_eq!(m.cooldown("a", t0), None);
+        m.record("a", t0);
+        assert_eq!(m.cooldown("a", t0), Some(PEER_COOLDOWN));
+        assert_eq!(
+            m.cooldown("a", t0 + Duration::from_secs(3)),
+            Some(PEER_COOLDOWN - Duration::from_secs(3))
+        );
+        assert_eq!(m.cooldown("b", t0 + Duration::from_secs(3)), None);
+        assert_eq!(
+            m.cooldown("a", t0 + PEER_COOLDOWN - Duration::from_millis(1)),
+            Some(Duration::from_millis(1))
+        );
+        assert_eq!(m.cooldown("a", t0 + PEER_COOLDOWN), None, "expired after cooldown");
+        assert!(!m.0.contains_key("a"));
+
+        let mut bounded = SentMemory::default();
+        for i in 0..SENT_MAX_ENTRIES + 50 {
+            bounded.record(&format!("id{i}"), t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(bounded.0.len(), SENT_MAX_ENTRIES);
+        assert_eq!(bounded.cooldown("id0", t0 + Duration::from_secs(1)), None);
+        assert!(bounded
+            .cooldown(&format!("id{}", SENT_MAX_ENTRIES + 49), t0 + Duration::from_secs(1))
+            .is_some());
+
+        let mut purged = SentMemory::default();
+        for i in 0..SENT_MAX_ENTRIES {
+            purged.record(&format!("old{i}"), t0);
+        }
+        purged.record("fresh", t0 + PEER_COOLDOWN);
+        assert_eq!(purged.0.len(), 1);
+        assert!(purged.cooldown("fresh", t0 + PEER_COOLDOWN).is_some());
+    }
+
+    #[test]
+    fn source_cooldown_skips_without_recording_failure() {
+        note_sent("sym-cd-skip");
+        assert!(sent_cooldown("sym-cd-skip").is_some());
+        assert_eq!(initial_skip_reason("sym-cd-skip"), Some(detail::SOURCE_COOLDOWN));
+        assert_eq!(fail_capability_block("sym-cd-skip"), None, "the retry gate ignores it");
+        assert_eq!(fail_skip_reason("sym-cd-skip"), None);
+        assert_eq!(fail_capability_block("sym-cd-skip"), None);
+
+        // Regression: real failures still enter FailMemory and stay separate from retry gate.
+        note_failure("sym-cd-real-fail", FailKind::Other);
+        assert_eq!(fail_skip_reason("sym-cd-real-fail"), None);
+        note_failure("sym-cd-real-fail", FailKind::Other);
+        assert_eq!(fail_skip_reason("sym-cd-real-fail"), Some(detail::COOLDOWN));
+        assert_eq!(initial_skip_reason("sym-cd-real-fail"), Some(detail::COOLDOWN));
+        assert_eq!(fail_capability_block("sym-cd-real-fail"), None);
+
+        // Capability verdict takes precedence over source cooldown.
+        note_sent("sym-cd-cap");
+        note_failure("sym-cd-cap", FailKind::PeerOld);
+        assert_eq!(initial_skip_reason("sym-cd-cap"), Some(detail::PEER_OLD));
+        assert_eq!(fail_capability_block("sym-cd-cap"), Some(detail::PEER_OLD));
+
+        let inc = cls(EasyInc, false);
+        assert_eq!(
+            decide(true, false, false, Some(&inc), Some(detail::SOURCE_COOLDOWN)),
+            LegDecision { wanted: false, skip: Some(detail::SOURCE_COOLDOWN) }
+        );
+        assert_eq!(
+            decide(true, false, false, Some(&inc), None),
+            LegDecision { wanted: true, skip: None }
+        );
+        assert_eq!(
+            decide(true, false, false, Some(&cls(Hard, false)), Some(detail::SOURCE_COOLDOWN)),
+            LegDecision::OFF
+        );
     }
 
     #[test]

@@ -1042,7 +1042,7 @@ impl Client {
             let _ = ready.await;
         }
         let sym = crate::sym_punch::plan::decide_for(peer, interface.is_policy_relay());
-        crate::sym_punch::plan::log_decision(&sym);
+        crate::sym_punch::plan::log_decision_for(peer, &sym);
         let plan = plan_legs(
             force_relay,
             udp_enabled,
@@ -7183,6 +7183,53 @@ mod leg_plan_tests {
         let open = || plan_legs(false, true, true, true, false);
         assert_eq!(open().with_sym_leg(true), LegPlan { sym_leg: true, ..p(true, true, true, false) });
         assert_eq!(open().with_sym_leg(false), p(true, true, true, false));
+    }
+
+    #[test]
+    fn sym_source_cooldown_skips_initial_leg_only() {
+        use crate::sym_punch::{
+            classify::{Classification, NatClass},
+            plan::{decide, detail, LegDecision, SentMemory, PEER_COOLDOWN},
+        };
+        use std::{
+            net::{IpAddr, Ipv4Addr},
+            time::{Duration, Instant},
+        };
+
+        let inc = Classification {
+            class: NatClass::EasyInc,
+            ip_varies: false,
+            exit_ip: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10))),
+            jumps: vec![],
+            extra_gaps: vec![],
+            near: false,
+        };
+        let t0 = Instant::now();
+        let mut sent = SentMemory::default();
+        sent.record("peer-a", t0);
+
+        let skip = sent
+            .cooldown("peer-a", t0 + Duration::from_secs(3))
+            .map(|_| detail::SOURCE_COOLDOWN);
+        let d = decide(true, false, false, Some(&inc), skip);
+        assert_eq!(
+            d,
+            LegDecision { wanted: false, skip: Some(detail::SOURCE_COOLDOWN) }
+        );
+        assert_eq!(
+            plan_legs(false, true, true, true, true).with_sym_leg(d.wanted),
+            p(false, true, false, false)
+        );
+
+        let skip = sent
+            .cooldown("peer-a", t0 + PEER_COOLDOWN)
+            .map(|_| detail::SOURCE_COOLDOWN);
+        let d = decide(true, false, false, Some(&inc), skip);
+        assert_eq!(d, LegDecision { wanted: true, skip: None });
+        assert_eq!(
+            plan_legs(false, true, true, true, true).with_sym_leg(d.wanted),
+            LegPlan { sym_leg: true, ..p(false, true, false, false) }
+        );
     }
 
     #[test]

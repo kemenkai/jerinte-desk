@@ -1533,14 +1533,25 @@ impl RendezvousMediator {
         } else {
             None
         };
-        let Some(slot) = take_sym_slot(std::net::IpAddr::V4(controller), Instant::now()) else {
-            hbb_common::throttled_log!(
-                PUNCH_LOG_INTERVAL,
-                warn,
-                "declined a symmetric punch: {} in flight or the source asked a moment ago",
-                SYM_PUNCHES.max
-            );
-            return None;
+        let slot = match try_take_sym_slot(std::net::IpAddr::V4(controller), Instant::now()) {
+            Ok(slot) => slot,
+            Err(SymDecline::InFlight) => {
+                hbb_common::throttled_log!(
+                    PUNCH_LOG_INTERVAL,
+                    warn,
+                    "declined a symmetric punch: {} already in flight",
+                    SYM_PUNCHES.max
+                );
+                return None;
+            }
+            Err(SymDecline::SourceCooldown) => {
+                hbb_common::throttled_log!(
+                    PUNCH_LOG_INTERVAL,
+                    warn,
+                    "declined a symmetric punch: the source asked a moment ago"
+                );
+                return None;
+            }
         };
         let rz = self.clone();
         let (ph, server) = (ph.clone(), server.clone());
@@ -2313,16 +2324,26 @@ static SYM_PUNCHES: PunchPool = PunchPool::new(2);
 static SYM_SOURCES: std::sync::Mutex<Option<crate::sym_punch::plan::SourceCooldown>> =
     std::sync::Mutex::new(None);
 
+enum SymDecline {
+    InFlight,
+    SourceCooldown,
+}
+
 /// A place for a symmetric-punch answer to a request from `source`: one per source IP per
 /// `SOURCE_COOLDOWN`, and `SYM_PUNCHES` at a time.
-fn take_sym_slot(source: std::net::IpAddr, now: Instant) -> Option<PunchSlot> {
-    let slot = SYM_PUNCHES.take()?;
+fn try_take_sym_slot(source: std::net::IpAddr, now: Instant) -> Result<PunchSlot, SymDecline> {
+    let slot = SYM_PUNCHES.take().ok_or(SymDecline::InFlight)?;
     let admitted = SYM_SOURCES
         .lock()
         .unwrap()
         .get_or_insert_with(Default::default)
         .admit(source, now);
-    admitted.then_some(slot)
+    admitted.then_some(slot).ok_or(SymDecline::SourceCooldown)
+}
+
+#[cfg(test)]
+fn take_sym_slot(source: std::net::IpAddr, now: Instant) -> Option<PunchSlot> {
+    try_take_sym_slot(source, now).ok()
 }
 
 /// The way a symmetric punch's messages (the answer, the S role's hints) leave this end: the
@@ -2463,8 +2484,16 @@ mod tests {
             super::take_sym_slot(ip(1), now).is_none(),
             "the same source inside the cooldown"
         );
+        assert!(matches!(
+            super::try_take_sym_slot(ip(1), now),
+            Err(super::SymDecline::SourceCooldown)
+        ));
         let b = super::take_sym_slot(ip(2), now).expect("second source, second place");
         assert!(super::take_sym_slot(ip(3), now).is_none(), "both places taken");
+        assert!(matches!(
+            super::try_take_sym_slot(ip(3), now),
+            Err(super::SymDecline::InFlight)
+        ));
         drop(a);
         assert!(
             super::take_sym_slot(ip(3), now).is_some(),
