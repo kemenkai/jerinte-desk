@@ -314,7 +314,6 @@ struct DisplayData {
     window_frames: VecDeque<(Instant, bool)>,
     window_waits: VecDeque<(Instant, u64)>,
     window_limited_checks: u8,
-    delivered_kbps: Option<f32>,
     restartable: bool,      // fork: its encoder may be created again for another bitrate
     restart: bool,          // fork: and is to be, for the ratio its video loop now reads
     hardware: bool,         // fork: its encoder is a hardware one, sized for a frame rate

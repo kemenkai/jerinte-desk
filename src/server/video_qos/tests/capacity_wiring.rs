@@ -1794,6 +1794,380 @@ fn restart_only_at_7_2_mbps() -> VideoQoS {
     qos
 }
 
+fn first_cut_from_cumulative_acks(restart_only: bool, phase_ms: u64) -> (u64, f32) {
+    let mut qos = if restart_only {
+        restart_only_at_7_2_mbps()
+    } else {
+        session(7200.0 / BASE_KBPS)
+    };
+    qos.advance_ms(30_000);
+    let started = qos.now();
+    let before = qos.ratio();
+    let mut record_ack = crate::server::connection::video_bytes_ack_tests::ack_rate_recorder();
+    let mut sent = 1_u64;
+    let mut received = 1_u64;
+    let mut sent_in_second = 0_usize;
+    let mut frames_in_second = 0;
+    record_ack(received, sent, started.into());
+
+    // Fork: 50 ms frames and ACKs, a 200 ms in-flight window, and ten seconds at 7.2 Mbps.
+    for elapsed_ms in (50..=15_000).step_by(50) {
+        qos.advance_ms(50);
+        sync(&mut qos);
+        let narrowed = elapsed_ms > 10_000 + phase_ms;
+        let throughput = if narrowed { 2_700_u64 } else { 7_200 };
+        let window_bytes = qos.bitrate() as u64 * 200 / 8;
+        let blocked = sent - received >= window_bytes;
+        if blocked {
+            qos.record_window_wait(DISPLAY, Duration::from_millis(40));
+        } else {
+            let frame_bytes = qos.bitrate() as u64 * 50 / 8;
+            sent += frame_bytes;
+            sent_in_second += frame_bytes as usize;
+            frames_in_second += 1;
+        }
+        qos.record_window_frame(DISPLAY, blocked);
+        received += (sent - received).min(throughput * 50 / 8);
+        let delivered = record_ack(
+            received,
+            sent,
+            (started + Duration::from_millis(elapsed_ms)).into(),
+        );
+        if elapsed_ms % 1_000 != 0 {
+            continue;
+        }
+        qos.update_display_rates_with_ack(
+            DISPLAY,
+            sent_in_second,
+            frames_in_second,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            delivered,
+        );
+        // Fork: VAAPI consumes the same window signal in the video loop's once-a-second step.
+        if restart_only {
+            qos.update_display_data(DISPLAY, frames_in_second);
+        } else {
+            qos.second_ends();
+        }
+        let restarted = qos.take_restart_request(DISPLAY);
+        if qos.ratio() < before {
+            assert_eq!(restarted, restart_only);
+            let output_kbps = BASE_KBPS * qos.ratio();
+            let output_share = if restart_only { 0.85 } else { 0.5 };
+            let cut_rate = output_kbps / output_share;
+            assert!(
+                (cut_rate - delivered.expect("no ACK rate at the cut")).abs() < 10.0,
+                "restart_only={restart_only}, phase={phase_ms}, output={output_kbps}, cut={cut_rate}"
+            );
+            return (elapsed_ms - 10_000, cut_rate);
+        }
+        assert!(!restarted, "unexpected restart before the capacity cut");
+        assert_eq!(qos.ratio(), before, "warm-up must stay at the target");
+        sent_in_second = 0;
+        frames_in_second = 0;
+    }
+    panic!("no cut: restart_only={restart_only}, phase={phase_ms}");
+}
+
+#[test]
+fn vbr_first_window_cut_uses_the_new_cumulative_ack_throughput() {
+    first_window_cut_at_each_ack_phase(false);
+}
+
+#[test]
+fn vaapi_first_window_restart_uses_the_new_cumulative_ack_throughput() {
+    first_window_cut_at_each_ack_phase(true);
+}
+
+fn first_window_cut_at_each_ack_phase(restart_only: bool) {
+    for (phase_ms, expected_cut_ms) in [(50, 2_000), (450, 3_000), (850, 3_000)] {
+        let (cut_ms, cut_rate) = first_cut_from_cumulative_acks(restart_only, phase_ms);
+        assert_eq!(
+            cut_ms, expected_cut_ms,
+            "restart_only={restart_only}, phase={phase_ms}"
+        );
+        // Fork: allow 5% for the 1 s ACK window and 50 ms ACK quantization.
+        assert!(
+            (cut_rate - 2_700.0).abs() <= 2_700.0 * 0.05,
+            "restart_only={restart_only}, phase={phase_ms}, first cut at {cut_ms} ms used {cut_rate} kbps"
+        );
+    }
+}
+
+fn no_false_cut_under_ack_clustering(restart_only: bool) {
+    let mut qos = if restart_only {
+        restart_only_at_7_2_mbps()
+    } else {
+        session(7200.0 / BASE_KBPS)
+    };
+    qos.advance_ms(30_000);
+    let started = qos.now();
+    let before = qos.ratio();
+    let mut record_ack = crate::server::connection::video_bytes_ack_tests::ack_rate_recorder();
+    let mut sent = 1_u64;
+    let mut received = 1_u64;
+    let mut sent_in_second = 0_usize;
+    let mut frames_in_second = 0;
+    record_ack(received, sent, started.into());
+
+    // Fork: 1 s controller tick lands at +950 ms, 350 ms after the 10_600 ms anchor (inside the 200-400 ms EWMA dip).
+    for elapsed_ms in (50..=14_950).step_by(50) {
+        qos.advance_ms(if elapsed_ms == 10_850 { 30 } else { 50 });
+        sync(&mut qos);
+        let frame_bytes = 7_200 * 50 / 8;
+        let window_bytes = qos.bitrate() as u64 * 200 / 8;
+        let blocked = sent - received >= window_bytes;
+        if blocked {
+            qos.record_window_wait(DISPLAY, Duration::from_millis(40));
+        }
+        sent += frame_bytes;
+        sent_in_second += frame_bytes as usize;
+        frames_in_second += 1;
+        qos.record_window_frame(DISPLAY, blocked);
+
+        let mut delivered = None;
+        // Fork: 300 ms RTT bump at 9_700..9_950 keeps the window full across 10_000..10_950 while link capacity stays 8 Mbps.
+        let rtt_bump = (9_700..=9_950).contains(&elapsed_ms);
+        // Fork: 10_650 ms ACK arrives 150 ms late at 10_800 ms, then 10_700..10_800 cluster at 10_820 ms.
+        let ack_delayed = (10_650..=10_750).contains(&elapsed_ms);
+        if elapsed_ms == 10_800 {
+            received += frame_bytes;
+            delivered = record_ack(received, sent, (started + Duration::from_millis(10_800)).into());
+            qos.advance_ms(20);
+            received += 3 * frame_bytes;
+            record_ack(received, sent, (started + Duration::from_millis(10_820)).into());
+        } else if !rtt_bump && !ack_delayed {
+            let link_cap = 8_000 * 50 / 8;
+            received += (sent - received).min(link_cap);
+            delivered = record_ack(
+                received,
+                sent,
+                (started + Duration::from_millis(elapsed_ms)).into(),
+            );
+        }
+
+        if elapsed_ms >= 950 && (elapsed_ms - 950) % 1_000 == 0 {
+            qos.update_display_rates_with_ack(
+                DISPLAY,
+                sent_in_second,
+                frames_in_second,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                delivered,
+            );
+            if restart_only {
+                qos.update_display_data(DISPLAY, frames_in_second);
+            } else {
+                qos.second_ends();
+            }
+            assert!(
+                !qos.take_restart_request(DISPLAY),
+                "false restart on ACK clustering at {elapsed_ms} ms"
+            );
+            assert_eq!(
+                qos.ratio(),
+                before,
+                "false cut on ACK clustering at {elapsed_ms} ms"
+            );
+            sent_in_second = 0;
+            frames_in_second = 0;
+        }
+    }
+}
+
+fn no_false_cut_on_large_keyframe(restart_only: bool) {
+    let mut qos = if restart_only {
+        restart_only_at_7_2_mbps()
+    } else {
+        session(7200.0 / BASE_KBPS)
+    };
+    qos.advance_ms(30_000);
+    let started = qos.now();
+    let before = qos.ratio();
+    let mut record_ack = crate::server::connection::video_bytes_ack_tests::ack_rate_recorder();
+    let mut sent = 1_u64;
+    let mut received = 1_u64;
+    let mut sent_in_second = 0_usize;
+    let mut frames_in_second = 0;
+
+    // Fork: 750 KB keyframe at 10_050 ms blocks the window for 600+ ms on an 8 Mbps link,
+    // followed by 2 seconds of small 3.2 Mbps P-frames. Controller ticks at +100 ms phase.
+    for elapsed_ms in (50..=13_100).step_by(50) {
+        qos.advance_ms(50);
+        sync(&mut qos);
+        let window_bytes = qos.bitrate() as u64 * 200 / 8;
+        let blocked = sent - received >= window_bytes;
+        if blocked {
+            qos.record_window_wait(DISPLAY, Duration::from_millis(50));
+        } else {
+            let frame_bytes = if elapsed_ms == 10_050 {
+                750_000
+            } else if elapsed_ms > 10_050 {
+                3_200 * 50 / 8
+            } else {
+                7_200 * 50 / 8
+            };
+            sent += frame_bytes;
+            sent_in_second += frame_bytes as usize;
+            frames_in_second += 1;
+        }
+        qos.record_window_frame(DISPLAY, blocked);
+
+        let mut delivered = None;
+        if elapsed_ms != 50 && elapsed_ms != 10_050 {
+            let link_cap = 8_000 * 50 / 8;
+            received += (sent - received).min(link_cap);
+            delivered = record_ack(
+                received,
+                sent,
+                (started + Duration::from_millis(elapsed_ms)).into(),
+            );
+        }
+
+        if elapsed_ms >= 100 && (elapsed_ms - 100) % 1_000 == 0 {
+            qos.update_display_rates_with_ack(
+                DISPLAY,
+                sent_in_second,
+                frames_in_second,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                delivered,
+            );
+            if restart_only {
+                qos.update_display_data(DISPLAY, frames_in_second);
+            } else {
+                qos.second_ends();
+            }
+            assert!(
+                !qos.take_restart_request(DISPLAY),
+                "false restart on keyframe at {elapsed_ms} ms"
+            );
+            assert_eq!(
+                qos.ratio(),
+                before,
+                "false cut on keyframe at {elapsed_ms} ms"
+            );
+            sent_in_second = 0;
+            frames_in_second = 0;
+        }
+    }
+}
+
+fn no_false_cut_on_retransmit_ack_stall(restart_only: bool) {
+    let mut qos = if restart_only {
+        restart_only_at_7_2_mbps()
+    } else {
+        session(7200.0 / BASE_KBPS)
+    };
+    qos.advance_ms(30_000);
+    let started = qos.now();
+    let before = qos.ratio();
+    let mut record_ack = crate::server::connection::video_bytes_ack_tests::ack_rate_recorder();
+    let mut sent = 1_u64;
+    let mut received = 1_u64;
+    let mut sent_in_second = 0_usize;
+    let mut frames_in_second = 0;
+    record_ack(received, sent, started.into());
+
+    // Fork: 300 ms pipe latency at 9_700..9_950 keeps the window full across second 11, while a
+    // 300 ms HoL ACK freeze at 10_200..10_450 catches up at once at 10_500 on a sufficient 8 Mbps link.
+    for elapsed_ms in (50..=14_000).step_by(50) {
+        qos.advance_ms(50);
+        sync(&mut qos);
+        let window_bytes = qos.bitrate() as u64 * 200 / 8;
+        let blocked = sent - received >= window_bytes;
+        if blocked {
+            qos.record_window_wait(DISPLAY, Duration::from_millis(50));
+        }
+        let frame_bytes = 7_200 * 50 / 8;
+        sent += frame_bytes;
+        sent_in_second += frame_bytes as usize;
+        frames_in_second += 1;
+        qos.record_window_frame(DISPLAY, blocked);
+
+        let mut delivered = None;
+        let rtt_bump = (9_700..=9_950).contains(&elapsed_ms);
+        let ack_stalled = (10_200..=10_450).contains(&elapsed_ms);
+        if !rtt_bump && !ack_stalled {
+            let link_cap = if elapsed_ms == 10_500 {
+                6 * frame_bytes + 8_000 * 50 / 8
+            } else {
+                8_000 * 50 / 8
+            };
+            received += (sent - received).min(link_cap);
+            delivered = record_ack(
+                received,
+                sent,
+                (started + Duration::from_millis(elapsed_ms)).into(),
+            );
+            if elapsed_ms >= 10_500 {
+                assert!(
+                    delivered.is_some(),
+                    "missing 1 s ACK rate after retransmit catch-up at {elapsed_ms} ms"
+                );
+            }
+        }
+
+        if elapsed_ms % 1_000 == 0 {
+            qos.update_display_rates_with_ack(
+                DISPLAY,
+                sent_in_second,
+                frames_in_second,
+                Duration::ZERO,
+                Duration::from_secs(1),
+                delivered,
+            );
+            if restart_only {
+                qos.update_display_data(DISPLAY, frames_in_second);
+            } else {
+                qos.second_ends();
+            }
+            assert!(
+                !qos.take_restart_request(DISPLAY),
+                "false restart on retransmit ACK stall at {elapsed_ms} ms"
+            );
+            assert_eq!(
+                qos.ratio(),
+                before,
+                "false cut on retransmit ACK stall at {elapsed_ms} ms"
+            );
+            sent_in_second = 0;
+            frames_in_second = 0;
+        }
+    }
+}
+
+#[test]
+fn vbr_does_not_cut_on_ack_clustering() {
+    no_false_cut_under_ack_clustering(false);
+}
+
+#[test]
+fn vaapi_does_not_restart_on_ack_clustering() {
+    no_false_cut_under_ack_clustering(true);
+}
+
+#[test]
+fn vbr_does_not_cut_on_large_keyframe() {
+    no_false_cut_on_large_keyframe(false);
+}
+
+#[test]
+fn vaapi_does_not_restart_on_large_keyframe() {
+    no_false_cut_on_large_keyframe(true);
+}
+
+#[test]
+fn vbr_does_not_cut_on_retransmit_ack_stall() {
+    no_false_cut_on_retransmit_ack_stall(false);
+}
+
+#[test]
+fn vaapi_does_not_restart_on_retransmit_ack_stall() {
+    no_false_cut_on_retransmit_ack_stall(true);
+}
+
 /// A restart-only display (VAAPI) at 7.2 Mbps, as `alternating_second` drives it, with the
 /// once-a-second step of the controller after each second. Returns the seconds until a restart
 /// was asked for, and the ratio it asked for.
