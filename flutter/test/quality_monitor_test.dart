@@ -292,6 +292,7 @@ void main() {
         'sym_deadline',
         'sym_kcp_fail',
         'sym_cooldown',
+        'sym_source_cooldown',
       ];
       expect(kChannelDetailCodes.keys.toList(), emitted);
       for (final code in emitted) {
