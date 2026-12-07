@@ -531,6 +531,8 @@ impl Evidence {
 
 #[derive(Debug, Clone)]
 pub(super) struct Capacity {
+    /// Fork: last subscription boundary and whether its ACK totals describe one stream.
+    topology: Option<(Instant, bool)>,
     /// The target this state belongs to; another target starts over.
     target: Option<f32>,
     /// Climbing from `START_RATIO`, and when it last took a step.
@@ -576,6 +578,7 @@ pub(super) struct Capacity {
 impl Default for Capacity {
     fn default() -> Self {
         Capacity {
+            topology: None,
             target: None,
             starting: false,
             start_step_at: None,
@@ -1008,6 +1011,46 @@ fn window_limited(display: &mut DisplayData, now: Instant) -> bool {
 }
 
 impl VideoQoS {
+    /// Fork: subscription boundaries invalidate measurements, not the running encoder's ratio
+    /// or restart cooldown. Encoder recreation alone never calls this.
+    pub(in crate::server) fn video_subscriptions_changed(&mut self, at: Instant, single: bool) {
+        if self.capacity.topology == Some((at, single)) {
+            return;
+        }
+        self.capacity.forget_ceiling();
+        self.capacity.topology = Some((at, single));
+        self.ratio_cap = None;
+        self.pace_kbps = None;
+        self.window_signal = None;
+        for user in self.users.values_mut() {
+            user.deliveries.clear();
+        }
+        for display in self.displays.values_mut() {
+            display.delivered_kbps = None;
+            display.rates = Default::default();
+            display.window_wait_ms = 0;
+            display.window_blocked = false;
+            display.window_blocked_period = false;
+            display.window_blocked_for = Duration::ZERO;
+            display.window_blocked_at = None;
+            display.window_frames.clear();
+            display.window_waits.clear();
+            display.window_limited_checks = 0;
+        }
+    }
+
+    fn capacity_measurable(&self) -> bool {
+        self.users.len() == 1
+            && self.displays.len() == 1
+            && self.capacity.topology.map_or(true, |(_, single)| single)
+    }
+
+    fn measured_after_topology(&self, interval: Duration) -> bool {
+        self.capacity
+            .topology
+            .map_or(true, |(at, _)| self.since(at) >= interval)
+    }
+
     /// A probe came back, after `delay_ms`. Between the probe before it and this one the
     /// connection wrote `bytes` of video, in `sent` by this side's clock; the viewer says they
     /// reached it in `received`, by its own.
@@ -1019,6 +1062,15 @@ impl VideoQoS {
         received: Duration,
         delay_ms: u32,
     ) {
+        // Fork: the interval starts at the previous probe's send, before this reply's delay.
+        if self.capacity.topology.is_some()
+            && (!self.capacity_measurable()
+                || !self.measured_after_topology(
+                    sent.saturating_add(Duration::from_millis(delay_ms as u64)),
+                ))
+        {
+            return;
+        }
         let at = self.now();
         let Some(user) = self.users.get_mut(&id) else {
             return;
@@ -1053,7 +1105,7 @@ impl VideoQoS {
 
     /// The deliveries alone say the path is full (`Delivered::confirmed`).
     fn confirmed_by_deliveries(&self) -> bool {
-        if self.users.len() != 1 || self.displays.len() != 1 {
+        if !self.capacity_measurable() {
             return false;
         }
         let at_work = self.bitrate() as f32 * AT_WORK;
@@ -1368,7 +1420,7 @@ impl VideoQoS {
     /// One viewer that says when the probes reach it, of one display: the deliveries describe
     /// one path and one encoder.
     fn evidence(&self) -> Option<Evidence> {
-        if self.users.len() != 1 || self.displays.len() != 1 {
+        if !self.capacity_measurable() {
             return None;
         }
         let user = self.users.values().next()?;
@@ -1570,6 +1622,10 @@ impl VideoQoS {
         if secs <= 0.0 {
             return;
         }
+        // Fork: connection ACK totals describe one stream only, measured wholly after the change.
+        let delivered_kbps = delivered_kbps.filter(|_| {
+            self.capacity_measurable() && self.measured_after_topology(elapsed)
+        });
         let nominal = self.bitrate();
         let alone = self.displays.len() == 1;
         // What was sent in a second says something of the encoder at its ratio only if it ran at

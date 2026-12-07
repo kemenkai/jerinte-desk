@@ -546,6 +546,7 @@ struct VideoBytesAckState {
     local_received_at: Option<Instant>,
     local_received_at_ms: u64,
     rate_anchor: Option<(Instant, u64)>,
+    topology_at: Option<std::time::Instant>,
     delivered_kbps: Option<f32>,
     supported: bool,
     over_sent_logged: bool,
@@ -556,6 +557,20 @@ struct VideoBytesAckState {
 }
 
 impl VideoBytesAckState {
+    fn record_on_topology(
+        &mut self,
+        ack: &VideoBytesAck,
+        now: Instant,
+        sent: u64,
+        topology_at: Option<std::time::Instant>,
+    ) {
+        if self.topology_at != topology_at {
+            self.topology_at = topology_at;
+            self.path_changed(false, sent);
+        }
+        self.record(ack, now, sent);
+    }
+
     /// `sent` is what this side has written of video: the viewer cannot have received more.
     fn record(&mut self, ack: &VideoBytesAck, now: Instant, sent: u64) {
         if ack.video_bytes_received == 0 || ack.video_bytes_received <= self.bytes_received {
@@ -649,6 +664,37 @@ mod video_bytes_ack_tests {
         ack.video_bytes_received = 25_000;
         state.record(&ack, first + Duration::from_secs(2), 1 << 40);
         assert_eq!(state.delivered_kbps, Some(60.0));
+    }
+
+    #[test]
+    fn topology_change_requires_a_fresh_ack_interval() {
+        let first = Instant::now();
+        let mut state = VideoBytesAckState::default();
+        let mut ack = VideoBytesAck::new();
+        ack.video_bytes_received = 10_000;
+        state.record_on_topology(&ack, first, 100_000, Some(first.into_std()));
+        ack.video_bytes_received = 20_000;
+        state.record_on_topology(
+            &ack,
+            first + Duration::from_secs(1),
+            100_000,
+            Some(first.into_std()),
+        );
+        assert_eq!(state.delivered_kbps, Some(80.0));
+        let boundary = first + Duration::from_secs(2);
+        ack.video_bytes_received = 30_000;
+        state.record_on_topology(&ack, boundary, 100_000, Some(boundary.into_std()));
+        assert_eq!(state.delivered_kbps, None);
+        assert_eq!(state.in_flight_bytes(100_000), 70_000);
+        ack.video_bytes_received = 35_000;
+        state.record_on_topology(
+            &ack,
+            boundary + Duration::from_secs(1),
+            100_000,
+            Some(boundary.into_std()),
+        );
+        assert_eq!(state.delivered_kbps, Some(40.0));
+        assert_eq!(state.in_flight_bytes(100_000), 65_000);
     }
 
     #[test]
@@ -774,6 +820,21 @@ struct Probes {
 
 impl Probes {
     const EVERY: Duration = video_qos::PROBE_EVERY;
+
+    fn answered_on_topology(
+        &mut self,
+        number: i64,
+        received_at: u64,
+        now: Instant,
+        topology_at: Option<std::time::Instant>,
+    ) -> Option<ProbeReply> {
+        let start = self.answered.as_ref().map(|before| before.sent.into_std());
+        let mut reply = self.answered(number, received_at, now)?;
+        if topology_at.is_some_and(|at| start.map_or(true, |start| start < at)) {
+            reply.delivery = None;
+        }
+        Some(reply)
+    }
 
     /// A probe goes out at `now`, `video_bytes` of video written so far. Returns what to write in
     /// its `TestDelay.time`; `None` when it is not to be sent: one for the delivery alone, to a
@@ -3759,8 +3820,12 @@ impl Connection {
                 let mut msg_out = Message::new();
                 msg_out.set_test_delay(t);
                 self.inner.send(msg_out.into());
-            } else if let Some(reply) = self.probes.answered(t.time, t.received_at, Instant::now())
-            {
+            } else if let Some(reply) = self.probes.answered_on_topology(
+                t.time,
+                t.received_at,
+                Instant::now(),
+                video_service::inflight::topology().0,
+            ) {
                 let mut qos = video_service::VIDEO_QOS.lock().unwrap();
                 // What the path delivered comes first: the delay may call for a cut, and the
                 // cut is sized by it.
@@ -4594,8 +4659,12 @@ impl Connection {
                         );
                     }
                     Some(misc::Union::VideoBytesAck(ack)) => {
-                        self.video_bytes_ack
-                            .record(&ack, Instant::now(), self.video_bytes_sent);
+                        self.video_bytes_ack.record_on_topology(
+                            &ack,
+                            Instant::now(),
+                            self.video_bytes_sent,
+                            video_service::inflight::topology().0,
+                        );
                         self.publish_video_in_flight();
                     }
                     Some(misc::Union::RestartRemoteDevice(_)) => {
@@ -8762,6 +8831,36 @@ mod probe_tests {
             video_bytes,
             received_at,
         }
+    }
+
+    #[test]
+    fn topology_boundary_drops_delivery_but_preserves_primary_delay() {
+        let first = Instant::now();
+        let ms = Duration::from_millis;
+        let boundary = Some((first + ms(250)).into_std());
+        let mut probes = Probes::default();
+        probes.sent(first, 0, true);
+        let reply = probes
+            .answered_on_topology(0, 1_000, first + ms(40), boundary)
+            .unwrap();
+        assert_eq!(
+            (reply.delivery, reply.primary, reply.delay_ms),
+            (None, true, 40)
+        );
+        probes.sent(first + ms(500), 1_000, true);
+        let reply = probes
+            .answered_on_topology(2, 1_500, first + ms(540), boundary)
+            .unwrap();
+        assert_eq!(
+            (reply.delivery, reply.primary, reply.delay_ms),
+            (None, true, 40)
+        );
+        probes.sent(first + ms(1_000), 2_000, true);
+        let reply = probes
+            .answered_on_topology(3, 2_000, first + ms(1_040), boundary)
+            .unwrap();
+        assert_eq!(reply.delivery, Some((1_000, ms(500), ms(500))));
+        assert_eq!((reply.primary, reply.delay_ms), (true, 40));
     }
 
     #[test]

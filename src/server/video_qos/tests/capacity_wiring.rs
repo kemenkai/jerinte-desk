@@ -1876,3 +1876,170 @@ fn one_large_keyframe_holding_three_frames_does_not_cut() {
     qos.advance_ms(30_000);
     assert!(!quiet_seconds(&mut qos, 10, 30, first_three));
 }
+
+#[test]
+fn subscription_topology_forgets_a_learned_window_ceiling_and_suppresses_measurement() {
+    for restart_only in [false, true] {
+        for separate_viewers in [false, true] {
+            let mut qos = if restart_only {
+                restart_only_at_7_2_mbps()
+            } else {
+                session(7200.0 / BASE_KBPS)
+            };
+            qos.advance_ms(30_000);
+            window_second(&mut qos, 500, Some(3_000.0));
+            if restart_only {
+                qos.update_display_data(DISPLAY, 60);
+                assert!(qos.take_restart_request(DISPLAY));
+                recreate(&mut qos);
+            }
+            assert!(qos.capacity.has_ceiling());
+            let down = qos.ratio();
+            assert!(down < 7200.0 / BASE_KBPS);
+            qos.video_subscriptions_changed(qos.now(), false);
+            assert!(!qos.capacity.has_ceiling());
+            assert_eq!(qos.ratio_for_creation(), down);
+            assert_eq!(qos.max_ratio(), 7200.0 / BASE_KBPS);
+            assert_eq!(qos.pace_kbps(), None);
+
+            // Fork: the registry has two subscriptions before its second encoder exists.
+            for _ in 0..3 {
+                window_second(&mut qos, 500, Some(100.0));
+                between(&mut qos, 500, 300, 0.1);
+                between(&mut qos, 500, 850, 0.1);
+                qos.update_display_data(DISPLAY, 60);
+                assert_eq!(qos.ratio(), down);
+                assert!(!qos.capacity.has_ceiling());
+                assert!(!qos.take_restart_request(DISPLAY));
+                assert_eq!(qos.fresh_window_signal(), None);
+            }
+            if separate_viewers {
+                qos.users.insert(2, qos.users[&1].clone());
+            }
+            qos.new_display("second".to_owned());
+            qos.set_support_changing_quality("second", !restart_only);
+            qos.set_restartable("second", restart_only);
+            qos.set_encoder_hardware("second", restart_only, 60);
+            window_second(&mut qos, 500, Some(100.0));
+            between(&mut qos, 500, 300, 0.1);
+            between(&mut qos, 500, 850, 0.1);
+            qos.update_display_data(DISPLAY, 60);
+            assert_eq!(qos.ratio(), down);
+            assert!(!qos.capacity.has_ceiling());
+            assert!(!qos.take_restart_request(DISPLAY));
+            assert!(!qos.take_restart_request("second"));
+            qos.remove_display("second");
+            qos.users.remove(&2);
+            let returned_at = qos.now();
+            qos.video_subscriptions_changed(returned_at, true);
+            assert_eq!(qos.ratio_for_creation(), down);
+            assert_eq!(qos.fresh_window_signal(), None);
+            qos.advance_ms(5_000);
+            window_second(&mut qos, 500, Some(100.0));
+            if restart_only {
+                qos.update_display_data(DISPLAY, 60);
+                assert!(qos.take_restart_request(DISPLAY));
+            }
+            assert!(qos.capacity.has_ceiling());
+            assert!(qos.ratio() < down);
+            qos.video_subscriptions_changed(returned_at, true);
+            assert!(qos.capacity.has_ceiling(), "a delayed duplicate notification");
+        }
+    }
+}
+
+#[test]
+fn subscription_return_requires_wholly_fresh_ack_and_probe_intervals() {
+    for restart_only in [false, true] {
+        let mut qos = if restart_only {
+            restart_only_at_7_2_mbps()
+        } else {
+            session(7200.0 / BASE_KBPS)
+        };
+        qos.advance_ms(30_000);
+        window_second(&mut qos, 500, Some(3_000.0));
+        between(&mut qos, 500, 300, 0.1);
+        qos.video_subscriptions_changed(qos.now(), false);
+        qos.video_subscriptions_changed(qos.now(), true);
+        let before = qos.ratio();
+        qos.update_display_data(DISPLAY, 60);
+        assert_eq!(qos.ratio(), before);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert!(!qos.capacity.has_ceiling());
+
+        // Fork: this ACK second straddles the boundary despite ending after it.
+        qos.advance_ms(700);
+        qos.record_window_wait(DISPLAY, Duration::from_millis(700));
+        for _ in 0..10 {
+            qos.record_window_frame(DISPLAY, true);
+        }
+        qos.update_display_rates_with_ack(
+            DISPLAY,
+            800_000,
+            60,
+            Duration::ZERO,
+            Duration::from_secs(1),
+            Some(100.0),
+        );
+        qos.update_display_data(DISPLAY, 60);
+        assert_eq!(qos.ratio(), before);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.fresh_window_signal(), None);
+        assert!(!qos.capacity.has_ceiling());
+
+        // Fork: 1.2 s since return covers the 500 ms send interval, but not its 850 ms delay.
+        between(&mut qos, 500, 850, 0.1);
+        between(&mut qos, 500, 850, 0.1);
+        qos.update_display_data(DISPLAY, 60);
+        assert_eq!(qos.ratio(), before);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert!(!qos.capacity.has_ceiling(), "only one wholly fresh probe");
+        between(&mut qos, 500, 850, 0.1);
+        if restart_only {
+            qos.update_display_data(DISPLAY, 60);
+            assert!(qos.take_restart_request(DISPLAY));
+        }
+        assert!(qos.capacity.has_ceiling());
+        assert!(qos.ratio() < before);
+    }
+}
+
+#[test]
+fn vaapi_recreation_keeps_the_ceiling_and_topology_keeps_its_creation_cooldown() {
+    let mut qos = restart_only_at_7_2_mbps();
+    qos.advance_ms(30_000);
+    window_second(&mut qos, 500, Some(3_000.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    let down = qos.ratio();
+    recreate(&mut qos);
+    assert!(qos.capacity.has_ceiling());
+    assert_eq!(qos.ratio_for_creation(), down);
+    qos.advance_ms(2_000);
+    qos.video_subscriptions_changed(qos.now(), true);
+    assert_eq!(qos.ratio_for_creation(), down);
+    window_second(&mut qos, 500, Some(1_500.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(!qos.take_restart_request(DISPLAY), "3.7 s since creation");
+    assert!(!qos.capacity.has_ceiling());
+    assert_eq!(qos.ratio(), down);
+    qos.advance_ms(1_400);
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY), "5.1 s since creation");
+    assert!(qos.ratio() < down);
+    let lower = qos.ratio();
+    recreate(&mut qos);
+    assert!(qos.capacity.has_ceiling());
+    assert_eq!(qos.ratio_for_creation(), lower);
+    for _ in 0..2 {
+        window_second(&mut qos, 500, Some(750.0));
+        qos.update_display_data(DISPLAY, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), lower);
+        assert!(qos.capacity.has_ceiling());
+    }
+    window_second(&mut qos, 500, Some(750.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY), "new creation's 5 s cooldown");
+    assert!(qos.ratio() < lower);
+}

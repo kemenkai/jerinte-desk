@@ -111,28 +111,36 @@ impl<T: Subscriber + From<ConnInner>> Service for ServiceTmpl<T> {
         if lock.subscribes.get(&sub.id()).is_some() {
             return;
         }
-        video_service::inflight::subscribe_service(&lock.name, sub.id());
+        let changed = video_service::inflight::subscribe_service(&lock.name, sub.id());
         if lock.need_snapshot {
             lock.new_subscribes.insert(sub.id(), sub.into());
         } else {
             lock.subscribes.insert(sub.id(), sub.into());
         }
+        drop(lock);
+        if changed {
+            video_service::inflight::subscriptions_changed();
+        }
     }
 
     fn on_unsubscribe(&self, id: i32) {
-        let unwatched = {
+        let (unwatched, changed) = {
             let mut lock = self.0.write().unwrap();
             let removed =
                 lock.subscribes.remove(&id).is_some() || lock.new_subscribes.remove(&id).is_some();
-            video_service::inflight::unsubscribe_service(&lock.name, id);
+            let changed = video_service::inflight::unsubscribe_service(&lock.name, id);
             // Only for one that was subscribed: a connection that ends unsubscribes from every
             // service, watched or not.
-            if removed && !lock.has_subscribes() {
+            let unwatched = if removed && !lock.has_subscribes() {
                 lock.on_unwatched.clone()
             } else {
                 None
-            }
+            };
+            (unwatched, changed)
         };
+        if changed {
+            video_service::inflight::subscriptions_changed();
+        }
         // Outside the lock: the callback may well look at the service again.
         if let Some(unwatched) = unwatched {
             unwatched();

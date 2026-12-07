@@ -84,6 +84,7 @@ impl ConnectionState {
 struct Registry {
     connections: HashMap<i32, Arc<ConnectionState>>,
     subscriptions: HashMap<Subscription, HashMap<i32, Arc<ConnectionState>>>,
+    topology_at: Option<Instant>,
     /// The window each streaming display last worked out, in bytes. A connection carries all
     /// its displays' frames, so it is held at the sum of the windows of those it subscribes to.
     windows: HashMap<Subscription, u64>,
@@ -106,9 +107,23 @@ fn parse_service(name: &str) -> Option<Subscription> {
     })
 }
 
-pub(in crate::server) fn subscribe_service(name: &str, id: i32) {
+pub(in crate::server) fn topology() -> (Option<Instant>, bool) {
+    let registry = REGISTRY.lock().unwrap();
+    let single = registry.connections.len() == 1 && registry.subscriptions.len() == 1;
+    (registry.topology_at, single)
+}
+
+pub(in crate::server) fn subscriptions_changed() {
+    let mut qos = super::VIDEO_QOS.lock().unwrap();
+    let (at, single) = topology();
+    if let Some(at) = at {
+        qos.video_subscriptions_changed(at, single);
+    }
+}
+
+pub(in crate::server) fn subscribe_service(name: &str, id: i32) -> bool {
     let Some(key) = parse_service(name) else {
-        return;
+        return false;
     };
     let mut registry = REGISTRY.lock().unwrap();
     let state = registry
@@ -117,21 +132,28 @@ pub(in crate::server) fn subscribe_service(name: &str, id: i32) {
         .or_insert_with(|| Arc::new(ConnectionState::new()))
         .clone();
     state.subscribe(key);
-    registry
+    let changed = registry
         .subscriptions
         .entry(key)
         .or_default()
-        .insert(id, state);
+        .insert(id, state)
+        .is_none();
+    if changed {
+        registry.topology_at = Some(Instant::now());
+    }
+    changed
 }
 
-pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
+pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) -> bool {
     let Some(key) = parse_service(name) else {
-        return;
+        return false;
     };
     let mut guard = REGISTRY.lock().unwrap();
     let registry = &mut *guard;
+    let mut changed = false;
     if let Some(subscribers) = registry.subscriptions.get_mut(&key) {
         if let Some(state) = subscribers.remove(&id) {
+            changed = true;
             state.unsubscribe(key);
             if state.subscriptions.lock().unwrap().is_empty() {
                 registry.connections.remove(&id);
@@ -143,6 +165,10 @@ pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
             registry.windows.remove(&key);
         }
     }
+    if changed {
+        registry.topology_at = Some(Instant::now());
+    }
+    changed
 }
 
 pub(in crate::server) fn publish(
@@ -178,12 +204,18 @@ pub(in crate::server) fn publish(
 pub(super) fn slowest_delivered_kbps(source: VideoSource, display: usize) -> Option<f32> {
     let now_ms = hbb_common::get_time() as u64;
     let registry = REGISTRY.lock().unwrap();
+    if registry.connections.len() != 1 || registry.subscriptions.len() != 1 {
+        return None;
+    }
     let states = registry
         .subscriptions
         .get(&(source, display))?
         .values()
         .filter(|state| !state.closed.load(Ordering::Acquire) && state.supported())
         .map(|state| {
+            if state.last_ack()? < registry.topology_at? {
+                return None;
+            }
             (now_ms.saturating_sub(state.last_ack_ms.load(Ordering::Acquire))
                 <= ACK_RATE_MAX_AGE.as_millis() as u64)
                 .then(|| state.delivered_kbps())
@@ -211,6 +243,9 @@ pub(in crate::server) fn remove_connection(id: i32) {
     } = &mut *registry;
     windows.retain(|key, _| subscriptions.contains_key(key));
     state.close();
+    registry.topology_at = Some(Instant::now());
+    drop(registry);
+    subscriptions_changed();
 }
 
 pub(super) fn subscriber_ids(source: VideoSource, display: usize) -> Vec<i32> {
@@ -335,6 +370,21 @@ mod tests {
         assert!(!blocked(1_001, false, 1_000));
         assert!(!blocked(1_000, true, 1_000));
         assert!(blocked(1_001, true, 1_000));
+    }
+
+    #[test]
+    fn subscription_changes_exclude_duplicates_and_invalid_removals() {
+        let connection = id();
+        assert!(!subscribe_service("audio", connection));
+        assert!(!unsubscribe_service("audio", connection));
+        assert!(!unsubscribe_service("monitor114", connection));
+        assert!(subscribe_service("monitor114", connection));
+        assert!(!subscribe_service("monitor114", connection));
+        assert!(!unsubscribe_service("camera114", connection));
+        assert!(subscribe_service("camera114", connection));
+        assert!(unsubscribe_service("monitor114", connection));
+        assert!(!unsubscribe_service("monitor114", connection));
+        assert!(unsubscribe_service("camera114", connection));
     }
 
     #[test]
