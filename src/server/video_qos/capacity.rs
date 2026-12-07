@@ -1594,16 +1594,6 @@ impl VideoQoS {
         let window_blocked = display.window_wait_ms >= WINDOW_WAIT_MEANINGFUL_MS;
         display.window_blocked_period = window_blocked;
         display.window_wait_ms = 0;
-        let delivered_kbps = delivered_kbps.map(|sample| {
-            let smoothed = display
-                .delivered_kbps
-                .map_or(sample, |previous| previous * 0.5 + sample * 0.5);
-            display.delivered_kbps = Some(smoothed);
-            smoothed
-        });
-        if delivered_kbps.is_none() {
-            display.delivered_kbps = None;
-        }
         display.rates.push(
             (sent_bytes as f32 * 8.0 / 1000.0 / secs) as u32,
             held_up.as_secs_f32() / secs,

@@ -537,7 +537,17 @@ impl Subscriber for ConnInner {
 
 const TEST_DELAY_TIMEOUT: Duration = Duration::from_secs(1);
 
-const VIDEO_RATE_WINDOW: Duration = Duration::from_millis(200);
+fn test_delay_interval() -> time::Interval {
+    let mut timer = time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT);
+    // Fork: a late probe resumes its cadence without dropping a tick or replaying old ticks.
+    timer.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    timer
+}
+
+const VIDEO_RATE_WINDOW: Duration = Duration::from_secs(1);
+const VIDEO_RATE_HISTORY: Duration = Duration::from_millis(1_200);
+const VIDEO_RATE_MIN_SPAN: Duration = Duration::from_millis(800);
+const VIDEO_RATE_MAX_SAMPLES: usize = 128;
 
 #[derive(Debug, Default)]
 struct VideoBytesAckState {
@@ -545,7 +555,7 @@ struct VideoBytesAckState {
     received_at_ms: u64,
     local_received_at: Option<Instant>,
     local_received_at_ms: u64,
-    rate_anchor: Option<(Instant, u64)>,
+    rate_samples: std::collections::VecDeque<(Instant, u64)>,
     delivered_kbps: Option<f32>,
     supported: bool,
     over_sent_logged: bool,
@@ -570,21 +580,42 @@ impl VideoBytesAckState {
             }
             return;
         }
-        // Rate over at least VIDEO_RATE_WINDOW of local ACK arrivals (ACKs come every ~50 ms,
-        // too short for one sample), smoothed with the previous window.
-        match self.rate_anchor {
-            None => self.rate_anchor = Some((now, ack.video_bytes_received)),
-            Some((at, bytes)) => {
-                let elapsed = now.saturating_duration_since(at);
-                if elapsed >= VIDEO_RATE_WINDOW {
-                    let sample = (ack.video_bytes_received - bytes) as f32 * 8.0
-                        / elapsed.as_millis().max(1) as f32;
-                    self.delivered_kbps =
-                        Some(self.delivered_kbps.map_or(sample, |p| p * 0.5 + sample * 0.5));
-                    self.rate_anchor = Some((now, ack.video_bytes_received));
-                }
-            }
+        // Fork: rate over the last whole second of local ACK progress (keeping ~1.2 s of points).
+        // Yield None below 800 ms so startup, path changes, or >1.2 s gaps do not emit partial or stale rates.
+        while self
+            .rate_samples
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > VIDEO_RATE_HISTORY)
+        {
+            self.rate_samples.pop_front();
         }
+        if let Some(last) = self
+            .rate_samples
+            .back_mut()
+            .filter(|(at, _)| now.saturating_duration_since(*at) < Duration::from_millis(1))
+        {
+            last.1 = ack.video_bytes_received;
+        } else {
+            if self.rate_samples.len() >= VIDEO_RATE_MAX_SAMPLES {
+                self.rate_samples.pop_front();
+            }
+            self.rate_samples.push_back((now, ack.video_bytes_received));
+        }
+        let anchor = self
+            .rate_samples
+            .iter()
+            .rev()
+            .find(|(at, _)| now.saturating_duration_since(*at) >= VIDEO_RATE_WINDOW)
+            .or_else(|| {
+                self.rate_samples
+                    .front()
+                    .filter(|(at, _)| now.saturating_duration_since(*at) >= VIDEO_RATE_MIN_SPAN)
+            });
+        self.delivered_kbps = anchor.and_then(|(at, bytes)| {
+            let span = now.saturating_duration_since(*at).as_secs_f64();
+            let delta = ack.video_bytes_received.saturating_sub(*bytes);
+            (span > 0.0 && delta > 0).then(|| (delta as f64 * 8.0 / 1000.0 / span) as f32)
+        });
         self.bytes_received = ack.video_bytes_received;
         // Late arrivals from the old path close the gap that was forgiven: it never exceeds
         // what is still missing.
@@ -605,7 +636,7 @@ impl VideoBytesAckState {
     /// path had taken and the viewer had not ACKed is gone with it, and stops counting as in
     /// flight; a switch that went through its marker loses nothing and leaves the count alone.
     fn path_changed(&mut self, lossy: bool, sent: u64) {
-        self.rate_anchor = None;
+        self.rate_samples.clear();
         self.delivered_kbps = None;
         if lossy {
             self.forgiven = sent.saturating_sub(self.bytes_received);
@@ -614,8 +645,18 @@ impl VideoBytesAckState {
 }
 
 #[cfg(test)]
-mod video_bytes_ack_tests {
+pub(super) mod video_bytes_ack_tests {
     use super::*;
+
+    pub(in crate::server) fn ack_rate_recorder() -> impl FnMut(u64, u64, Instant) -> Option<f32> {
+        let mut state = VideoBytesAckState::default();
+        move |received, sent, now| {
+            let mut ack = VideoBytesAck::new();
+            ack.video_bytes_received = received;
+            state.record(&ack, now, sent);
+            state.delivered_kbps
+        }
+    }
 
     #[test]
     fn cumulative_ack_is_monotonic_and_reports_in_flight_bytes() {
@@ -637,18 +678,33 @@ mod video_bytes_ack_tests {
     }
 
     #[test]
-    fn delivered_rate_uses_ack_progress_and_smooths_samples() {
+    fn delivered_rate_uses_last_second_cumulative_acks() {
         let first = Instant::now();
         let mut state = VideoBytesAckState::default();
         let mut ack = VideoBytesAck::new();
         ack.video_bytes_received = 10_000;
         state.record(&ack, first, 1 << 40);
+        assert_eq!(state.delivered_kbps, None);
+        ack.video_bytes_received = 17_990;
+        state.record(&ack, first + Duration::from_millis(799), 1 << 40);
+        assert_eq!(state.delivered_kbps, None);
         ack.video_bytes_received = 20_000;
         state.record(&ack, first + Duration::from_secs(1), 1 << 40);
         assert_eq!(state.delivered_kbps, Some(80.0));
         ack.video_bytes_received = 25_000;
         state.record(&ack, first + Duration::from_secs(2), 1 << 40);
-        assert_eq!(state.delivered_kbps, Some(60.0));
+        assert_eq!(state.delivered_kbps, Some(40.0));
+
+        // Sample history is bounded even under dense sub-second ACK bursts.
+        for i in 1..=(VIDEO_RATE_MAX_SAMPLES as u64 + 32) {
+            ack.video_bytes_received += 100;
+            state.record(
+                &ack,
+                first + Duration::from_secs(2) + Duration::from_millis(i * 2),
+                1 << 40,
+            );
+        }
+        assert!(state.rate_samples.len() <= VIDEO_RATE_MAX_SAMPLES);
     }
 
     #[test]
@@ -1103,8 +1159,7 @@ impl Connection {
         if !conn.privacy_mode {
             conn.send_permission(Permission::PrivacyMode, false).await;
         }
-        let mut test_delay_timer =
-            crate::rustdesk_interval(time::interval_at(Instant::now(), TEST_DELAY_TIMEOUT));
+        let mut test_delay_timer = test_delay_interval();
         // Fork: when the next probe between that timer's ticks goes out (`Probes`).
         let probe_between = time::sleep_until(Instant::now());
         tokio::pin!(probe_between);
@@ -8756,6 +8811,55 @@ pub(crate) mod test {
 mod probe_tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn late_probe_timer_keeps_the_next_tick_without_replaying_missed_ticks() {
+        use hbb_common::futures::FutureExt;
+
+        let started = Instant::now();
+        let mut timer = test_delay_interval();
+        let mut probes = Probes::default();
+        probes.reports = true;
+        timer.tick().await;
+
+        // Fork: the 1.0 s tick is handled at 1.2 s after a blocked send.
+        time::advance(Duration::from_millis(1_200)).await;
+        assert!(timer.tick().now_or_never().is_some());
+        assert_eq!(probes.sent(Instant::now(), 0, true), Some(1));
+        assert_eq!(
+            probes.timer_ticked(Instant::now(), true),
+            Some(started + Duration::from_millis(1_700))
+        );
+        time::advance(Duration::from_millis(500)).await;
+        assert_eq!(probes.sent(Instant::now(), 0, false), Some(2));
+        assert_eq!(probes.between_done(), None);
+
+        time::advance(Duration::from_millis(300)).await;
+        assert!(timer.tick().now_or_never().is_none());
+        time::advance(Duration::from_millis(200)).await;
+        assert!(timer.tick().now_or_never().is_some());
+        assert_eq!(probes.sent(Instant::now(), 0, true), Some(3));
+        assert_eq!(
+            probes.timer_ticked(Instant::now(), true),
+            Some(started + Duration::from_millis(2_700))
+        );
+        time::advance(Duration::from_millis(500)).await;
+        assert_eq!(probes.sent(Instant::now(), 0, false), Some(4));
+        assert_eq!(probes.between_done(), None);
+        time::advance(Duration::from_millis(300)).await;
+        assert!(timer.tick().now_or_never().is_none());
+        time::advance(Duration::from_millis(200)).await;
+        assert!(timer.tick().now_or_never().is_some());
+
+        // Fork: after several missed periods, only one tick is ready, then a full period waits.
+        time::advance(Duration::from_millis(3_200)).await;
+        assert!(timer.tick().now_or_never().is_some());
+        assert!(timer.tick().now_or_never().is_none());
+        time::advance(Duration::from_millis(999)).await;
+        assert!(timer.tick().now_or_never().is_none());
+        time::advance(Duration::from_millis(1)).await;
+        assert!(timer.tick().now_or_never().is_some());
+    }
+
     fn probe(sent: Instant, video_bytes: u64, received_at: u64) -> AnsweredProbe {
         AnsweredProbe {
             sent,
@@ -9074,17 +9178,19 @@ mod mp2_switch_tests {
         let mut state = VideoBytesAckState::default();
         let t = Instant::now();
         state.record(&ack(10_000, 1), t, 100_000);
-        state.record(&ack(60_000, 2), t + ms(250), 100_000);
+        state.record(&ack(60_000, 2), t + ms(1_000), 100_000);
         assert!(state.delivered_kbps.is_some());
         state.path_changed(false, 100_000);
-        assert!(state.delivered_kbps.is_none() && state.rate_anchor.is_none());
+        assert!(state.delivered_kbps.is_none() && state.rate_samples.is_empty());
         assert_eq!(state.bytes_received, 60_000);
-        state.record(&ack(50_000, 3), t + ms(300), 100_000);
+        state.record(&ack(50_000, 3), t + ms(1_050), 100_000);
         assert_eq!(state.bytes_received, 60_000);
         // The new path's rate comes from its own ACKs.
-        state.record(&ack(70_000, 4), t + ms(400), 100_000);
+        state.record(&ack(70_000, 4), t + ms(1_100), 100_000);
         assert!(state.delivered_kbps.is_none());
-        state.record(&ack(90_000, 5), t + ms(650), 100_000);
+        state.record(&ack(80_000, 5), t + ms(1_350), 100_000);
+        assert!(state.delivered_kbps.is_none());
+        state.record(&ack(90_000, 6), t + ms(2_100), 100_000);
         assert!(state.delivered_kbps.is_some());
     }
 
