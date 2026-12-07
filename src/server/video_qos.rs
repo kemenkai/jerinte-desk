@@ -892,6 +892,7 @@ impl VideoQoS {
         let mut v = current_ratio;
         // Whether the way up follows the table below, as it does without measured rates.
         let mut table_raise = true;
+        let mut cut_source = "delay";
 
         // Three bad replies in a row confirm congestion; with a bitrate-targeted
         // encoder the bitrate is then the only thing that drains the queue, so it
@@ -901,6 +902,7 @@ impl VideoQoS {
             // nothing further while the queue of such a cut is being sent; else by the table.
             v = self
                 .cut_by_delivery(current_ratio, min)
+                .map(|ratio| { cut_source = "probe"; ratio })
                 .unwrap_or(current_ratio * factor);
             self.capacity.end_start();
         } else if self.capacity.starting() {
@@ -952,6 +954,7 @@ impl VideoQoS {
             }
         }
         self.ratio = v.clamp(min, max);
+        if reduction.is_some() && self.ratio < current_ratio { self.log_cut(cut_source, None, current_ratio, self.ratio); }
         self.note_ratio_change(current_ratio, asked, reduction.is_some());
         self.reset_send_counters();
         self.adjust_ratio_instant = self.now();

@@ -541,6 +541,7 @@ const VIDEO_RATE_WINDOW: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Default)]
 struct VideoBytesAckState {
+    diagnostic_generation: u64,
     bytes_received: u64,
     received_at_ms: u64,
     local_received_at: Option<Instant>,
@@ -605,6 +606,7 @@ impl VideoBytesAckState {
     /// path had taken and the viewer had not ACKed is gone with it, and stops counting as in
     /// flight; a switch that went through its marker loses nothing and leaves the count alone.
     fn path_changed(&mut self, lossy: bool, sent: u64) {
+        self.diagnostic_generation = self.diagnostic_generation.saturating_add(1);
         self.rate_anchor = None;
         self.delivered_kbps = None;
         if lossy {
@@ -911,6 +913,7 @@ impl Connection {
             self.video_bytes_ack.delivered_kbps,
             Some(self.video_bytes_ack.local_received_at_ms),
         );
+        video_service::inflight::diagnose(self.inner.id(), self.video_bytes_sent, self.video_bytes_ack.bytes_received, self.video_bytes_ack.received_at_ms, self.video_bytes_ack.diagnostic_generation);
     }
 
     pub async fn start(
@@ -1553,6 +1556,7 @@ impl Connection {
                         value.union.as_ref(),
                         Some(message::Union::VideoFrame(_))
                     ) {
+                        video_service::inflight::diagnose(conn.inner.id(), conn.video_bytes_sent, conn.video_bytes_ack.bytes_received, conn.video_bytes_ack.received_at_ms, conn.video_bytes_ack.diagnostic_generation);
                         conn.video_bytes_sent += value.compute_size();
                         conn.publish_video_in_flight();
                     }
@@ -4594,6 +4598,7 @@ impl Connection {
                         );
                     }
                     Some(misc::Union::VideoBytesAck(ack)) => {
+                        video_service::inflight::diagnose(self.inner.id(), self.video_bytes_sent, self.video_bytes_ack.bytes_received, self.video_bytes_ack.received_at_ms, self.video_bytes_ack.diagnostic_generation);
                         self.video_bytes_ack
                             .record(&ack, Instant::now(), self.video_bytes_sent);
                         self.publish_video_in_flight();

@@ -21,7 +21,49 @@ const ACK_STALE_MS: u64 = 3_000;
 
 type Subscription = (VideoSource, usize);
 
+// Fork: observation only; integrate the previous state before every send, ACK or W event.
+#[derive(Clone, Copy, Default)]
+struct WindowDiag {
+    start: Option<Instant>,
+    at: Option<Instant>,
+    window: u64,
+    bytes: u64,
+    totals: Option<(u64, u64, u64)>,
+    generation: u64,
+    sent_delta: u64,
+    ack_delta: u64,
+    peer_delta_ms: u64,
+    full_us: u64,
+    wait_us: u64,
+    waiters: u64,
+    frame_counts: (u64, u64),
+    inflight_range: (u64, u64),
+    recent: Option<(u64, u64, u64)>,
+}
+impl WindowDiag {
+    fn advance(&mut self, now: Instant) -> Option<Self> {
+        let end = *self.start.get_or_insert(now) + Duration::from_secs(1);
+        let full = self.window > 0 && self.totals.is_some_and(|(_, ack, _)| ack > 0) && self.bytes > self.window;
+        let elapsed = now.min(end).saturating_duration_since(self.at.unwrap_or(now)).as_micros() as u64;
+        if full { self.full_us += elapsed; }
+        if self.waiters > 0 { self.wait_us += elapsed; }
+        self.at = Some(now);
+        if now < end { return None; }
+        let old = *self;
+        let next = end + Duration::from_secs(now.duration_since(end).as_secs());
+        self.recent = Some(if next == end { (old.sent_delta, old.ack_delta, old.full_us) } else { (0, 0, if full { 1_000_000 } else { 0 }) });
+        self.start = Some(next);
+        (self.sent_delta, self.ack_delta, self.peer_delta_ms) = (0, 0, 0);
+        self.full_us = if full { now.duration_since(next).as_micros() as u64 } else { 0 };
+        self.wait_us = if self.waiters > 0 { now.duration_since(next).as_micros() as u64 } else { 0 };
+        self.frame_counts = (0, 0);
+        self.inflight_range = (self.bytes, self.bytes);
+        (old.window > 0 && old.totals.is_some_and(|(_, ack, _)| ack > 0) && (old.sent_delta > 0 || old.ack_delta > 0)).then_some(old)
+    }
+}
 pub(in crate::server) struct ConnectionState {
+    id: i32,
+    diag: Mutex<WindowDiag>,
     bytes: AtomicU64,
     delivered_kbps: AtomicU32,
     last_ack_ms: AtomicU64,
@@ -32,8 +74,10 @@ pub(in crate::server) struct ConnectionState {
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(id: i32) -> Self {
         Self {
+            id,
+            diag: Mutex::new(WindowDiag::default()),
             bytes: AtomicU64::new(0),
             delivered_kbps: AtomicU32::new(0),
             last_ack_ms: AtomicU64::new(0),
@@ -78,6 +122,17 @@ impl ConnectionState {
     pub(in crate::server) fn last_ack(&self) -> Option<Instant> {
         *self.last_ack.lock().unwrap()
     }
+    fn diagnose(&self, event: impl FnOnce(&mut WindowDiag)) {
+        let enabled = hbb_common::config::Config::get_option(base::config::keys::OPTION_VIDEO_INFLIGHT_WINDOW) != "N";
+        let mut diag = self.diag.lock().unwrap();
+        if !enabled { diag.window = 0; }
+        let sample = diag.advance(Instant::now());
+        event(&mut diag);
+        if !enabled { diag.window = 0; }
+        drop(diag);
+        let Some(d) = sample else { return; };
+        hbb_common::log::info!("[WIN-DIAG] conn={} path_generation={} span_ms=1000 end_age_ms={} sent_delta={} ack_delta={} window_bytes={} inflight_min={} inflight_max={} full_ms={:.3} wait_ms={:.3} frames={} blocked_frames={} peer_delta_ms={} delivered_kbps={:?}", self.id, d.generation, d.start.map_or(0, |at| Instant::now().saturating_duration_since(at + Duration::from_secs(1)).as_millis()), d.sent_delta, d.ack_delta, d.window, d.inflight_range.0, d.inflight_range.1, d.full_us as f64 / 1000.0, d.wait_us as f64 / 1000.0, d.frame_counts.0, d.frame_counts.1, d.peer_delta_ms, self.delivered_kbps());
+    }
 }
 
 #[derive(Default)]
@@ -114,7 +169,7 @@ pub(in crate::server) fn subscribe_service(name: &str, id: i32) {
     let state = registry
         .connections
         .entry(id)
-        .or_insert_with(|| Arc::new(ConnectionState::new()))
+        .or_insert_with(|| Arc::new(ConnectionState::new(id)))
         .clone();
     state.subscribe(key);
     registry
@@ -122,6 +177,8 @@ pub(in crate::server) fn subscribe_service(name: &str, id: i32) {
         .entry(key)
         .or_default()
         .insert(id, state);
+    drop(registry);
+    diagnose_window(id);
 }
 
 pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
@@ -143,6 +200,14 @@ pub(in crate::server) fn unsubscribe_service(name: &str, id: i32) {
             registry.windows.remove(&key);
         }
     }
+    drop(guard);
+    diagnose_window(id);
+}
+fn diagnose_window(id: i32) {
+    let registry = REGISTRY.lock().unwrap();
+    let (state, window) = (registry.connections.get(&id).cloned(), registry.subscriptions.iter().filter(|(_, subscribers)| subscribers.contains_key(&id)).filter_map(|(key, _)| registry.windows.get(key)).sum());
+    drop(registry);
+    if let Some(state) = state { state.diagnose(|d| d.window = window); }
 }
 
 pub(in crate::server) fn publish(
@@ -175,6 +240,28 @@ pub(in crate::server) fn publish(
     *state.last_ack.lock().unwrap() = last_ack;
 }
 
+pub(in crate::server) fn diagnose(id: i32, sent: u64, ack: u64, peer_ms: u64, generation: u64) {
+    let state = REGISTRY.lock().unwrap().connections.get(&id).cloned();
+    let Some(state) = state else { return; };
+    state.diagnose(|d| {
+        if let Some((before_sent, before_ack, before_peer)) = d.totals {
+            d.sent_delta += sent.saturating_sub(before_sent);
+            d.ack_delta += ack.saturating_sub(before_ack);
+            d.peer_delta_ms += if before_peer > 0 { peer_ms.saturating_sub(before_peer) } else { 0 };
+        }
+        d.totals = Some((sent, ack, peer_ms));
+        d.bytes = state.bytes();
+        d.generation = generation;
+        d.inflight_range = (d.inflight_range.0.min(d.bytes), d.inflight_range.1.max(d.bytes));
+    });
+}
+pub(in crate::server) fn log_cut(id: i32, source: &str, basis: Option<f32>, nominal: u32, from: f32, to: f32) {
+    let state = REGISTRY.lock().unwrap().connections.get(&id).cloned();
+    let mut d = WindowDiag::default();
+    if let Some(state) = state { state.diagnose(|diag| d = *diag); }
+    let (sent, ack, full) = d.recent.unwrap_or((d.sent_delta, d.ack_delta, d.full_us));
+    hbb_common::log::info!("[QOS-CUT] conn={id} path_generation={} source={source} basis_kbps={basis:?} nominal_kbps={nominal} old_ratio={from} new_ratio={to} sent_delta={sent} ack_delta={ack} full_ms={:.3} sample_ms={} sample_end_age_ms={}", d.generation, full as f64 / 1000.0, if d.recent.is_some() { 1000 } else { d.start.map_or(0, |at| at.elapsed().as_millis()) }, if d.recent.is_some() { d.start.map_or(0, |at| at.elapsed().as_millis()) } else { 0 });
+}
 pub(super) fn slowest_delivered_kbps(source: VideoSource, display: usize) -> Option<f32> {
     let now_ms = hbb_common::get_time() as u64;
     let registry = REGISTRY.lock().unwrap();
@@ -299,15 +386,22 @@ fn wait_at_most(
                 )
         })
     };
+    for (state, window) in &states {
+        let full = state.is_active(key) && !ack_stale(state, hbb_common::get_time() as u64) && blocked(state.bytes(), state.supported(), *window);
+        state.diagnose(|d| { d.window = *window; d.frame_counts.0 += 1; d.frame_counts.1 += full as u64; });
+    }
     if !is_blocked() {
         return (Duration::ZERO, false);
     }
+    for (state, _) in &states { state.diagnose(|d| d.waiters += 1); }
     let started = Instant::now();
     while started.elapsed() < max_wait && is_blocked() {
         let remaining = max_wait.saturating_sub(started.elapsed());
         thread::sleep(POLL_INTERVAL.min(remaining));
     }
-    (started.elapsed().min(max_wait), true)
+    let waited = started.elapsed().min(max_wait);
+    for (state, _) in &states { state.diagnose(|d| d.waiters -= 1); }
+    (waited, true)
 }
 
 #[cfg(test)]
@@ -319,6 +413,30 @@ mod tests {
 
     fn id() -> i32 {
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    #[test]
+    fn diagnostic_full_time_integrates_send_ack_and_window_events() {
+        let start = Instant::now();
+        let mut diag = WindowDiag::default();
+        diag.totals = Some((0, 1, 0));
+        let events = [
+            (0, 0, 100),
+            (100, 150, 100),
+            (300, 80, 100),
+            (400, 80, 50),
+            (700, 80, 200),
+            (800, 250, 200),
+        ];
+        for (ms, bytes, window) in events {
+            assert!(diag.advance(start + Duration::from_millis(ms)).is_none());
+            diag.bytes = bytes;
+            diag.window = window;
+            diag.sent_delta += 1;
+        }
+        let sample = diag.advance(start + Duration::from_secs(1)).unwrap();
+        assert_eq!(sample.full_us, 700_000);
+        assert_eq!(diag.full_us, 0);
     }
 
     #[test]

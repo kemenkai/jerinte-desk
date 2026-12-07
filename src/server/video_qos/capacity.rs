@@ -531,6 +531,7 @@ impl Evidence {
 
 #[derive(Debug, Clone)]
 pub(super) struct Capacity {
+    diagnostic_window: bool,
     /// The target this state belongs to; another target starts over.
     target: Option<f32>,
     /// Climbing from `START_RATIO`, and when it last took a step.
@@ -576,6 +577,7 @@ pub(super) struct Capacity {
 impl Default for Capacity {
     fn default() -> Self {
         Capacity {
+            diagnostic_window: false,
             target: None,
             starting: false,
             start_step_at: None,
@@ -1008,6 +1010,10 @@ fn window_limited(display: &mut DisplayData, now: Instant) -> bool {
 }
 
 impl VideoQoS {
+    pub(super) fn log_cut(&self, source: &str, basis: Option<f32>, from: f32, to: f32) {
+        let basis = basis.or_else(|| (source == "probe").then(|| self.evidence().map(|e| e.delivered_kbps as f32)).flatten());
+        for id in self.users.keys() { super::super::video_service::inflight::log_cut(*id, source, basis, self.bitrate(), from, to); }
+    }
     /// A probe came back, after `delay_ms`. Between the probe before it and this one the
     /// connection wrote `bytes` of video, in `sent` by this side's clock; the viewer says they
     /// reached it in `received`, by its own.
@@ -1096,6 +1102,7 @@ impl VideoQoS {
         }
         self.ratio = to;
         self.note_ratio_change(from, asked, true);
+        if to < from { self.log_cut("probe", None, from, to); }
         self.reset_send_counters();
         self.adjust_ratio_instant = now;
     }
@@ -1458,6 +1465,7 @@ impl VideoQoS {
         if !self.capacity.cut(&evidence, now) {
             return None;
         }
+        self.capacity.diagnostic_window = false;
         let allowed = self.capacity.allowed_kbps(now)?;
         // From the ratio the encoder's bitrate is the bitrate of, which is `ratio` unless the
         // video loop has yet to take the last change.
@@ -1722,6 +1730,7 @@ impl VideoQoS {
         if !self.capacity.cut(&evidence, now) {
             return;
         }
+        self.capacity.diagnostic_window = true;
         let Some(allowed) = self.capacity.allowed_kbps(now) else {
             return;
         };
@@ -1736,6 +1745,7 @@ impl VideoQoS {
         self.capacity.end_start();
         self.ratio = to;
         self.note_ratio_change(from, most, true);
+        self.log_cut("window", Some(delivered_kbps), from, to);
         self.reset_send_counters();
         self.adjust_ratio_instant = now;
     }
@@ -1935,6 +1945,7 @@ impl VideoQoS {
                 self.ratio = to;
                 self.capacity.note_change(from, to, most, false);
                 self.request_restart(now);
+                self.log_cut(if self.capacity.diagnostic_window { "window" } else { "probe" }, Some(settled), from, to);
                 return;
             }
         }
@@ -1981,6 +1992,7 @@ impl VideoQoS {
         );
         self.ratio = to;
         self.request_restart(now);
+        self.log_cut(if self.capacity.diagnostic_window { "window" } else { "probe" }, Some(allowed), from, to);
         true
     }
 
@@ -2011,6 +2023,7 @@ impl VideoQoS {
             self.capacity = before;
             return false;
         }
+        self.capacity.diagnostic_window = window.is_some();
         log::info!(
             "qos: the path carried {} kbps of {} sent: encoder created again, ratio {from:.2} -> {to:.2}",
             evidence.delivered_kbps,
@@ -2029,6 +2042,7 @@ impl VideoQoS {
         };
         self.restart.below = true;
         self.request_restart(now);
+        self.log_cut(if window.is_some() { "window" } else { "probe" }, Some(evidence.delivered_kbps as f32), from, to);
         true
     }
 
@@ -2038,6 +2052,7 @@ impl VideoQoS {
         let from = self.ratio;
         log::info!("qos: encoder created again on the way back, ratio {from:.2} -> {to:.2}");
         self.ratio = to;
+        for id in self.users.keys() { super::super::video_service::inflight::log_cut(*id, if self.capacity.diagnostic_window { "window" } else { "probe" }, None, self.bitrate(), from, to); }
         // A try for more than the path carried when the encoder was brought down: what it
         // carried then is no longer what the encoder is held to. If the path carries no more,
         // the next cut says what it does.
