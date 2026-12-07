@@ -57,6 +57,10 @@ const START_STEP_EVERY: Duration = Duration::from_secs(1);
 const CLEAN_REPLY_MS: u32 = 50;
 /// A screen that changed: this many frames encoded in the second.
 const CHANGING_FRAMES: usize = 2;
+// Fork: a recent software VBR cut may be tried back once, with the ceiling kept for rollback.
+const RECOVER_FOR: Duration = Duration::from_secs(25);
+const RECOVER_COOLDOWN: Duration = Duration::from_secs(60);
+const RECOVER_AFTER_CUT: Duration = Duration::from_secs(2);
 
 /// The delivery rate is taken over this many probe intervals together. A full path falls short
 /// in each of them; after a pause the interval of catching up does not. And on a path that
@@ -557,10 +561,20 @@ pub(super) struct Capacity {
     /// then until the queue was gone (`passed`). `None` once a probe met no queue, and without
     /// a cut.
     passing: Option<(u64, Duration)>,
-    /// Fork: the ceiling was raised for that and the stream has yet to follow it; and when it
-    /// last was raised, which is not forgotten with the ceiling.
+    /// The ceiling was raised for that, and an encoder that takes a bitrate only by being
+    /// created again has yet to be created for it; and when it last was, which is not forgotten
+    /// with the ceiling.
     raised: bool,
     raised_at: Option<Instant>,
+    /// Fork: the first cut's ratio and deadline survive another cut or a path change.
+    recover_target: Option<f32>,
+    recover_until: Option<Instant>,
+    recover_clean: u8,
+    /// Fork: a temporary allowance over the unchanged ceiling, and the next clean-second check.
+    recover_probe_kbps: Option<f32>,
+    recover_next_step: Option<Instant>,
+    /// Fork: neither forgetting the ceiling nor changing the path permits another quick try.
+    recover_cooldown_until: Option<Instant>,
     /// What a hardware encoder was last seen to put out a frame, as a share of what its nominal
     /// bitrate comes to a frame at the frame rate its rate control is set for; 1 until it is
     /// seen, and for a software encoder.
@@ -592,6 +606,12 @@ impl Default for Capacity {
             passing: None,
             raised: false,
             raised_at: None,
+            recover_target: None,
+            recover_until: None,
+            recover_clean: 0,
+            recover_probe_kbps: None,
+            recover_next_step: None,
+            recover_cooldown_until: None,
             output: 1.0,
             frame_rates: Default::default(),
             output_moved: None,
@@ -601,6 +621,27 @@ impl Default for Capacity {
 }
 
 impl Capacity {
+    // Fork: the cooldown belongs to the attempt, not to a ceiling or its recovery target.
+    fn clear_recovery(&mut self) {
+        self.recover_target = None;
+        self.recover_until = None;
+        self.recover_clean = 0;
+        self.recover_probe_kbps = None;
+        self.recover_next_step = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn fast_recovery_probing(&self) -> bool {
+        self.recover_probe_kbps.is_some()
+    }
+
+    fn fail_recovery(&mut self) {
+        if self.recover_probe_kbps.is_some() {
+            log::info!("qos: fast recovery failed, returning to the path allowance");
+        }
+        self.clear_recovery();
+    }
+
     /// What the path carried is no longer known: it carries more than it did, or the viewers
     /// changed, or what they ask for. Whether the stream is lowered is not touched: that is said
     /// of where the stream is, which this does not move.
@@ -622,6 +663,13 @@ impl Capacity {
     /// higher one is climbed to: from `START_RATIO` at first, from where the stream is when it
     /// is raised later; set again unchanged, it changes nothing.
     fn on_target(&mut self, current: f32, target: f32, climbs: bool) -> f32 {
+        // Fork: repeated presets must not cancel a pending or active recovery.
+        if self.target == Some(target) && self.recover_target.is_some() {
+            return current;
+        }
+        if self.target != Some(target) {
+            self.clear_recovery();
+        }
         if !climbs || target <= START_RATIO {
             self.target = Some(target);
             self.starting = false;
@@ -690,6 +738,14 @@ impl Capacity {
     fn cut(&mut self, evidence: &Evidence, now: Instant) -> bool {
         if !evidence.counts() {
             return false;
+        }
+        // Fork: new congestion ends a probe before its evidence establishes the next ceiling.
+        if self.recover_probe_kbps.is_some() {
+            self.fail_recovery();
+        }
+        self.recover_clean = 0;
+        if self.recover_target.is_some() {
+            self.recover_next_step = Some(now + RECOVER_AFTER_CUT);
         }
         // Should the sample be wrong: one cut takes the stream to a tenth of where it was at the
         // lowest, while it drains and after.
@@ -803,6 +859,9 @@ impl Capacity {
 
     /// What the stream may put out under the ceiling now, in kbps; `None` without a ceiling.
     fn allowed_kbps(&self, now: Instant) -> Option<f32> {
+        if let Some(probe) = self.recover_probe_kbps {
+            return Some(probe);
+        }
         self.ceiling_kbps?;
         Some(if self.draining(now) {
             self.drain_kbps
@@ -823,6 +882,9 @@ impl Capacity {
     /// One step up under the ceiling, with every viewer's delay good and the screen changing:
     /// fast to just below it, then, the wait over, by small steps past it until it is no more.
     fn raise_allowance(&mut self, now: Instant) {
+        if self.recover_probe_kbps.is_some() {
+            return;
+        }
         let Some(ceiling) = self.ceiling_kbps else {
             return;
         };
@@ -1016,6 +1078,7 @@ impl VideoQoS {
         if self.capacity.topology == Some((at, single)) {
             return;
         }
+        self.capacity.clear_recovery();
         self.capacity.forget_ceiling();
         self.capacity.topology = Some((at, single));
         self.ratio_cap = None;
@@ -1088,36 +1151,7 @@ impl VideoQoS {
         // As `evidence`: of one viewer of one display the deliveries are the stream's.
         if self.users.len() == 1 && self.displays.len() == 1 {
             self.capacity.passed(bytes, received, queue_ms, at);
-            self.recover_raised_capacity(at);
         }
-    }
-
-    // Fork: consume a recent cut's correction before a path switch can forget its ceiling.
-    fn recover_raised_capacity(&mut self, now: Instant) {
-        if !self.in_vbr_state()
-            || !self.capacity.raised
-            || !self.capacity.cut_at.is_some_and(|cut| {
-                now.saturating_duration_since(cut) <= Duration::from_secs(3)
-            })
-            || self
-                .displays
-                .values()
-                .any(|display| display.delivered_kbps.is_none())
-        {
-            return;
-        }
-        // Fork: passed keeps its queue/1.25 gates and its 60-second raised_at guard.
-        self.capacity.raised = false;
-        self.keep_under_limits();
-        let (from, to, most) = (self.ratio, self.max_ratio(), self.most_asked());
-        if to < from * CARRIES_MORE {
-            return;
-        }
-        log::info!("qos: the path carried more after a recent cut, ratio {from:.2} -> {to:.2}");
-        self.ratio = to;
-        self.note_ratio_change(from, most, false);
-        // Fork: more than the corrected allowance still waits for the ordinary next step.
-        self.adjust_ratio_instant = now;
     }
 
     /// The viewer `id`'s video now goes over another path: what the old one delivered and the
@@ -1128,6 +1162,12 @@ impl VideoQoS {
         if let Some(user) = self.users.get_mut(&id) {
             user.deliveries.clear();
             self.capacity.forget_ceiling();
+            // Fork: a release often switches paths; its first-cut target must survive that.
+            self.capacity.recover_clean = 0;
+            self.capacity.recover_probe_kbps = None;
+            if self.fast_recovery_supported() {
+                self.keep_under_limits();
+            }
         }
     }
 
@@ -1282,6 +1322,7 @@ impl VideoQoS {
         self.relay_cap_kbps = Config::get_option(base::config::keys::OPTION_RELAY_MAX_BITRATE)
             .parse()
             .unwrap_or(0);
+        self.capacity.clear_recovery();
         self.capacity.forget_ceiling();
         self.ratio_cap = None;
         self.pace_kbps = None;
@@ -1303,6 +1344,7 @@ impl VideoQoS {
         let Some(display) = self.displays.get_mut(video_service_name) else {
             return;
         };
+        let became_hardware = hardware && !display.hardware;
         display.hardware = hardware;
         if display.fps != fps {
             // A second that ran at the old frame rate and the new says nothing of either; the
@@ -1312,6 +1354,10 @@ impl VideoQoS {
         }
         if self.displays.values().all(|display| !display.hardware) {
             self.capacity.forget_output();
+        }
+        if became_hardware && self.capacity.recover_target.is_some() {
+            self.capacity.clear_recovery();
+            self.keep_under_limits();
         }
     }
 
@@ -1505,7 +1551,122 @@ impl VideoQoS {
     /// The way up takes the path's measure and not the table's 150 kbps: the viewer says when
     /// the probes reach it, or asks for more than the presets, which the table was not made for.
     pub(super) fn climbs_by_measure(&self) -> bool {
-        self.evidence().is_some() || self.latest_quality().ratio() > START_RATIO
+        self.capacity.recover_probe_kbps.is_some()
+            || self.evidence().is_some()
+            || self.latest_quality().ratio() > START_RATIO
+    }
+
+    // Fork: the fast path is confined to one measurable software VBR stream.
+    fn fast_recovery_supported(&self) -> bool {
+        self.in_vbr_state()
+            && self.capacity_measurable()
+            && self.displays.values().all(|display| !display.hardware)
+    }
+
+    fn cut_capacity(&mut self, evidence: &Evidence, now: Instant) -> bool {
+        if self.fast_recovery_supported()
+            && evidence.counts()
+            && self.capacity.recover_target.is_none()
+            && !self
+                .capacity
+                .recover_cooldown_until
+                .is_some_and(|until| now < until)
+        {
+            self.capacity.recover_target = Some(self.ratio);
+            self.capacity.recover_until = Some(now + RECOVER_FOR);
+        }
+        let probing = self.capacity.recover_probe_kbps.is_some();
+        let cut = self.capacity.cut(evidence, now);
+        if cut && probing {
+            self.keep_under_limits();
+        }
+        cut
+    }
+
+    // Fork: use raw delivery intervals, not the lagging ACK EMA, to reject an overloaded probe.
+    fn recover_capacity(&mut self, sent_bytes: usize, elapsed: Duration, has_ack: bool) {
+        let Some(target) = self.capacity.recover_target else {
+            return;
+        };
+        if !self.fast_recovery_supported() {
+            self.capacity.clear_recovery();
+            return;
+        }
+        let now = self.now();
+        if self.capacity.recover_until.is_some_and(|until| now >= until) {
+            self.capacity.fail_recovery();
+            self.keep_under_limits();
+            return;
+        }
+        let nominal = self.bitrate() as f32;
+        let Some(user) = self.users.values().next() else {
+            return;
+        };
+        let delivered = user.deliveries.latest(now, nominal * AT_WORK);
+        let fell_short = delivered.is_some_and(|delivery| {
+            delivery.sent_kbps as f32 >= nominal * AT_WORK
+                && (delivery.latest_kbps as f32) < delivery.sent_kbps as f32 * KEPT_UP
+        });
+        let reduced = user.delay.ratio_reduction().is_some();
+        let congested = user.delay.avg_delay() >= CLEAN_REPLY_MS
+            || user.deliveries.queue_ms(now).unwrap_or(0) >= CLEAN_REPLY_MS
+            || self
+                .displays
+                .values()
+                .any(|display| display.window_blocked_period)
+            || reduced;
+        if self.capacity.recover_probe_kbps.is_some() && (congested || fell_short) {
+            self.capacity.fail_recovery();
+            self.keep_under_limits();
+            return;
+        }
+        if self.capacity.recover_next_step.is_some_and(|at| now < at) {
+            return;
+        }
+        self.capacity.recover_next_step = Some(now + START_STEP_EVERY);
+        let clean = !congested
+            && !self.capacity.draining(now)
+            && nominal > 0.0
+            && sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32() >= nominal * 0.6
+            // Fork: keep the legacy path without connection ACK totals on its ordinary climb.
+            && has_ack;
+        if !clean {
+            self.capacity.recover_clean = 0;
+            return;
+        }
+        self.capacity.recover_clean = self.capacity.recover_clean.saturating_add(1);
+        let most = self.most_asked();
+        let target = target.min(most);
+        // Fork: converting the allowance back to a ratio can round just below the target.
+        if self.capacity.recover_probe_kbps.is_some()
+            && self.ratio >= target * (1.0 - 4.0 * f32::EPSILON)
+        {
+            log::info!("qos: fast recovery succeeded at ratio {:.2}", self.ratio);
+            self.capacity.forget_ceiling();
+            self.capacity.clear_recovery();
+            self.keep_under_limits();
+            return;
+        }
+        if self.capacity.recover_probe_kbps.is_none() && self.capacity.recover_clean < 2 {
+            return;
+        }
+        if self.capacity.recover_probe_kbps.is_none() {
+            if self
+                .capacity
+                .recover_cooldown_until
+                .is_some_and(|until| now < until)
+            {
+                return;
+            }
+            self.capacity.recover_cooldown_until = Some(now + RECOVER_COOLDOWN);
+            log::info!("qos: fast recovery started toward ratio {target:.2}");
+        }
+        let from = self.ratio;
+        self.ratio = (from * START_STEP).min(target);
+        self.capacity.recover_probe_kbps =
+            Some(nominal * self.ratio / self.bitrate_ratio.max(f32::EPSILON));
+        self.keep_under_limits();
+        self.note_ratio_change(from, most, false);
     }
 
     /// The ratio for confirmed congestion at `ratio`, where the deliveries say what the path
@@ -1535,7 +1696,7 @@ impl VideoQoS {
         {
             return Some(ratio);
         }
-        if !self.capacity.cut(&evidence, now) {
+        if !self.cut_capacity(&evidence, now) {
             return None;
         }
         let allowed = self.capacity.allowed_kbps(now)?;
@@ -1555,7 +1716,7 @@ impl VideoQoS {
     /// changing; the caller keeps it under `max_ratio`, which this may have raised.
     pub(super) fn raise_by_measure(&mut self, ratio: f32, excess_ms: u32) -> f32 {
         let now = self.now();
-        if self.capacity.raise_held(now) {
+        if self.capacity.recover_probe_kbps.is_some() || self.capacity.raise_held(now) {
             return ratio;
         }
         if !self.capacity.has_ceiling() {
@@ -1574,6 +1735,14 @@ impl VideoQoS {
     /// The ratio to go on with after a viewer set its image quality.
     pub(super) fn ratio_for_target(&mut self) -> f32 {
         let target = self.latest_quality().ratio();
+        // Fork: an unchanged target keeps the pending recovery's cap and pacing effective.
+        if self.capacity.recover_target.is_some()
+            && self.capacity.target == Some(target)
+            && self.fast_recovery_supported()
+        {
+            self.keep_under_limits();
+            return self.ratio;
+        }
         self.ratio_cap = None;
         self.pace_kbps = None;
         self.restart_wait_anew();
@@ -1731,6 +1900,7 @@ impl VideoQoS {
             );
         }
         self.cut_on_window(video_service_name, limited, delivered_kbps);
+        self.recover_capacity(sent_bytes, elapsed, delivered_kbps.is_some());
         self.keep_under_limits();
     }
 
@@ -1803,7 +1973,7 @@ impl VideoQoS {
             return;
         }
         let evidence = self.window_evidence(delivered_kbps, nominal);
-        if !self.capacity.cut(&evidence, now) {
+        if !self.cut_capacity(&evidence, now) {
             return;
         }
         let Some(allowed) = self.capacity.allowed_kbps(now) else {
@@ -1879,6 +2049,15 @@ impl VideoQoS {
     pub(super) fn note_ratio_change(&mut self, from: f32, most: f32, cut: bool) {
         let to = self.ratio;
         self.capacity.note_change(from, to, most, cut);
+        // Fork: this also sees a parent's table reduction without delivery evidence.
+        if cut && to < from && self.capacity.recover_target.is_some() {
+            self.capacity.recover_clean = 0;
+            self.capacity.recover_next_step = Some(self.now() + RECOVER_AFTER_CUT);
+            if self.capacity.recover_probe_kbps.is_some() {
+                self.capacity.fail_recovery();
+                self.keep_under_limits();
+            }
+        }
     }
 
     /// Bitrate control is on, and every display's encoder takes a new bitrate only by being

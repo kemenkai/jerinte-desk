@@ -380,7 +380,7 @@ fn percentile_f64(values: &[f64], p: f64) -> f64 {
 }
 
 pub fn run(sc: &Scenario) -> Report {
-    run_inner(sc, None).report
+    run_inner(sc, None, None).report
 }
 
 pub struct WindowReport {
@@ -391,10 +391,23 @@ pub struct WindowReport {
 }
 
 pub fn run_with_window(sc: &Scenario, qos: VideoQoS) -> WindowReport {
-    run_inner(sc, Some(qos))
+    run_inner(sc, Some(qos), None)
 }
 
-fn run_inner(sc: &Scenario, initial: Option<VideoQoS>) -> WindowReport {
+// Fork: inject connection events without discarding the simulated path's queued video.
+pub fn run_with_window_events(
+    sc: &Scenario,
+    qos: VideoQoS,
+    event: &mut dyn FnMut(u32, &mut VideoQoS),
+) -> WindowReport {
+    run_inner(sc, Some(qos), Some(event))
+}
+
+fn run_inner(
+    sc: &Scenario,
+    initial: Option<VideoQoS>,
+    mut event: Option<&mut dyn FnMut(u32, &mut VideoQoS)>,
+) -> WindowReport {
     let with_window = initial.is_some();
     let mut network_rng = Rng::new(sc.seed);
     let mut probe_rng = Rng::new(sc.seed ^ 0x5052_4F42_45);
@@ -506,6 +519,9 @@ fn run_inner(sc: &Scenario, initial: Option<VideoQoS>) -> WindowReport {
     for tick in 0..ticks {
         let now = tick as u32 * TICK_MS;
         qos.advance_ms(TICK_MS as u64);
+        if let Some(event) = event.as_deref_mut() {
+            event(now, &mut qos);
+        }
         let capacity_kbps = link.capacity_kbps[tick];
 
         // Encoder: frames at the controller's rate, sized by the controller's ratio.
