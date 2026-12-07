@@ -557,9 +557,8 @@ pub(super) struct Capacity {
     /// then until the queue was gone (`passed`). `None` once a probe met no queue, and without
     /// a cut.
     passing: Option<(u64, Duration)>,
-    /// The ceiling was raised for that, and an encoder that takes a bitrate only by being
-    /// created again has yet to be created for it; and when it last was, which is not forgotten
-    /// with the ceiling.
+    /// Fork: the ceiling was raised for that and the stream has yet to follow it; and when it
+    /// last was raised, which is not forgotten with the ceiling.
     raised: bool,
     raised_at: Option<Instant>,
     /// What a hardware encoder was last seen to put out a frame, as a share of what its nominal
@@ -1089,7 +1088,36 @@ impl VideoQoS {
         // As `evidence`: of one viewer of one display the deliveries are the stream's.
         if self.users.len() == 1 && self.displays.len() == 1 {
             self.capacity.passed(bytes, received, queue_ms, at);
+            self.recover_raised_capacity(at);
         }
+    }
+
+    // Fork: consume a recent cut's correction before a path switch can forget its ceiling.
+    fn recover_raised_capacity(&mut self, now: Instant) {
+        if !self.in_vbr_state()
+            || !self.capacity.raised
+            || !self.capacity.cut_at.is_some_and(|cut| {
+                now.saturating_duration_since(cut) <= Duration::from_secs(3)
+            })
+            || self
+                .displays
+                .values()
+                .any(|display| display.delivered_kbps.is_none())
+        {
+            return;
+        }
+        // Fork: passed keeps its queue/1.25 gates and its 60-second raised_at guard.
+        self.capacity.raised = false;
+        self.keep_under_limits();
+        let (from, to, most) = (self.ratio, self.max_ratio(), self.most_asked());
+        if to < from * CARRIES_MORE {
+            return;
+        }
+        log::info!("qos: the path carried more after a recent cut, ratio {from:.2} -> {to:.2}");
+        self.ratio = to;
+        self.note_ratio_change(from, most, false);
+        // Fork: more than the corrected allowance still waits for the ordinary next step.
+        self.adjust_ratio_instant = now;
     }
 
     /// The viewer `id`'s video now goes over another path: what the old one delivered and the

@@ -380,6 +380,22 @@ fn percentile_f64(values: &[f64], p: f64) -> f64 {
 }
 
 pub fn run(sc: &Scenario) -> Report {
+    run_inner(sc, None).report
+}
+
+pub struct WindowReport {
+    pub report: Report,
+    /// Fork: (time_ms, applied nominal kbps, cumulative ACK bytes).
+    pub rates: Vec<(u32, u32, u64)>,
+    pub restarts_ms: Vec<u32>,
+}
+
+pub fn run_with_window(sc: &Scenario, qos: VideoQoS) -> WindowReport {
+    run_inner(sc, Some(qos))
+}
+
+fn run_inner(sc: &Scenario, initial: Option<VideoQoS>) -> WindowReport {
+    let with_window = initial.is_some();
     let mut network_rng = Rng::new(sc.seed);
     let mut probe_rng = Rng::new(sc.seed ^ 0x5052_4F42_45);
     let mut loop_rng = Rng::new(sc.seed ^ 0x4C4F_4F50);
@@ -418,6 +434,10 @@ pub fn run(sc: &Scenario) -> Report {
         if sc.restart_only {
             qos.set_restartable("sim", true);
         }
+    }
+    if let Some(initial) = initial {
+        qos = initial;
+        created_fps = qos.asked_fps();
     }
     // `restart_only`: the ratio the encoder was created with, and how often it was created again.
     let mut created_at = qos.ratio_for_creation();
@@ -462,6 +482,11 @@ pub fn run(sc: &Scenario) -> Report {
     // What the video loop reports every second, and what the probes mark.
     let mut video_bits = 0.0_f64;
     let mut second_bits = 0.0_f64;
+    let mut ack_bits = 0.0_f64;
+    let mut last_ack_bits = 0.0_f64;
+    let mut window_held = false;
+    let mut rates = Vec::new();
+    let mut restarts_ms = Vec::new();
     let mut second_held_ms = 0_u32;
     let mut answered: Option<(u32, f64, u32)> = None; // (sent_ms, video bits before, reached_ms)
     let restore_ms = sc.link.restore_ms();
@@ -492,6 +517,9 @@ pub fn run(sc: &Scenario) -> Report {
             if qos.take_restart_request("sim") {
                 created_at = qos.ratio_for_creation();
                 restarts += 1;
+                if with_window {
+                    restarts_ms.push(now);
+                }
                 encoder_back_ms = now + 100;
                 key_frame = true;
                 // The video loop starts over: what the last encoder sent in this second is not
@@ -545,7 +573,17 @@ pub fn run(sc: &Scenario) -> Report {
             .is_some_and(|kbps| pace_bits > kbps as f64 * PACE_AHEAD.as_secs_f64() * 1000.0);
         paced |= pace_held;
         // Full send buffers hold the video loop up: nothing is encoded meanwhile.
-        if sc
+        let window_blocked = with_window
+            && video_bits - ack_bits
+                > qos.inflight_window_inputs("sim", bitrate_kbps as u32, &[1])
+                    .0
+                    .unwrap_or(bitrate_kbps as f32) as f64
+                    * 220.0;
+        if window_blocked {
+            qos.record_window_wait("sim", Duration::from_millis(TICK_MS as u64));
+            window_held = true;
+            second_held_ms += TICK_MS;
+        } else if sc
             .send_buffer_kbit
             .is_some_and(|kbit| queued_bits > kbit * 1000.0)
         {
@@ -557,6 +595,9 @@ pub fn run(sc: &Scenario) -> Report {
             encode_phase -= 1.0;
             // As the video loop counts: every frame it hands to the encoder.
             encoded_this_second += 1;
+            if with_window {
+                qos.record_window_frame("sim", std::mem::take(&mut window_held));
+            }
             let mut bits =
                 encoder.frame_bits(now, bitrate_kbps, produce_rate, sized_fps(created_fps));
             let gap_ms = last_frame_ms.replace(now).map_or(0, |last| now - last) as f64;
@@ -627,6 +668,9 @@ pub fn run(sc: &Scenario) -> Report {
                 head.bits -= take;
                 queued_bits -= take;
                 budget -= take;
+                if with_window {
+                    ack_bits += take;
+                }
                 if head.bits <= 1e-9 {
                     if now >= WARM_UP_MS {
                         delivered += 1;
@@ -687,17 +731,29 @@ pub fn run(sc: &Scenario) -> Report {
         }
         if now % 1000 == 0 {
             qos.user_delay_response_elapsed(1, (now - probe_sent.unwrap()) as u128);
-            if sc.abr {
+            if sc.abr && (!with_window || now > 0) {
                 if let Some((least, most)) = sc.loop_wait {
                     second_held_ms += (loop_rng.range(least, most) * 1000.0) as u32;
                 }
-                qos.update_display_rates(
-                    "sim",
-                    (second_bits / 8.0) as usize,
-                    sent_this_second,
-                    Duration::from_millis(second_held_ms as u64),
-                    Duration::from_secs(1),
-                );
+                if with_window {
+                    qos.update_display_rates_with_ack(
+                        "sim",
+                        (second_bits / 8.0) as usize,
+                        sent_this_second,
+                        Duration::from_millis(second_held_ms as u64),
+                        Duration::from_secs(1),
+                        Some(((ack_bits - last_ack_bits) / 1000.0) as f32),
+                    );
+                    last_ack_bits = ack_bits;
+                } else {
+                    qos.update_display_rates(
+                        "sim",
+                        (second_bits / 8.0) as usize,
+                        sent_this_second,
+                        Duration::from_millis(second_held_ms as u64),
+                        Duration::from_secs(1),
+                    );
+                }
                 if std::env::var("QOS_SIM_DEBUG").is_ok() && sc.name.starts_with("field") {
                     eprintln!(
                         "DBG {:>3} out={:>5.0} held={:>3} ratio={:.3} cap={:?} over={:.2} ceil={} queue={:.0} pace={:?} fps={} sent={}",
@@ -734,6 +790,9 @@ pub fn run(sc: &Scenario) -> Report {
                 qos.ratio()
             };
             trace.push((now, fps, queue_ms, ratio));
+            if with_window {
+                rates.push((now, qos.bitrate(), (ack_bits / 8.0) as u64));
+            }
             if now < WARM_UP_MS {
                 cold_start_min_fps = cold_start_min_fps.min(fps);
             } else {
@@ -760,7 +819,7 @@ pub fn run(sc: &Scenario) -> Report {
 
     let measured_s = (total_ms - WARM_UP_MS) as f64 / 1000.0;
     let below_half = fps_samples.iter().filter(|f| **f * 2 < sc.limit).count();
-    Report {
+    let report = Report {
         name: sc.name.to_owned(),
         seed: sc.seed,
         limit: sc.limit,
@@ -780,6 +839,11 @@ pub fn run(sc: &Scenario) -> Report {
         time_to_90pct_ms,
         restarts,
         trace,
+    };
+    WindowReport {
+        report,
+        rates,
+        restarts_ms,
     }
 }
 

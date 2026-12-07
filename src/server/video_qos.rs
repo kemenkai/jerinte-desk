@@ -1114,6 +1114,7 @@ mod tests {
 
     mod adaptation;
     mod baseline;
+    mod capacity_recovery;
     mod capacity_sim; // fork: the scenarios of `capacity`, on the simulation below
     mod capacity_wiring; // fork: `capacity` through the controller's own doors
     mod field; // fork: what a real path did, on the simulation below
