@@ -907,6 +907,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Port prediction timed out", ""),
         ("Punched through, but the connection failed", ""),
         ("Skipped after recent failures", ""),
+        ("Skipped: the peer was asked moments ago", "剛請求過對方，稍後再試"),
         ("option-set-by-org-tip", "此項由公司統一設定，不能在這裡修改"),
     ].iter().cloned().collect();
 }

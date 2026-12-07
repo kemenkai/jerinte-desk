@@ -187,6 +187,7 @@ const kChannelDetailCodes = {
   'sym_deadline': 'Port prediction timed out',
   'sym_kcp_fail': 'Punched through, but the connection failed',
   'sym_cooldown': 'Skipped after recent failures',
+  'sym_source_cooldown': 'Skipped: the peer was asked moments ago',
 };
 
 String channelName(String id, Translate tr) =>

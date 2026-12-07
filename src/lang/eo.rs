@@ -888,6 +888,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Port prediction timed out", ""),
         ("Punched through, but the connection failed", ""),
         ("Skipped after recent failures", ""),
+        ("Skipped: the peer was asked moments ago", ""),
         ("option-set-by-org-tip", ""),
     ].iter().cloned().collect();
 }
