@@ -61,6 +61,8 @@ const CHANGING_FRAMES: usize = 2;
 const RECOVER_FOR: Duration = Duration::from_secs(25);
 const RECOVER_COOLDOWN: Duration = Duration::from_secs(60);
 const RECOVER_AFTER_CUT: Duration = Duration::from_secs(2);
+/// Fork: the rate callback comes a little more or less than a second apart.
+const RECOVER_STEP_SLACK: Duration = Duration::from_millis(100);
 
 /// The delivery rate is taken over this many probe intervals together. A full path falls short
 /// in each of them; after a pause the interval of catching up does not. And on a path that
@@ -572,6 +574,9 @@ pub(super) struct Capacity {
     recover_clean: u8,
     /// Fork: a temporary allowance over the unchanged ceiling, and the next clean-second check.
     recover_probe_kbps: Option<f32>,
+    /// Fork: the ratio the trial began from, which a failed trial returns to even when a path
+    /// change has left no ceiling to fall back on.
+    recover_from: Option<f32>,
     recover_next_step: Option<Instant>,
     /// Fork: neither forgetting the ceiling nor changing the path permits another quick try.
     recover_cooldown_until: Option<Instant>,
@@ -610,6 +615,7 @@ impl Default for Capacity {
             recover_until: None,
             recover_clean: 0,
             recover_probe_kbps: None,
+            recover_from: None,
             recover_next_step: None,
             recover_cooldown_until: None,
             output: 1.0,
@@ -627,6 +633,7 @@ impl Capacity {
         self.recover_until = None;
         self.recover_clean = 0;
         self.recover_probe_kbps = None;
+        self.recover_from = None;
         self.recover_next_step = None;
     }
 
@@ -663,13 +670,6 @@ impl Capacity {
     /// higher one is climbed to: from `START_RATIO` at first, from where the stream is when it
     /// is raised later; set again unchanged, it changes nothing.
     fn on_target(&mut self, current: f32, target: f32, climbs: bool) -> f32 {
-        // Fork: repeated presets must not cancel a pending or active recovery.
-        if self.target == Some(target) && self.recover_target.is_some() {
-            return current;
-        }
-        if self.target != Some(target) {
-            self.clear_recovery();
-        }
         if !climbs || target <= START_RATIO {
             self.target = Some(target);
             self.starting = false;
@@ -1162,9 +1162,12 @@ impl VideoQoS {
         if let Some(user) = self.users.get_mut(&id) {
             user.deliveries.clear();
             self.capacity.forget_ceiling();
-            // Fork: a release often switches paths; its first-cut target must survive that.
+            // Fork: a release often switches paths; its first-cut target must survive that. A
+            // trial under way says nothing of the new path: it ends, and its cooldown stays.
+            if self.capacity.recover_probe_kbps.is_some() {
+                self.capacity.clear_recovery();
+            }
             self.capacity.recover_clean = 0;
-            self.capacity.recover_probe_kbps = None;
             if self.fast_recovery_supported() {
                 self.keep_under_limits();
             }
@@ -1593,9 +1596,11 @@ impl VideoQoS {
             return;
         }
         let now = self.now();
-        if self.capacity.recover_until.is_some_and(|until| now >= until) {
-            self.capacity.fail_recovery();
-            self.keep_under_limits();
+        // Fork: the deadline is for starting a trial; one under way runs to its end.
+        if self.capacity.recover_probe_kbps.is_none()
+            && self.capacity.recover_until.is_some_and(|until| now >= until)
+        {
+            self.capacity.clear_recovery();
             return;
         }
         let nominal = self.bitrate() as f32;
@@ -1616,15 +1621,19 @@ impl VideoQoS {
                 .any(|display| display.window_blocked_period)
             || reduced;
         if self.capacity.recover_probe_kbps.is_some() && (congested || fell_short) {
-            self.capacity.fail_recovery();
-            self.keep_under_limits();
+            self.roll_back_recovery();
             return;
         }
-        if self.capacity.recover_next_step.is_some_and(|at| now < at) {
+        if self
+            .capacity
+            .recover_next_step
+            .is_some_and(|at| now + RECOVER_STEP_SLACK < at)
+        {
             return;
         }
         self.capacity.recover_next_step = Some(now + START_STEP_EVERY);
         let clean = !congested
+            && !fell_short
             && !self.capacity.draining(now)
             && nominal > 0.0
             && sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32() >= nominal * 0.6
@@ -1659,6 +1668,7 @@ impl VideoQoS {
                 return;
             }
             self.capacity.recover_cooldown_until = Some(now + RECOVER_COOLDOWN);
+            self.capacity.recover_from = Some(self.ratio);
             log::info!("qos: fast recovery started toward ratio {target:.2}");
         }
         let from = self.ratio;
@@ -1667,6 +1677,21 @@ impl VideoQoS {
             Some(nominal * self.ratio / self.bitrate_ratio.max(f32::EPSILON));
         self.keep_under_limits();
         self.note_ratio_change(from, most, false);
+    }
+
+    // Fork: a failed trial goes back to where it began, ceiling or not, and says so in the state.
+    fn roll_back_recovery(&mut self) {
+        let from = self.capacity.recover_from;
+        let before = self.ratio;
+        self.capacity.fail_recovery();
+        self.keep_under_limits();
+        if let Some(from) = from {
+            self.ratio = self.ratio.min(from);
+        }
+        if self.ratio < before {
+            let most = self.most_asked();
+            self.capacity.note_change(before, self.ratio, most, true);
+        }
     }
 
     /// The ratio for confirmed congestion at `ratio`, where the deliveries say what the path
@@ -1743,6 +1768,8 @@ impl VideoQoS {
             self.keep_under_limits();
             return self.ratio;
         }
+        // Fork: a new target, or a stream the trial is no longer for, ends any recovery.
+        self.capacity.clear_recovery();
         self.ratio_cap = None;
         self.pace_kbps = None;
         self.restart_wait_anew();

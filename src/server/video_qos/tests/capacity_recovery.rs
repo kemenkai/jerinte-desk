@@ -413,7 +413,9 @@ fn sparse_vp9_with_fifty_ms_waits_can_recover_and_idle_cannot() {
             "frames={frames}, kbps={}",
             qos.bitrate()
         );
-        assert!(qos.pace_kbps().map_or(true, |pace| pace >= 5400.0));
+        // Fork: a trial that reached its ratio forgets the ceiling and leaves no pacing behind.
+        assert!(!qos.capacity.fast_recovery_probing(), "frames={frames}");
+        assert!(qos.pace_kbps().is_none(), "frames={frames}: {:?}", qos.pace_kbps());
     }
     let mut qos = software_cut();
     let before = qos.ratio();
@@ -431,6 +433,7 @@ fn same_target_keeps_recovery_but_lifecycle_changes_cancel_it() {
         "subscription",
         "users",
         "displays",
+        "displays_same",
         "hardware",
     ] {
         let mut qos = software_cut();
@@ -442,6 +445,11 @@ fn same_target_keeps_recovery_but_lifecycle_changes_cancel_it() {
                 qos.users.insert(2, UserData::default());
             }
             "displays" => qos.new_display("second".to_owned()),
+            "displays_same" => {
+                // Fork: the same preset after a second display must not keep the recovery.
+                qos.new_display("second".to_owned());
+                qos.user_image_quality(1, 50 << 8);
+            }
             "hardware" => qos.set_encoder_hardware(DISPLAY, true, 60),
             _ => unreachable!(),
         }
@@ -553,5 +561,71 @@ fn expiry_and_repeated_callbacks_do_not_create_fast_steps() {
             qos.ratio() <= before * 1.3,
             "expired eligibility still steps rapidly"
         );
+    }
+}
+
+// Fork: enter a trial and return the ratio it began from.
+fn enter_trial(qos: &mut VideoQoS) -> f32 {
+    for _ in 0..8 {
+        let before = qos.ratio();
+        software_second(qos, 0.75, 1, 0);
+        if qos.capacity.fast_recovery_probing() {
+            return before;
+        }
+    }
+    panic!("the fixture must enter a trial");
+}
+
+#[test]
+fn a_trial_that_fails_after_a_path_change_returns_to_where_it_began() {
+    // The path changes before the trial, as it does at a release: no ceiling is left to fall
+    // back on, so the trial's own start is.
+    let mut qos = software_cut();
+    qos.advance_ms(100);
+    qos.path_changed(1);
+    let from = enter_trial(&mut qos);
+    software_second(&mut qos, 0.75, 1, 0);
+    assert!(qos.ratio() > from * 1.5, "the trial must have stepped twice");
+    software_second(&mut qos, 0.75, 1, 100);
+    assert!(!qos.capacity.fast_recovery_probing());
+    assert!(
+        qos.ratio() <= from * 1.001,
+        "{} after a trial from {from}",
+        qos.ratio()
+    );
+}
+
+#[test]
+fn a_trial_under_way_outlives_the_deadline_for_starting_one() {
+    let mut qos = software_cut();
+    enter_trial(&mut qos);
+    // Fork: past the 25 s to start one, a clean trial goes on rather than falling back.
+    qos.advance_ms(25_000);
+    let before = qos.ratio();
+    software_second(&mut qos, 0.75, 1, 0);
+    assert!(
+        qos.ratio() >= before,
+        "{} fell from {before} at the deadline",
+        qos.ratio()
+    );
+    for _ in 0..6 {
+        software_second(&mut qos, 0.75, 1, 0);
+    }
+    assert!(!qos.capacity.fast_recovery_probing());
+    assert!(qos.bitrate() >= 5400, "kbps={}", qos.bitrate());
+}
+
+#[test]
+fn a_path_change_during_a_trial_ends_it_for_the_cooldown() {
+    let mut qos = software_cut();
+    enter_trial(&mut qos);
+    qos.advance_ms(100);
+    qos.path_changed(1);
+    assert!(!qos.capacity.fast_recovery_probing());
+    for _ in 0..20 {
+        let before = qos.ratio();
+        software_second(&mut qos, 0.75, 1, 0);
+        assert!(!qos.capacity.fast_recovery_probing());
+        assert!(qos.ratio() <= before * 1.3, "a fast step after the path change");
     }
 }
