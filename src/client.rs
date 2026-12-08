@@ -949,6 +949,10 @@ impl Client {
             (peer, "", key, token)
         };
         let (rendezvous_server, servers, contained) = if other_server.is_empty() {
+            #[cfg(target_os = "android")]
+            if crate::server_entries::active() {
+                crate::server_entries::controller::wait_initial_pick().await;
+            }
             crate::get_rendezvous_server(1_000).await
         } else {
             if other_server == PUBLIC_SERVER {
@@ -1575,6 +1579,19 @@ impl Client {
                 rtt,
                 socket.as_ref().ok().and_then(|stream| stream.tcp_race_stat()),
             );
+        }
+        #[cfg(target_os = "android")]
+        if socket.is_err()
+            && servers.is_empty()
+            && interface
+                .get_lch()
+                .read()
+                .unwrap()
+                .other_server
+                .as_ref()
+                .map_or(true, |(_, server, _)| server.is_empty())
+        {
+            crate::server_entries::controller::dial_failed(&rendezvous_server);
         }
         if socket.is_err() && !servers.is_empty() {
             log::info!("try the other servers: {:?}", servers);
@@ -6787,6 +6804,11 @@ pub mod peer_online {
         let mut backoff = BACKOFF.lock().unwrap();
         backoff.0 += 1;
         backoff.1 = Some(std::time::Instant::now() + retry_after(backoff.0));
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn reset_backoff() {
+        *BACKOFF.lock().unwrap() = Default::default();
     }
 
     pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {

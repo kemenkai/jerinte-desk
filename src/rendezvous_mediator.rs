@@ -324,10 +324,18 @@ impl RendezvousMediator {
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         // Ends a wait between rounds too, which is where a restart would otherwise sit.
         crate::server_entries::wake();
+        // With no registration running, the controller-only app picks again instead, as after
+        // a change of the servers or entries.
+        #[cfg(target_os = "android")]
+        if !crate::server_entries::controller::service_mode() {
+            crate::server_entries::controller::request();
+        }
         log::info!("server restart");
     }
 
     pub async fn start_all() {
+        #[cfg(target_os = "android")]
+        crate::server_entries::controller::ensure_watch();
         // With entries, picking one tests the NAT seen through it.
         if !crate::server_entries::active() {
             crate::test_nat_type();
@@ -362,6 +370,7 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        #[cfg(not(target_os = "android"))]
         tokio::spawn(crate::server_entries::watch());
         // Rounds that end soon back off: 5, 10, 20, 40 s, then every minute, not every 18 s for
         // as long as the server is away (every 3 s for some errors on Windows).
@@ -376,6 +385,8 @@ impl RendezvousMediator {
             REGISTERED.store(false, Ordering::SeqCst);
             let stopped = config::option2bool("stop-service", &Config::get_option("stop-service"))
                 || crate::platform::installing_service();
+            #[cfg(target_os = "android")]
+            crate::server_entries::controller::set_service_mode(!stopped).await;
             if !stopped {
                 crate::service_status::round(crate::server_entries::active());
                 // With entries, each round registers through the one picked for it; when none

@@ -66,12 +66,8 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
         crate::platform::android_log::initialize();
         #[cfg(feature = "mediacodec")]
         scrap::mediacodec::check_mediacodec();
-        // Fork: when Android runs as a controller only, MainService / RendezvousMediator never
-        // starts, so pick an entry once in the background (network changes are picked up the next
-        // time the app starts or the server starts). Picking also tests NAT via use_entry().
-        if crate::server_entries::active() {
-            crate::server_entries::pick_once_in_background();
-        } else {
+        crate::server_entries::controller::ensure_watch();
+        if !crate::server_entries::active() {
             crate::common::test_rendezvous_server();
             crate::common::test_nat_type();
         }
@@ -1882,6 +1878,14 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
     crate::keyboard::shortcuts::reload_from_config();
 }
 
+pub fn main_set_app_foreground(foreground: bool) -> SyncReturn<()> {
+    #[cfg(target_os = "android")]
+    crate::server_entries::controller::set_app_foreground(foreground);
+    #[cfg(not(target_os = "android"))]
+    let _ = foreground;
+    SyncReturn(())
+}
+
 pub fn main_device_id(id: String) {
     *crate::common::DEVICE_ID.lock().unwrap() = id;
 }
@@ -3133,6 +3137,7 @@ pub mod server_side {
         sys::{jboolean, jstring},
         JNIEnv,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use crate::start_server;
 
@@ -3165,7 +3170,10 @@ pub mod server_side {
         } else {
             crate::read_custom_client(&custom_client_config);
         }
-        std::thread::spawn(move || start_server(true));
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        if !STARTED.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(move || start_server(true));
+        }
     }
 
     #[no_mangle]

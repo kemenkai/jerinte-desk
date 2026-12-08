@@ -428,9 +428,16 @@ class App extends StatefulWidget {
 }
 
 class _AppState extends State<App> with WidgetsBindingObserver {
+  bool _isForeground = true;
+
   @override
   void initState() {
     super.initState();
+    // Android only: the controller-only entry upkeep lives there.
+    if (isAndroid) {
+      bind.mainSetAppForeground(foreground: true);
+      gFFI.userModel.recovery.setForeground(true);
+    }
     WidgetsBinding.instance.window.onPlatformBrightnessChanged = () {
       final userPreference = MyTheme.getThemeModePreference();
       if (userPreference != ThemeMode.system) return;
@@ -457,8 +464,30 @@ class _AppState extends State<App> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (isAndroid) gFFI.userModel.recovery.stop();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (!isAndroid) return;
+    if (state == AppLifecycleState.resumed) {
+      _setAppForeground(true);
+      gFFI.userModel.recovery.trigger();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      _setAppForeground(false);
+    }
+  }
+
+  void _setAppForeground(bool foreground) {
+    gFFI.userModel.recovery.setForeground(foreground);
+    if (_isForeground == foreground) return;
+    _isForeground = foreground;
+    bind.mainSetAppForeground(foreground: foreground);
   }
 
   @override
@@ -567,6 +596,12 @@ _registerEventHandler() {
     });
     platformFFI.registerEventHandler('language', 'language', (_) async {
       reloadAllWindows();
+    });
+  }
+  if (isAndroid) {
+    platformFFI.registerEventHandler(
+        'network_recovered', 'network_recovered', (_) async {
+      gFFI.userModel.recovery.trigger();
     });
   }
   if (isAndroid) {

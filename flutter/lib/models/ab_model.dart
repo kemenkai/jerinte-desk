@@ -70,6 +70,7 @@ class AbModel {
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   var _pulledOnce = false;
+  var lastPullFailed = false;
   var listInitialized = false;
   var _maxPeerOneAb = 0;
 
@@ -101,6 +102,7 @@ class AbModel {
     _currentName.value = '';
     _listPullError.value = '';
     _pulledOnce = false;
+    lastPullFailed = false;
     await bind.mainClearAb();
     listInitialized = false;
   }
@@ -117,39 +119,53 @@ class AbModel {
   /// If `force` is `ForcePullAb.current`, the function will only pull the current address book.
   /// If `quiet` is true, the function will not display any notifications or errors.
   var _pulling = false;
+  Future<bool>? _inFlightPull;
   Future<void> pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
-    if (bind.isDisableAb()) return;
-    if (!gFFI.userModel.isLogin) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (_pulling) return;
-    if (force == null && _pulledOnce) {
-      return;
-    }
+    await pullAbWithResult(force: force, quiet: quiet);
+  }
+
+  Future<bool> pullAbWithResult(
+      {required ForcePullAb? force, required bool quiet}) async {
+    if (bind.isDisableAb()) return true;
+    if (!gFFI.userModel.isLogin) return false;
+    if (gFFI.userModel.networkError.isNotEmpty) return false;
+    if (_pulling) return await (_inFlightPull ?? Future.value(false));
+    if (force == null && _pulledOnce) return true;
     _pulling = true;
+    final completer = Completer<bool>();
+    _inFlightPull = completer.future;
     if (!quiet) {
       _listPullError.value = '';
       current.pullError.value = '';
     }
+    var ok = false;
     try {
-      await _pullAb(force: force, quiet: quiet);
+      ok = await _pullAb(force: force, quiet: quiet);
       _refreshTab();
     } catch (_) {}
     _pulling = false;
-    _pulledOnce = true;
+    _inFlightPull = null;
+    if (gFFI.userModel.isLogin) {
+      if (ok) _pulledOnce = true;
+      lastPullFailed = !ok;
+    }
+    completer.complete(ok);
+    return ok;
   }
 
-  Future<void> _pullAb(
+  Future<bool> _pullAb(
       {required ForcePullAb? force, required bool quiet}) async {
-    if (force == null && listInitialized && current.initialized) return;
+    if (force == null && listInitialized && current.initialized) return true;
     debugPrint("pullAb, force: $force, quiet: $quiet");
+    var ok = true;
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
       try {
         // Read personal guid every time to avoid upgrading the server without closing the main window
         _personalAbGuid = null;
         // `true`: continue init. `false`: stop, error already recorded.
         if (!await _getPersonalAbGuid(quiet: quiet)) {
-          return;
+          return false;
         }
         legacyMode.value = _personalAbGuid == null;
         if (!legacyMode.value && _maxPeerOneAb == 0) {
@@ -185,13 +201,21 @@ class AbModel {
           listInitialized = true;
           trySetCurrentToLast();
         }
+        var pulledCurrent = false;
         if (!addressbooks.containsKey(_currentName.value)) {
-          setCurrentName(legacyMode.value
+          final target = legacyMode.value
               ? _legacyAddressBookName
-              : _personalAddressBookName);
+              : _personalAddressBookName;
+          pulledCurrent = !(addressbooks[target]?.initialized ?? false);
+          await setCurrentName(target);
         }
         // pull current address book
-        await current.pullAb(quiet: quiet);
+        if (!pulledCurrent) {
+          await current.pullAb(quiet: quiet);
+        }
+        // The settings and shared profiles are optional: their errors are
+        // shown, but the address book counts as pulled once it is.
+        ok = current.initialized;
         // try initialize personal address book
         if (!current.isPersonal()) {
           final personalAb = addressbooks[_personalAddressBookName];
@@ -202,19 +226,23 @@ class AbModel {
       } catch (e) {
         debugPrint("pull ab list error: $e");
         _setListPullError(e, quiet: quiet);
+        ok = false;
       }
     } else if (listInitialized &&
         (!current.initialized || force == ForcePullAb.current)) {
       try {
         await current.pullAb(quiet: quiet);
+        ok = current.initialized;
       } catch (e) {
         debugPrint("pull current Ab error: $e");
+        ok = false;
       }
     }
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
       _saveCache();
     }
+    return ok;
   }
 
   void _setListPullError(Object err, {required bool quiet, int? statusCode}) {
@@ -1020,6 +1048,7 @@ class LegacyAb extends BaseAb {
         tags.clear();
         tagColors.clear();
         peers.clear();
+        if (statusCode == 200) ret = true;
       } else if (resp.body.isNotEmpty) {
         Map<String, dynamic> json =
             _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
@@ -1412,20 +1441,22 @@ class Ab extends BaseAb {
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = true;
     List<Peer> tmpPeers = [];
-    if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
+    if (await _fetchPeers(tmpPeers, quiet: quiet)) {
+      peers.value = tmpPeers;
+    } else {
       ret = false;
     }
-    peers.value = tmpPeers;
     List<AbTag> tmpTags = [];
-    if (!await _fetchTags(tmpTags, quiet: quiet)) {
+    if (await _fetchTags(tmpTags, quiet: quiet)) {
+      tags.value = tmpTags.map((e) => e.name).toList();
+      Map<String, int> tmpTagColors = {};
+      for (var t in tmpTags) {
+        tmpTagColors[t.name] = t.color;
+      }
+      tagColors.value = tmpTagColors;
+    } else {
       ret = false;
     }
-    tags.value = tmpTags.map((e) => e.name).toList();
-    Map<String, int> tmpTagColors = {};
-    for (var t in tmpTags) {
-      tmpTagColors[t.name] = t.color;
-    }
-    tagColors.value = tmpTagColors;
     return ret;
   }
 

@@ -1280,6 +1280,8 @@ class RustdeskImpl {
     return Future.value();
   }
 
+  void mainSetAppForeground({required bool foreground, dynamic hint}) {}
+
   Future<void> mainDeviceId({required String id, dynamic hint}) {
     // TODO: ?
     throw UnimplementedError("mainDeviceId");

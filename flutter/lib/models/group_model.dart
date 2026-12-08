@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/common/hbbs/hbbs.dart';
@@ -6,7 +8,6 @@ import 'package:flutter_hbb/models/model.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
-import 'dart:convert';
 import '../utils/http_service.dart' as http;
 
 class GroupModel {
@@ -20,6 +21,9 @@ class GroupModel {
   final RxString searchAccessibleItemNameText = ''.obs;
   WeakReference<FFI> parent;
   var initialized = false;
+  var lastPullFailed = false;
+  var _pulling = false;
+  Future<bool>? _inFlightPull;
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
 
@@ -37,31 +41,53 @@ class GroupModel {
   }
 
   Future<void> pull({force = true, quiet = false}) async {
-    if (bind.isDisableGroupPanel()) return;
-    if (!gFFI.userModel.isLogin || groupLoading.value) return;
-    if (gFFI.userModel.networkError.isNotEmpty) return;
-    if (!force && initialized) return;
+    await pullWithResult(force: force == true, quiet: quiet == true);
+  }
+
+  Future<bool> pullWithResult({bool force = true, bool quiet = false}) async {
+    if (bind.isDisableGroupPanel()) return true;
+    if (!gFFI.userModel.isLogin) return false;
+    if (gFFI.userModel.networkError.isNotEmpty) return false;
+    if (_pulling) return await (_inFlightPull ?? Future.value(false));
+    if (!force && initialized) return true;
+    _pulling = true;
+    final completer = Completer<bool>();
+    _inFlightPull = completer.future;
+    _statusCode = 200;
     if (!quiet) {
       groupLoading.value = true;
       groupLoadError.value = "";
     }
+    var ok = false;
     try {
-      await _pull();
+      ok = await _pull();
       _tryHandlePullError();
     } catch (e) {
       print("pull accessibles error: $e");
     }
+    final isServerDisabled =
+        groupLoadError.value.toLowerCase().contains('disabled');
     groupLoading.value = false;
-    initialized = true;
+    _pulling = false;
+    _inFlightPull = null;
+    if (ok || isServerDisabled) {
+      initialized = true;
+    }
+    if (gFFI.userModel.isLogin) {
+      lastPullFailed = !ok && !isServerDisabled;
+    }
     platformFFI.tryHandle({'name': LoadEvent.group});
     if (_statusCode == 401) {
       gFFI.userModel.reset(resetOther: true);
-    } else {
+    } else if (ok) {
       _saveCache();
     }
+    final result = ok || isServerDisabled;
+    completer.complete(result);
+    return result;
   }
 
-  Future<void> _pull() async {
+  Future<bool> _pull() async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
     if (!await _getDeviceGroups(tmpDeviceGroups)) {
       // old hbbs doesn't support this api
@@ -70,11 +96,11 @@ class GroupModel {
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
     if (!await _getUsers(tmpUsers)) {
-      return;
+      return false;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
     if (!await _getPeers(tmpPeers)) {
-      return;
+      return false;
     }
     deviceGroups.value = tmpDeviceGroups;
     // me first
@@ -98,6 +124,7 @@ class GroupModel {
         .toList();
     groupLoadError.value = '';
     _callbackPeerUpdate();
+    return true;
   }
 
   Future<bool> _getDeviceGroups(
@@ -344,6 +371,7 @@ class GroupModel {
 
   reset() async {
     initialized = false;
+    lastPullFailed = false;
     groupLoadError.value = '';
     deviceGroups.clear();
     users.clear();

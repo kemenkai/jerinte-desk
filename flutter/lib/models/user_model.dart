@@ -12,7 +12,81 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
-bool refreshingUser = false;
+enum RecoveryOutcome { done, retry, stop }
+
+/// Schedules foreground network recovery retries without FFI dependencies.
+class RecoveryScheduler {
+  static const backoffDelays = [
+    Duration(seconds: 5),
+    Duration(seconds: 10),
+    Duration(seconds: 20),
+    Duration(seconds: 40),
+    Duration(seconds: 60),
+  ];
+
+  final Future<RecoveryOutcome> Function() _attempt;
+  final Timer Function(Duration, void Function()) _createTimer;
+  bool isForeground = true;
+  bool _inFlight = false;
+  int _backoffIndex = 0;
+  int _gen = 0;
+  Timer? _timer;
+
+  RecoveryScheduler({
+    required Future<RecoveryOutcome> Function() attempt,
+    Timer Function(Duration, void Function()) createTimer = Timer.new,
+  })  : _attempt = attempt,
+        _createTimer = createTimer;
+
+  bool get isScheduled => _timer != null;
+
+  void setForeground(bool foreground) {
+    if (isForeground == foreground) return;
+    isForeground = foreground;
+    if (!foreground) stop();
+  }
+
+  void trigger() {
+    if (!isForeground || _inFlight) return;
+    _timer?.cancel();
+    _timer = null;
+    _backoffIndex = 0;
+    _run();
+  }
+
+  void stop() {
+    _gen++;
+    _timer?.cancel();
+    _timer = null;
+    _backoffIndex = 0;
+    _inFlight = false;
+  }
+
+  Future<void> _run() async {
+    if (!isForeground || _inFlight) return;
+    _inFlight = true;
+    final gen = _gen;
+    var outcome = RecoveryOutcome.retry;
+    try {
+      outcome = await _attempt();
+    } catch (_) {}
+    if (gen != _gen) return;
+    _inFlight = false;
+    // A bounded round: an error that outlasts it waits for the next network
+    // change or return to the foreground rather than retrying every minute.
+    if (outcome != RecoveryOutcome.retry ||
+        !isForeground ||
+        _backoffIndex >= backoffDelays.length) {
+      stop();
+      return;
+    }
+    final delay = backoffDelays[_backoffIndex++];
+    _timer = _createTimer(delay, () {
+      _timer = null;
+      _run();
+    });
+  }
+}
 
 class UserModel {
   final RxString userName = ''.obs;
@@ -39,6 +113,11 @@ class UserModel {
   }
 
   WeakReference<FFI> parent;
+  bool _refreshing = false;
+  Future<bool>? _inFlightRefresh;
+  int _requestGen = 0;
+  late final RecoveryScheduler recovery =
+      RecoveryScheduler(attempt: _runRecoveryAttempt);
 
   UserModel(this.parent) {
     userName.listen((p0) {
@@ -50,41 +129,91 @@ class UserModel {
     });
   }
 
-  void refreshCurrentUser() async {
-    if (bind.isDisableAccount()) return;
+  void invalidateRefresh() {
+    _requestGen++;
+    _refreshing = false;
+    _inFlightRefresh = null;
+  }
+
+  void _releaseRefresh(int gen, Completer<bool> completer, bool ok) {
+    if (gen == _requestGen) {
+      _refreshing = false;
+      _inFlightRefresh = null;
+    }
+    if (!completer.isCompleted) completer.complete(ok);
+  }
+
+  bool _hasToken() =>
+      !bind.isDisableAccount() &&
+      bind.mainGetLocalOption(key: 'access_token').isNotEmpty;
+
+  Future<RecoveryOutcome> _runRecoveryAttempt() async {
+    final ab = parent.target?.abModel;
+    final group = parent.target?.groupModel;
+    final listFailed = (ab?.lastPullFailed ?? false) ||
+        (ab?.abPullError.isNotEmpty ?? false) ||
+        (group?.lastPullFailed ?? false) ||
+        ((group?.groupLoadError.isNotEmpty ?? false) &&
+            !group!.groupLoadError.value.toLowerCase().contains('disabled'));
+    if (!_hasToken() ||
+        (networkError.isEmpty && !listFailed && !_refreshing)) {
+      return RecoveryOutcome.done;
+    }
+    invalidateRefresh();
+    final userOk = await refreshCurrentUser(updateOther: false);
+    if (!_hasToken() || !isLogin) return RecoveryOutcome.stop;
+    if (!userOk) {
+      return networkErrorFromServer.value
+          ? RecoveryOutcome.stop
+          : RecoveryOutcome.retry;
+    }
+    final results = await Future.wait([
+      if (ab != null)
+        ab.pullAbWithResult(force: ForcePullAb.listAndCurrent, quiet: false),
+      if (group != null) group.pullWithResult(force: true, quiet: false),
+    ]);
+    if (!_hasToken() || !isLogin) return RecoveryOutcome.stop;
+    return results.any((ok) => !ok)
+        ? RecoveryOutcome.retry
+        : RecoveryOutcome.done;
+  }
+
+  Future<bool> refreshCurrentUser({bool updateOther = true}) async {
+    if (bind.isDisableAccount()) return true;
+    if (_refreshing) return await (_inFlightRefresh ?? Future.value(false));
+    _refreshing = true;
+    final gen = ++_requestGen;
+    final completer = Completer<bool>();
+    _inFlightRefresh = completer.future;
+    var ok = false;
+    var runOtherModels = false;
     networkError.value = '';
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
     if (token == '') {
-      await updateOtherModels();
-      return;
+      _releaseRefresh(gen, completer, true);
+      if (updateOther && gen == _requestGen) await updateOtherModels();
+      return true;
     }
     _updateLocalUserInfo();
-    final url = await bind.mainGetApiServer();
-    final body = {
-      'id': await bind.mainGetMyId(),
-      'uuid': await bind.mainGetUuid()
-    };
-    if (refreshingUser) return;
     try {
-      refreshingUser = true;
-      final http.Response response;
-      try {
-        response = await http.post(Uri.parse('$url/api/currentUser'),
-            headers: {
-              'Content-Type': 'application/json',
-              'Authorization': 'Bearer $token'
-            },
-            body: json.encode(body));
-      } catch (e) {
-        networkError.value = e.toString();
-        rethrow;
-      }
-      refreshingUser = false;
+      final url = await bind.mainGetApiServer();
+      final body = {
+        'id': await bind.mainGetMyId(),
+        'uuid': await bind.mainGetUuid()
+      };
+      if (gen != _requestGen) return false;
+      final response = await http.post(Uri.parse('$url/api/currentUser'),
+          headers: {
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer $token'
+          },
+          body: json.encode(body));
+      if (gen != _requestGen) return false;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
-        return;
+        await reset(resetOther: status == 401);
+        return false;
       }
       final data = json.decode(decode_http_response(response));
       final error = data['error'];
@@ -95,22 +224,27 @@ class UserModel {
         networkErrorFromServer.value = true;
         throw error;
       }
-
-      final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user);
+      _parseAndUpdateUser(UserPayload.fromJson(data));
+      networkError.value = '';
+      networkErrorFromServer.value = false;
+      ok = true;
+      runOtherModels = true;
     } catch (e) {
+      if (gen != _requestGen) return false;
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
       // check-your-network tip.
-      if (networkError.value.isEmpty) {
-        networkError.value = e.toString();
-      }
+      if (networkError.value.isEmpty) networkError.value = e.toString();
+      runOtherModels = true;
     } finally {
-      refreshingUser = false;
+      _releaseRefresh(gen, completer, ok);
+    }
+    if (runOtherModels && updateOther && gen == _requestGen) {
       await updateOtherModels();
     }
+    return ok;
   }
 
   static Map<String, dynamic>? getLocalUserInfo() {
@@ -136,6 +270,10 @@ class UserModel {
   }
 
   Future<void> reset({bool resetOther = false}) async {
+    invalidateRefresh();
+    recovery.stop();
+    networkError.value = '';
+    networkErrorFromServer.value = false;
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
     if (resetOther) {
@@ -168,6 +306,8 @@ class UserModel {
   }
 
   Future<void> logOut({String? apiServer}) async {
+    invalidateRefresh();
+    recovery.stop();
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
@@ -227,8 +367,14 @@ class UserModel {
 
     final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
         loginResponse.access_token != null;
-    if (isLogInDone && loginResponse.user != null) {
-      _parseAndUpdateUser(loginResponse.user!);
+    if (isLogInDone) {
+      invalidateRefresh();
+      recovery.stop();
+      networkError.value = '';
+      networkErrorFromServer.value = false;
+      if (loginResponse.user != null) {
+        _parseAndUpdateUser(loginResponse.user!);
+      }
     }
 
     return loginResponse;

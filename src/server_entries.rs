@@ -67,6 +67,9 @@ lazy_static::lazy_static! {
 // Set when the wait was ended for a new network: the backoff starts over.
 static FRESH: AtomicBool = AtomicBool::new(false);
 
+#[cfg(any(target_os = "android", test))]
+pub mod controller;
+
 /// Whether the build or the user set entries to pick from.
 pub fn active() -> bool {
     !Config::get_server_entries().is_empty()
@@ -76,6 +79,17 @@ pub fn active() -> bool {
 /// that answers, else the quickest. Entries that failed lately are tried only when no other
 /// answers. `None` while none answers.
 pub async fn pick() -> Option<ServerEntry> {
+    #[cfg(target_os = "android")]
+    let _selection = controller::PICK.lock().await;
+    #[cfg(target_os = "android")]
+    let previous = Config::get_server_entry();
+    let picked = pick_inner().await;
+    #[cfg(target_os = "android")]
+    controller::settle(&previous, &picked);
+    picked
+}
+
+async fn pick_inner() -> Option<ServerEntry> {
     let entries = Config::get_server_entries();
     if let Some(in_use) = Config::get_server_entry() {
         // Taken off the list meanwhile: no longer to be used, picked or not.
@@ -115,34 +129,6 @@ pub fn fallback() -> Option<ServerEntry> {
     let entry = Config::get_server_entry().or_else(|| Config::get_server_entries().pop())?;
     use_entry(&entry);
     Some(entry)
-}
-
-/// Fork: Android run as a controller only starts no server, and so never picks an entry (the
-/// server's rendezvous loop does): the app picks one once in the background when it starts. The
-/// server, when it starts later, picks again as on any other system. A change of network is
-/// picked up the next time either starts.
-#[cfg(target_os = "android")]
-pub fn pick_once_in_background() {
-    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        return;
-    }
-    std::thread::spawn(|| {
-        match hbb_common::tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => {
-                if rt.block_on(pick()).is_none() {
-                    fallback();
-                }
-            }
-            Err(err) => {
-                log::error!("[ENTRY] no runtime to pick an entry: {err}");
-                fallback();
-            }
-        }
-    });
 }
 
 /// Sets `entry` as the one in use.
@@ -263,6 +249,11 @@ pub fn woken() {
 fn repick() {
     FAILED.lock().unwrap().clear();
     FRESH.store(true, Ordering::SeqCst);
+    #[cfg(target_os = "android")]
+    if !controller::service_mode() {
+        controller::request();
+        return;
+    }
     crate::RendezvousMediator::restart();
 }
 
@@ -280,8 +271,34 @@ pub async fn watch() {
     let mut once_more_at: Option<Instant> = None;
     let mut next_upgrade = Instant::now() + UPGRADE_EVERY;
     let mut passes = 0;
+    #[cfg(target_os = "android")]
+    let mut retry = controller::Retry::default();
     loop {
+        #[cfg(not(target_os = "android"))]
         sleep(WATCH_EVERY).await;
+        #[cfg(target_os = "android")]
+        let resumed = {
+            // In the background a controller-only app waits for a signal, not on a timer.
+            if controller::can_watch() {
+                tokio::select! {
+                    _ = sleep(WATCH_EVERY) => {},
+                    _ = controller::SIGNAL.notified() => {},
+                }
+            } else {
+                controller::SIGNAL.notified().await;
+            }
+            if !controller::tick(&mut retry, &mut addrs).await {
+                continue;
+            }
+            let resumed =
+                controller::RESUMED.swap(false, Ordering::SeqCst) && !controller::service_mode();
+            if resumed {
+                // What was resolved before the background may be the old network's.
+                addrs.clear();
+                hbb_common::dns_fallback::invalidate();
+            }
+            resumed
+        };
         let entries = Config::get_server_entries();
         let ids: Vec<String> = if entries.is_empty() {
             vec![Config::get_rendezvous_server()]
@@ -296,8 +313,23 @@ pub async fn watch() {
         (wall, mono) = (SystemTime::now(), now);
         let mut seen = Vec::with_capacity(ids.len());
         for id in &ids {
+            #[cfg(target_os = "android")]
+            if !controller::can_watch() {
+                break;
+            }
             let addr = resolve(id, &mut addrs).await;
             seen.push(addr.and_then(crate::common::local_ip_towards));
+        }
+        #[cfg(target_os = "android")]
+        if !controller::can_watch() {
+            continue;
+        }
+        #[cfg(target_os = "android")]
+        if resumed && routes.settled.as_ref() != Some(&seen) {
+            pending = true;
+            // Settled at once, so that the next check does not take it for new again.
+            routes.settled = Some(seen.clone());
+            routes.seen = None;
         }
         if routes.see(seen) || slept {
             log::info!(
@@ -307,8 +339,12 @@ pub async fn watch() {
             pending = true;
             // Names may resolve otherwise now, a fake-IP DNS gone or come.
             addrs.clear();
+            hbb_common::dns_fallback::invalidate();
         }
-        if pending && last_repick.map_or(true, |t| t.elapsed() >= REPICK_AT_MOST_EVERY) {
+        let due = last_repick.map_or(true, |t| t.elapsed() >= REPICK_AT_MOST_EVERY);
+        #[cfg(target_os = "android")]
+        let due = due || resumed;
+        if pending && due {
             pending = false;
             sleep(SETTLE).await;
             last_repick = Some(Instant::now());
@@ -342,6 +378,9 @@ pub async fn watch() {
             if passes >= UPGRADE_PASSES {
                 passes = 0;
                 log::info!("[ENTRY] an earlier entry answers again; picking again");
+                #[cfg(target_os = "android")]
+                repick();
+                #[cfg(not(target_os = "android"))]
                 crate::RendezvousMediator::restart();
             }
         }
@@ -355,6 +394,10 @@ async fn any_answers(entries: &[ServerEntry]) -> bool {
     }
     let key = probe_key().await;
     for entry in entries {
+        #[cfg(target_os = "android")]
+        if !controller::can_watch() {
+            return false;
+        }
         if probe(entry, key.as_deref()).await.is_ok() {
             return true;
         }
