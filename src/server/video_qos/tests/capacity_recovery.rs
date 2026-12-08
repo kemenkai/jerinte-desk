@@ -497,14 +497,16 @@ fn failed_probe_rolls_back_and_cooldown_survives_path_changes() {
                 software_second(&mut qos, 0.75, 1, 0);
             }
             "delivery" | "queue" => {
-                qos.advance_ms(1000);
-                qos.user_delivery(
-                    1,
-                    (qos.bitrate() as f32 * 125.0) as u64,
-                    Duration::from_secs(1),
-                    Duration::from_secs(if failure == "delivery" { 2 } else { 1 }),
-                    if failure == "queue" { 60 } else { 10 },
-                );
+                for _ in 0..if failure == "delivery" { 2 } else { 1 } {
+                    qos.advance_ms(1000);
+                    qos.user_delivery(
+                        1,
+                        (qos.bitrate() as f32 * 125.0) as u64,
+                        Duration::from_secs(1),
+                        Duration::from_secs(if failure == "delivery" { 2 } else { 1 }),
+                        if failure == "queue" { 60 } else { 10 },
+                    );
+                }
                 qos.update_display_rates_with_ack(
                     DISPLAY,
                     (qos.bitrate() as f32 * 125.0) as usize,
@@ -574,6 +576,72 @@ fn enter_trial(qos: &mut VideoQoS) -> f32 {
         }
     }
     panic!("the fixture must enter a trial");
+}
+
+// Fork: keep each delivery a full interval so one short reply is not split into two groups.
+fn recovery_delivery_second(qos: &mut VideoQoS, received_ms: u64, delay_ms: u32) {
+    sync_software(qos);
+    let bytes = (qos.bitrate() as f32 * 0.75 * 125.0) as u64;
+    qos.advance_ms(1000);
+    qos.user_delivery(
+        1,
+        bytes,
+        Duration::from_secs(1),
+        Duration::from_millis(received_ms),
+        delay_ms,
+    );
+    qos.record_window_frame(DISPLAY, false);
+    qos.update_display_rates_with_ack(
+        DISPLAY,
+        bytes as usize,
+        1,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        Some(bytes as f32 * 8.0 / received_ms as f32),
+    );
+    sync_software(qos);
+}
+
+#[test]
+fn one_short_interval_after_a_fast_step_can_catch_up() {
+    let mut qos = software_cut();
+    let from = enter_trial(&mut qos);
+    assert!(
+        qos.ratio() > from * 1.35,
+        "the trial must take its first step"
+    );
+    for received_ms in [1176, 824] {
+        let before = qos.ratio();
+        recovery_delivery_second(&mut qos, received_ms, 10);
+        assert!(qos.capacity.fast_recovery_probing());
+        assert!(
+            qos.ratio() >= before,
+            "one short interval must not roll back"
+        );
+    }
+    for _ in 0..6 {
+        software_second(&mut qos, 0.75, 1, 0);
+    }
+    assert!(
+        qos.bitrate() >= SOFTWARE_BASE as u32 - 1,
+        "kbps={}",
+        qos.bitrate()
+    );
+    assert!(!qos.capacity.fast_recovery_probing());
+}
+
+#[test]
+fn persistent_shortfall_with_a_queue_rolls_back_immediately() {
+    let mut qos = software_cut();
+    let from = enter_trial(&mut qos);
+    recovery_delivery_second(&mut qos, 1176, 10);
+    assert!(qos.capacity.fast_recovery_probing());
+    recovery_delivery_second(&mut qos, 1176, 70);
+    assert!(!qos.capacity.fast_recovery_probing());
+    assert!(
+        qos.ratio() <= from * 1.001,
+        "the queued trial must roll back"
+    );
 }
 
 #[test]

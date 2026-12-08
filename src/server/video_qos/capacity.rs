@@ -1579,6 +1579,13 @@ impl VideoQoS {
             self.capacity.recover_until = Some(now + RECOVER_FOR);
         }
         let probing = self.capacity.recover_probe_kbps.is_some();
+        if probing && evidence.counts() {
+            self.log_recovery_blocked(
+                format_args!("rollback on capacity cut: {evidence:?}"),
+                None,
+                None,
+            );
+        }
         let cut = self.capacity.cut(evidence, now);
         if cut && probing {
             self.keep_under_limits();
@@ -1608,10 +1615,7 @@ impl VideoQoS {
             return;
         };
         let delivered = user.deliveries.latest(now, nominal * AT_WORK);
-        let fell_short = delivered.is_some_and(|delivery| {
-            delivery.sent_kbps as f32 >= nominal * AT_WORK
-                && (delivery.latest_kbps as f32) < delivery.sent_kbps as f32 * KEPT_UP
-        });
+        let fell_short = delivered.is_some_and(|delivery| delivery.fell_short);
         let reduced = user.delay.ratio_reduction().is_some();
         let congested = user.delay.avg_delay() >= CLEAN_REPLY_MS
             || user.deliveries.queue_ms(now).unwrap_or(0) >= CLEAN_REPLY_MS
@@ -1621,6 +1625,11 @@ impl VideoQoS {
                 .any(|display| display.window_blocked_period)
             || reduced;
         if self.capacity.recover_probe_kbps.is_some() && (congested || fell_short) {
+            self.log_recovery_blocked(
+                "rollback",
+                Some(sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32()),
+                Some(has_ack),
+            );
             self.roll_back_recovery();
             return;
         }
@@ -1640,6 +1649,13 @@ impl VideoQoS {
             // Fork: keep the legacy path without connection ACK totals on its ordinary climb.
             && has_ack;
         if !clean {
+            if self.capacity.recover_probe_kbps.is_none() {
+                self.log_recovery_blocked(
+                    "not clean",
+                    Some(sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32()),
+                    Some(has_ack),
+                );
+            }
             self.capacity.recover_clean = 0;
             return;
         }
@@ -1677,6 +1693,43 @@ impl VideoQoS {
             Some(nominal * self.ratio / self.bitrate_ratio.max(f32::EPSILON));
         self.keep_under_limits();
         self.note_ratio_change(from, most, false);
+    }
+
+    fn log_recovery_blocked(
+        &self,
+        reason: impl std::fmt::Display,
+        sent_kbps: Option<f32>,
+        has_ack: Option<bool>,
+    ) {
+        if self.capacity.recover_target.is_none() {
+            return;
+        }
+        let Some(user) = self.users.values().next() else {
+            return;
+        };
+        let now = self.now();
+        let nominal = self.bitrate() as f32;
+        let delivered = user.deliveries.latest(now, nominal * AT_WORK);
+        hbb_common::throttled_log!(
+            START_STEP_EVERY,
+            info,
+            "qos: fast recovery {reason}: avg_delay={} ms queue_ms={} ms limit={} ms window_blocked={} reduced={} fell_short={} delivery_sent={:?} delivery_received={:?} kbps draining={} sent={:?} min_sent={:.0} nominal={:.0} kbps has_ack={:?}",
+            user.delay.avg_delay(),
+            user.deliveries.queue_ms(now).unwrap_or(0),
+            CLEAN_REPLY_MS,
+            self.displays
+                .values()
+                .any(|display| display.window_blocked_period),
+            user.delay.ratio_reduction().is_some(),
+            delivered.is_some_and(|delivery| delivery.fell_short),
+            delivered.map(|delivery| delivery.sent_kbps),
+            delivered.map(|delivery| delivery.latest_kbps),
+            self.capacity.draining(now),
+            sent_kbps,
+            nominal * 0.6,
+            nominal,
+            has_ack,
+        );
     }
 
     // Fork: a failed trial goes back to where it began, ceiling or not, and says so in the state.
@@ -2081,6 +2134,7 @@ impl VideoQoS {
             self.capacity.recover_clean = 0;
             self.capacity.recover_next_step = Some(self.now() + RECOVER_AFTER_CUT);
             if self.capacity.recover_probe_kbps.is_some() {
+                self.log_recovery_blocked("rollback on ratio reduction", None, None);
                 self.capacity.fail_recovery();
                 self.keep_under_limits();
             }
