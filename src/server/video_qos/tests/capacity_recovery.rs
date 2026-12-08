@@ -219,6 +219,16 @@ fn software_cut() -> VideoQoS {
 
 // Fork: model sparse VP9 output independently of its nominal bitrate and ACK smoothing.
 fn software_second(qos: &mut VideoQoS, share: f32, frames: usize, wait_ms: u64) {
+    software_second_with_delay(qos, share, frames, wait_ms, 10);
+}
+
+fn software_second_with_delay(
+    qos: &mut VideoQoS,
+    share: f32,
+    frames: usize,
+    wait_ms: u64,
+    delay_ms: u32,
+) {
     sync_software(qos);
     let sent_kbps = qos.bitrate() as f32 * share;
     for _ in 0..10 {
@@ -228,10 +238,10 @@ fn software_second(qos: &mut VideoQoS, share: f32, frames: usize, wait_ms: u64) 
             (sent_kbps * 12.5) as u64,
             Duration::from_millis(100),
             Duration::from_millis(100),
-            10,
+            delay_ms,
         );
     }
-    qos.user_network_delay(1, 10);
+    qos.user_network_delay(1, delay_ms);
     for frame in 0..frames {
         qos.record_window_frame(DISPLAY, frame == 0 && wait_ms > 0);
     }
@@ -489,10 +499,15 @@ fn failed_probe_rolls_back_and_cooldown_survives_path_changes() {
             "the probe must exceed its fallback"
         );
         match failure {
-            "window" => software_second(&mut qos, 0.75, 1, 100),
+            "window" => {
+                for _ in 0..2 {
+                    software_second(&mut qos, 0.75, 1, 100);
+                }
+            }
             "delay" => {
+                // The second's own 10 ms reply is averaged in: 400 keeps the pair over 150.
                 for _ in 0..12 {
-                    qos.user_network_delay(1, 200);
+                    qos.user_network_delay(1, 400);
                 }
                 software_second(&mut qos, 0.75, 1, 0);
             }
@@ -504,7 +519,7 @@ fn failed_probe_rolls_back_and_cooldown_survives_path_changes() {
                         (qos.bitrate() as f32 * 125.0) as u64,
                         Duration::from_secs(1),
                         Duration::from_secs(if failure == "delivery" { 2 } else { 1 }),
-                        if failure == "queue" { 60 } else { 10 },
+                        if failure == "queue" { 170 } else { 10 },
                     );
                 }
                 qos.update_display_rates_with_ack(
@@ -578,10 +593,64 @@ fn enter_trial(qos: &mut VideoQoS) -> f32 {
     panic!("the fixture must enter a trial");
 }
 
+#[test]
+fn seventy_ms_above_baseline_can_start_and_complete_recovery() {
+    let mut qos = software_cut();
+    let mut started = false;
+    for _ in 0..10 {
+        software_second_with_delay(&mut qos, 0.75, 1, 0, 80);
+        started |= qos.capacity.fast_recovery_probing();
+    }
+    assert!(started, "steady in-stream delay must allow a trial");
+    assert!(qos.bitrate() >= SOFTWARE_BASE as u32 - 1);
+    assert!(!qos.capacity.fast_recovery_probing());
+}
+
+#[test]
+fn isolated_window_blocking_holds_the_trial_until_a_clean_second() {
+    let mut qos = software_cut();
+    enter_trial(&mut qos);
+    for _ in 0..2 {
+        let before = qos.ratio();
+        software_second(&mut qos, 0.75, 1, 100);
+        assert!(qos.capacity.fast_recovery_probing());
+        assert_eq!(qos.ratio(), before, "a blocked second must hold the trial");
+        software_second(&mut qos, 0.75, 1, 0);
+        assert!(qos.ratio() > before, "a clean second must resume the trial");
+    }
+}
+
+#[test]
+fn repeated_window_blocking_or_blocking_with_a_queue_rolls_back() {
+    for (seconds, delay_ms) in [(2, 10), (1, 170)] {
+        let mut qos = software_cut();
+        let from = enter_trial(&mut qos);
+        for second in 0..seconds {
+            software_second_with_delay(&mut qos, 0.75, 1, 100, delay_ms);
+            if second + 1 < seconds {
+                assert!(qos.capacity.fast_recovery_probing());
+            }
+        }
+        assert!(!qos.capacity.fast_recovery_probing());
+        assert!(qos.ratio() <= from * 1.001, "the trial must roll back");
+    }
+}
+
+#[test]
+fn overloaded_step_rolls_back_on_the_first_queue_over_threshold() {
+    let mut qos = software_cut();
+    let from = enter_trial(&mut qos);
+    recovery_delivery_second(&mut qos, 1000, 80);
+    assert!(qos.capacity.fast_recovery_probing());
+    recovery_delivery_second(&mut qos, 1000, 170);
+    assert!(!qos.capacity.fast_recovery_probing());
+    assert!(qos.ratio() <= from * 1.001, "the overloaded step must roll back");
+}
+
 // Fork: keep each delivery a full interval so one short reply is not split into two groups.
 fn recovery_delivery_second(qos: &mut VideoQoS, received_ms: u64, delay_ms: u32) {
     sync_software(qos);
-    let bytes = (qos.bitrate() as f32 * 0.75 * 125.0) as u64;
+    let bytes = (qos.bitrate() as f32 * 125.0) as u64;
     qos.advance_ms(1000);
     qos.user_delivery(
         1,
@@ -654,6 +723,8 @@ fn a_trial_that_fails_after_a_path_change_returns_to_where_it_began() {
     let from = enter_trial(&mut qos);
     software_second(&mut qos, 0.75, 1, 0);
     assert!(qos.ratio() > from * 1.5, "the trial must have stepped twice");
+    software_second(&mut qos, 0.75, 1, 100);
+    assert!(qos.capacity.fast_recovery_probing());
     software_second(&mut qos, 0.75, 1, 100);
     assert!(!qos.capacity.fast_recovery_probing());
     assert!(

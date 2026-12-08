@@ -572,6 +572,7 @@ pub(super) struct Capacity {
     recover_target: Option<f32>,
     recover_until: Option<Instant>,
     recover_clean: u8,
+    recover_window_blocked: bool,
     /// Fork: a temporary allowance over the unchanged ceiling, and the next clean-second check.
     recover_probe_kbps: Option<f32>,
     /// Fork: the ratio the trial began from, which a failed trial returns to even when a path
@@ -614,6 +615,7 @@ impl Default for Capacity {
             recover_target: None,
             recover_until: None,
             recover_clean: 0,
+            recover_window_blocked: false,
             recover_probe_kbps: None,
             recover_from: None,
             recover_next_step: None,
@@ -632,6 +634,7 @@ impl Capacity {
         self.recover_target = None;
         self.recover_until = None;
         self.recover_clean = 0;
+        self.recover_window_blocked = false;
         self.recover_probe_kbps = None;
         self.recover_from = None;
         self.recover_next_step = None;
@@ -1617,12 +1620,12 @@ impl VideoQoS {
         let delivered = user.deliveries.latest(now, nominal * AT_WORK);
         let fell_short = delivered.is_some_and(|delivery| delivery.fell_short);
         let reduced = user.delay.ratio_reduction().is_some();
-        let congested = user.delay.avg_delay() >= CLEAN_REPLY_MS
-            || user.deliveries.queue_ms(now).unwrap_or(0) >= CLEAN_REPLY_MS
-            || self
-                .displays
-                .values()
-                .any(|display| display.window_blocked_period)
+        let window_blocked = self
+            .displays
+            .values()
+            .any(|display| display.window_blocked_period);
+        let congested = user.delay.avg_delay() >= DELAY_THRESHOLD_150MS
+            || user.deliveries.queue_ms(now).unwrap_or(0) >= DELAY_THRESHOLD_150MS
             || reduced;
         if self.capacity.recover_probe_kbps.is_some() && (congested || fell_short) {
             self.log_recovery_blocked(
@@ -1641,7 +1644,21 @@ impl VideoQoS {
             return;
         }
         self.capacity.recover_next_step = Some(now + START_STEP_EVERY);
+        if self.capacity.recover_probe_kbps.is_some()
+            && window_blocked
+            && self.capacity.recover_window_blocked
+        {
+            self.log_recovery_blocked(
+                "rollback on repeated window blocking",
+                Some(sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32()),
+                Some(has_ack),
+            );
+            self.roll_back_recovery();
+            return;
+        }
+        self.capacity.recover_window_blocked = window_blocked;
         let clean = !congested
+            && !window_blocked
             && !fell_short
             && !self.capacity.draining(now)
             && nominal > 0.0
@@ -1652,6 +1669,12 @@ impl VideoQoS {
             if self.capacity.recover_probe_kbps.is_none() {
                 self.log_recovery_blocked(
                     "not clean",
+                    Some(sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32()),
+                    Some(has_ack),
+                );
+            } else if window_blocked {
+                self.log_recovery_blocked(
+                    "hold on window blocking",
                     Some(sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32()),
                     Some(has_ack),
                 );
@@ -1716,7 +1739,7 @@ impl VideoQoS {
             "qos: fast recovery {reason}: avg_delay={} ms queue_ms={} ms limit={} ms window_blocked={} reduced={} fell_short={} delivery_sent={:?} delivery_received={:?} kbps draining={} sent={:?} min_sent={:.0} nominal={:.0} kbps has_ack={:?}",
             user.delay.avg_delay(),
             user.deliveries.queue_ms(now).unwrap_or(0),
-            CLEAN_REPLY_MS,
+            DELAY_THRESHOLD_150MS,
             self.displays
                 .values()
                 .any(|display| display.window_blocked_period),
