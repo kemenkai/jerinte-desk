@@ -112,6 +112,7 @@ pub mod helper;
 pub mod io_loop;
 pub mod qos_report;
 pub mod screenshot;
+mod status;
 
 pub const MILLI1: Duration = Duration::from_millis(1);
 pub const SEC30: Duration = Duration::from_secs(30);
@@ -366,7 +367,10 @@ async fn race_transports_prefer_webrtc_with_probe<'a, T: 'a>(
                                 log::warn!("fallback leg also failed: {}", oe);
                                 return Err(e);
                             }
-                            None if others_fut.is_none() => bail!("WebRTC failed: {}", e),
+                            None if others_fut.is_none() => {
+                                let message = format!("WebRTC failed: {e}");
+                                return Err(e.context(message));
+                            }
                             None => webrtc_err = Some(e),
                         }
                     }
@@ -563,11 +567,11 @@ impl std::error::Error for UdpLegFailed {}
 /// Fork: the error to report when the race ended on the UDP leg's: the preferred (WebRTC) leg's,
 /// else the TCP leg's.
 fn pick_leg_error(
-    preferred: Option<String>,
-    tcp: Option<String>,
+    preferred: Option<hbb_common::anyhow::Error>,
+    tcp: Option<hbb_common::anyhow::Error>,
 ) -> hbb_common::anyhow::Error {
     match preferred.or(tcp) {
-        Some(msg) => anyhow!(msg),
+        Some(error) => error,
         None => anyhow!("Failed to make direct connection to remote desktop"),
     }
 }
@@ -585,15 +589,15 @@ async fn race_legs<'a, T: 'a>(
     is_p2p: impl Fn(&T) -> bool,
     progress: Option<WebrtcProgressProbe<'a>>,
 ) -> ResultType<T> {
-    let preferred_err = Arc::new(Mutex::new(None::<String>));
-    let tcp_err = Arc::new(Mutex::new(None::<String>));
+    let preferred_err = Arc::new(Mutex::new(None));
+    let tcp_err = Arc::new(Mutex::new(None));
     fn record<'a, T: 'a>(
         fut: BoxFuture<'a, ResultType<T>>,
-        slot: Arc<Mutex<Option<String>>>,
+        slot: Arc<Mutex<Option<hbb_common::anyhow::Error>>>,
     ) -> BoxFuture<'a, ResultType<T>> {
         async move {
             fut.await.map_err(|e| {
-                *slot.lock().unwrap() = Some(e.to_string());
+                *slot.lock().unwrap() = Some(status::copy_error(&e));
                 e
             })
         }
@@ -878,7 +882,7 @@ impl Client {
             Err(err) => {
                 let err_str = err.to_string();
                 if err_str.starts_with("Failed") {
-                    bail!(err_str + ": Please try later");
+                    return Err(err.context(err_str + ": Please try later"));
                 } else {
                     return Err(err);
                 }
@@ -1615,7 +1619,26 @@ impl Client {
             crate::refresh_rendezvous_server();
         }
         log::info!("rendezvous server: {}", rendezvous_server);
-        let mut socket = socket?;
+        let mut socket = socket.map_err(|error| {
+            let no_server = rendezvous_server.is_empty();
+            #[cfg(target_os = "android")]
+            let no_server = no_server
+                || (crate::server_entries::active()
+                    && Config::get_server_entry().is_none()
+                    && interface
+                        .get_lch()
+                        .read()
+                        .unwrap()
+                        .other_server
+                        .as_ref()
+                        .map_or(true, |(_, server, _)| server.is_empty()));
+            let stage = if no_server {
+                "server"
+            } else {
+                "rendezvous"
+            };
+            status::at(stage, error)
+        })?;
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -1660,7 +1683,9 @@ impl Client {
                         start.elapsed(),
                     );
                     webrtc_offerer = None;
-                    socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT).await?;
+                    socket = connect_tcp(&*rendezvous_server, CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|error| status::at("rendezvous", error))?;
                     my_addr = socket.local_addr();
                 }
             }
@@ -1668,7 +1693,9 @@ impl Client {
         if !exchanged && legacy_secure {
             secure_tcp(&mut socket, &key)
                 .await
-                .map_err(|e| anyhow!("Failed to secure tcp: {}", e))?;
+                .map_err(|error| {
+                    status::at_message("rendezvous", format!("Failed to secure tcp: {error}"))
+                })?;
         }
         // A token or switch code has always taken this socket straight to the punch without
         // waiting for the UDP NAT test. The WebRTC exchange does not replace that wait, it only
@@ -1796,7 +1823,10 @@ impl Client {
                 my_addr,
                 peer
             );
-            socket.send(&msg_out).await?;
+            socket
+                .send(&msg_out)
+                .await
+                .map_err(|error| status::at("rendezvous", error))?;
             // below timeout should not bigger than hbbs's connection timeout.
             let attempt_deadline = Instant::now() + Duration::from_millis((i * 3000) as u64);
             loop {
@@ -1816,22 +1846,27 @@ impl Client {
                     Some(rendezvous_message::Union::PunchHoleResponse(ph)) => {
                         if ph.socket_addr.is_empty() {
                             if !ph.other_failure.is_empty() {
-                                bail!(ph.other_failure);
+                                return Err(status::at_message("punch", ph.other_failure));
                             }
                             match ph.failure.enum_value() {
                                 Ok(punch_hole_response::Failure::ID_NOT_EXIST) => {
-                                    bail!("ID does not exist");
+                                    return Err(status::at_message("punch", "ID does not exist"));
                                 }
                                 Ok(punch_hole_response::Failure::OFFLINE) => {
-                                    bail!("Remote desktop is offline");
+                                    return Err(status::at_message(
+                                        "punch",
+                                        "Remote desktop is offline",
+                                    ));
                                 }
                                 Ok(punch_hole_response::Failure::LICENSE_MISMATCH) => {
-                                    bail!("Key mismatch");
+                                    return Err(status::at_message("punch", "Key mismatch"));
                                 }
                                 Ok(punch_hole_response::Failure::LICENSE_OVERUSE) => {
-                                    bail!("Key overuse");
+                                    return Err(status::at_message("punch", "Key overuse"));
                                 }
-                                _ => bail!("other punch hole failure"),
+                                _ => {
+                                    return Err(status::at_message("punch", "other punch hole failure"));
+                                }
                             }
                         } else {
                             // Fork: the UDP leg wants a UDP answer or nothing: a local or TCP
@@ -2015,7 +2050,7 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
-                                let conn = fut.await?;
+                                let conn = fut.await.map_err(|error| status::at("relay", error))?;
                                 crate::channel_monitor::note_relay(
                                     &relay_lch,
                                     &relay_server_note,
@@ -2108,6 +2143,7 @@ impl Client {
                             typ == "TCP",
                         )
                         .await
+                        .map_err(|error| status::at("session", error))
                         {
                             Ok(pk) => pk,
                             Err(e)
@@ -2137,9 +2173,12 @@ impl Client {
                                 )
                                 .await
                                 .map_err(|relay_e| {
-                                    anyhow!(
-                                        "{} secure failed ({}); relay fallback also failed: {}",
-                                        typ, e, relay_e
+                                    status::at_message(
+                                        "relay",
+                                        format!(
+                                            "{} secure failed ({}); relay fallback also failed: {}",
+                                            typ, e, relay_e
+                                        ),
                                     )
                                 })?;
                                 let pk = Self::secure_connection(
@@ -2148,7 +2187,8 @@ impl Client {
                                     &key,
                                     &mut relay_conn,
                                 )
-                                .await?;
+                                .await
+                                .map_err(|error| status::at("session", error))?;
                                 crate::channel_monitor::note_relay(
                                     &lch,
                                     &relay_server_rr,
@@ -2277,7 +2317,10 @@ impl Client {
             if let Some(stop) = webrtc_bridge_stop.take() {
                 let _ = stop.send(());
             }
-            bail!("Failed to connect via rendezvous server");
+            return Err(status::at_message(
+                "rendezvous",
+                "Failed to connect via rendezvous server",
+            ));
         }
         let time_used = start.elapsed().as_millis() as u64;
         log::info!(
@@ -2782,7 +2825,10 @@ impl Client {
                 if let Err(e) = conn {
                     // this direct is mainly used by on_establish_connection_error, so we update it here before bail
                     interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
+                    return Err(status::at_message(
+                        "relay",
+                        format!("Failed to connect via relay server: {e}"),
+                    ));
                 }
                 typ = "Relay";
                 direct = false;
@@ -2808,7 +2854,8 @@ impl Client {
             &mut conn,
             lan_over_ws && typ == "TCP",
         )
-        .await;
+        .await
+        .map_err(|error| status::at("session", error));
         let pk: Option<Vec<u8>> = match res {
             Ok(pk) => pk,
             Err(e) if stands_in_for_relay && !sym_won && !relay_server.is_empty() => {
@@ -2835,6 +2882,7 @@ impl Client {
                     Ok(mut relay_conn) => {
                         match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
                             .await
+                            .map_err(|error| status::at("session", error))
                         {
                             Ok(pk) => {
                                 let tcp_race = relay_conn.tcp_race_stat();
@@ -2856,12 +2904,13 @@ impl Client {
                     }
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
-                        bail!(
-                            "{} secure failed ({}); relay fallback also failed: {}",
-                            typ,
-                            e,
-                            relay_e
-                        );
+                        return Err(status::at_message(
+                            "relay",
+                            format!(
+                                "{} secure failed ({}); relay fallback also failed: {}",
+                                typ, e, relay_e
+                            ),
+                        ));
                     }
                 }
             }
@@ -7316,6 +7365,32 @@ mod race_legs_tests {
         .await
         .unwrap_err();
         assert_eq!(err.to_string(), OFFLINE);
+    }
+
+    #[tokio::test]
+    async fn rendezvous_cause_survives_a_udp_leg_failing_last() {
+        let preferred = async {
+            Err::<&'static str, _>(crate::client::status::at_message(
+                "rendezvous",
+                "DNS lookup failed",
+            ))
+        }
+        .boxed();
+        let error = race_legs(
+            preferred,
+            true,
+            None,
+            Some(err_after(20, "no UDP socket")),
+            60_000,
+            |_| false,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "DNS lookup failed");
+        let (stage, error) = crate::client::status::classify(&error);
+        assert_eq!(stage, "rendezvous");
+        assert_eq!(error["code"], "dns_failed");
     }
 
     #[tokio::test]

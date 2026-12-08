@@ -85,6 +85,7 @@ use std::{
 };
 
 pub struct Remote<T: InvokeUiSession> {
+    status: client::status::Attempt,
     handler: Session<T>,
     audio_sender: MediaSender,
     receiver: mpsc::UnboundedReceiver<Data>,
@@ -225,6 +226,7 @@ impl<T: InvokeUiSession> Remote<T> {
         let (mux_events_tx, mux_events_rx) = mpsc::unbounded_channel();
         let (attach_end_tx, attach_end_rx) = mpsc::unbounded_channel();
         Self {
+            status: client::status::Attempt::new(handler.get_id()),
             handler,
             audio_sender: crate::client::start_audio_thread(),
             receiver,
@@ -367,6 +369,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.handler.lc.write().unwrap().enable_trusted_devices = false;
                     }
                     Err(error) => {
+                        self.status.failed("session", &error.to_string());
                         self.handler.on_error(&error.to_string());
                         self.handle_disconnected(round);
                         return;
@@ -380,6 +383,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
+                self.status.transport(stream_type, direct);
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 // 阶段 1 连接路径遥测:记下实际走的传输/服务器/是否直连/建连耗时,供首个 RTT 合并打印。
@@ -405,6 +409,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     && !crate::common::is_direct_ip_access(&self.handler.get_id())
                     && !client::confirm_insecure_connection(&self.handler, &mut self.receiver).await
                 {
+                    self.status.failed("session", "Insecure connection rejected");
                     self.send_close_reason(&mut peer, "").await;
                     if kcp.is_some() {
                         tokio::time::sleep(KCP_CLOSE_REASON_FLUSH_DELAY).await;
@@ -511,6 +516,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             if let Some(res) = res {
                                 match res {
                                     Err(err) => {
+                                        self.status.disconnected(&err.to_string());
                                         self.handler.on_establish_connection_error(err.to_string());
                                         break;
                                     }
@@ -528,6 +534,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                     }
                                 }
                             } else {
+                                self.status.disconnected("Reset by the peer");
                                 if self.handler.is_restarting_remote_device() {
                                     log::info!("Restart remote device");
                                     self.handler.msgbox("restarting", "Restarting remote device", "Connection in progress. Please wait.", "");
@@ -558,11 +565,13 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                         _ = self.timer.tick() => {
                             if last_recv_time.elapsed() >= SEC30 {
+                                self.status.disconnected("Timeout");
                                 self.handler.msgbox("error", "Connection Error", "Timeout", "");
                                 break;
                             }
                             if !self.read_jobs.is_empty() {
                                 if let Err(err) = peer.handle_read_jobs(&mut self.read_jobs).await {
+                                    self.status.disconnected(&err.to_string());
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
                                 }
@@ -605,6 +614,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         .and_then(|k| k.peer_silent_for())
                                         .map_or(false, |silent| silent >= KCP_PEER_SILENCE_LIMIT));
                             if peer_gone {
+                                self.status.disconnected("Peer stopped answering: timeout");
                                 log::info!("Peer stopped answering, reconnecting");
                                 #[cfg(feature = "flutter")]
                                 self.handler.msgbox("restarting-show", "Connecting...", "Connection in progress. Please wait.", "");
@@ -656,6 +666,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                self.status.end();
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // The session is over: no leg may go on.
                 self.cancel_legs("session closed");
@@ -689,9 +700,11 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }
             Err(err) => {
+                self.status.connect_failed(&err);
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
+        self.status.end();
         self.handle_disconnected(round);
         #[cfg(target_os = "android")]
         for job in &mut self.write_jobs {
@@ -2115,7 +2128,18 @@ impl<T: InvokeUiSession> Remote<T> {
                         )
                         .await
                     {
+                        self.status.failed("session", "Login exchange failed");
                         return false;
+                    }
+                    let needs_password = {
+                        let config = self.handler.lc.read().unwrap();
+                        config.conn_type == ConnType::TERMINAL
+                            && config.is_terminal_admin
+                            && config.password.is_empty()
+                            && !config.skips_saved_password()
+                    };
+                    if needs_password {
+                        self.status.need_password();
                     }
                 }
                 Some(message::Union::LoginResponse(lr)) => match self
@@ -2126,8 +2150,10 @@ impl<T: InvokeUiSession> Remote<T> {
                 {
                     Some(login_response::Union::Error(err)) => {
                         if !self.handler.handle_login_error(&err) {
+                            self.status.failed("login", &err);
                             return false;
                         }
+                        self.status.need_password();
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();
@@ -2136,16 +2162,21 @@ impl<T: InvokeUiSession> Remote<T> {
                         self.set_peer_info(&pi);
                         if self.handler.is_view_camera() {
                             if !self.check_view_camera_support(&peer_version, &peer_platform) {
+                                self.status
+                                    .failed("session", "Peer does not support camera viewing");
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                 return false;
                             }
                         }
                         if self.handler.is_terminal() {
                             if !self.check_terminal_support(&peer_version) {
+                                self.status
+                                    .failed("session", "Peer does not support terminal sessions");
                                 self.handler.lc.write().unwrap().handle_peer_info(&pi);
                                 return false;
                             }
                         }
+                        self.status.connected();
                         // Before the UI hears of the peer, which may ask for new displays.
                         self.send_virtual_displays_again(peer).await;
                         self.handler.handle_peer_info(pi);
@@ -2736,6 +2767,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                     Some(misc::Union::CloseReason(c)) => {
+                        if c.is_empty() {
+                            self.status.end();
+                        } else {
+                            self.status.disconnected(&c);
+                        }
                         self.sent_close_reason = true; // The controlled end will close, no need to send close reason
                         self.closed_by_peer = true;
                         self.handler.msgbox("error", "Connection Error", &c, "");
