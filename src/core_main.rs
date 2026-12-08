@@ -132,7 +132,10 @@ pub fn core_main() -> Option<CoreMainAction> {
     }
     #[cfg(feature = "flutter")]
     if _is_flutter_invoke_new_connection {
-        return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
+        return core_main_invoke_new_connection(std::env::args()).map(|args| {
+            crate::client_status::ensure_started("app");
+            CoreMainAction::StartUi(args)
+        });
     }
     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
     if click_setup && !config::is_disable_installation() {
@@ -185,7 +188,10 @@ pub fn core_main() -> Option<CoreMainAction> {
     // linux uni (url) go here.
     #[cfg(all(target_os = "linux", feature = "flutter"))]
     if args.len() > 0 && args[0].starts_with(&crate::get_uri_prefix()) {
-        return try_send_by_dbus(args[0].clone()).map(CoreMainAction::StartUi);
+        return try_send_by_dbus(args[0].clone()).map(|args| {
+            crate::client_status::ensure_started("app");
+            CoreMainAction::StartUi(args)
+        });
     }
 
     #[cfg(windows)]
@@ -216,6 +222,7 @@ pub fn core_main() -> Option<CoreMainAction> {
             crate::platform::try_remove_temp_update_files();
             hbb_common::config::PeerConfig::preload_peers();
         }
+        crate::client_status::ensure_started("app");
         std::thread::spawn(move || crate::start_server(false, no_server));
     } else {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -729,6 +736,22 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
             return None;
         }
+    }
+    if args.first().map_or(false, |arg| {
+        (arg.starts_with(&crate::get_uri_prefix()) && !crate::common::is_empty_uni_link(arg))
+            || matches!(
+                arg.as_str(),
+                "--connect"
+                    | "--play"
+                    | "--file-transfer"
+                    | "--view-camera"
+                    | "--port-forward"
+                    | "--terminal"
+                    | "--terminal-admin"
+                    | "--rdp"
+            )
+    }) {
+        crate::client_status::ensure_started("app");
     }
     //_async_logger_holder.map(|x| x.flush());
     #[cfg(feature = "flutter")]

@@ -119,6 +119,14 @@ async fn pick_inner() -> Option<ServerEntry> {
     );
     if let Some(entry) = &picked {
         use_entry(entry);
+        crate::client_status::set_entry(&entry.name, true);
+        crate::client_status::event(
+            "entry_picked",
+            serde_json::json!({ "name": entry.name, "verified": true }),
+        );
+    } else {
+        crate::client_status::set_entry("", false);
+        crate::client_status::event("entry_none", serde_json::json!({}));
     }
     picked
 }
@@ -128,6 +136,11 @@ async fn pick_inner() -> Option<ServerEntry> {
 pub fn fallback() -> Option<ServerEntry> {
     let entry = Config::get_server_entry().or_else(|| Config::get_server_entries().pop())?;
     use_entry(&entry);
+    crate::client_status::set_entry(&entry.name, false);
+    crate::client_status::event(
+        "entry_picked",
+        serde_json::json!({ "name": entry.name, "verified": false }),
+    );
     Some(entry)
 }
 
@@ -326,12 +339,14 @@ pub async fn watch() {
         }
         #[cfg(target_os = "android")]
         if resumed && routes.settled.as_ref() != Some(&seen) {
+            crate::client_status::event("net_change", serde_json::json!({}));
             pending = true;
             // Settled at once, so that the next check does not take it for new again.
             routes.settled = Some(seen.clone());
             routes.seen = None;
         }
         if routes.see(seen) || slept {
+            crate::client_status::event("net_change", serde_json::json!({}));
             log::info!(
                 "[ENTRY] {}; registering again",
                 if slept { "woke from sleep" } else { "the way out changed" }

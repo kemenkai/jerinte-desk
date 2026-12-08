@@ -632,10 +632,12 @@ impl RendezvousMediator {
                         reset_needs_deploy_notification();
                     }
                     Ok(register_pk_response::Result::UUID_MISMATCH) => {
+                        crate::client_status::event("uuid_mismatch", serde_json::json!({}));
                         self.handle_uuid_mismatch(sink).await?;
                     }
                     Ok(register_pk_response::Result::NOT_DEPLOYED) => {
                         if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
+                            crate::client_status::event("not_deployed", serde_json::json!({}));
                             log::warn!("Server requires deployment. Run `rustdesk --deploy --token <api_token>` on this device.");
                         }
                         NEEDS_DEPLOY.store(true, Ordering::SeqCst);

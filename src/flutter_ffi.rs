@@ -90,6 +90,8 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     // Fork: the connections run in this process, which never runs `test_nat_type` on a desktop:
     // the symmetric punch's NAT class is measured from the start, so the first connection has it.
     crate::sym_punch::plan::network_changed();
+    #[cfg(target_os = "android")]
+    crate::client_status::ensure_started("app");
 }
 
 #[inline]
@@ -1880,7 +1882,10 @@ pub fn main_init(app_dir: String, custom_client_config: String) {
 
 pub fn main_set_app_foreground(foreground: bool) -> SyncReturn<()> {
     #[cfg(target_os = "android")]
-    crate::server_entries::controller::set_app_foreground(foreground);
+    {
+        crate::client_status::set_foreground(foreground);
+        crate::server_entries::controller::set_app_foreground(foreground);
+    }
     #[cfg(not(target_os = "android"))]
     let _ = foreground;
     SyncReturn(())
@@ -3170,6 +3175,7 @@ pub mod server_side {
         } else {
             crate::read_custom_client(&custom_client_config);
         }
+        crate::client_status::ensure_started("app");
         static STARTED: AtomicBool = AtomicBool::new(false);
         if !STARTED.swap(true, Ordering::SeqCst) {
             std::thread::spawn(move || start_server(true));

@@ -169,6 +169,57 @@ pub fn create_http_client_async(
     configure_http_client!(builder, tls_type, danger_accept_invalid_cert, AsyncClient)
 }
 
+pub(crate) fn create_status_http_client(url: &str) -> ResultType<SyncClient> {
+    let proxy_conf = Config::get_socks();
+    let tls_url = get_url_for_tls(url, &proxy_conf);
+    let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
+    let accept_invalid = get_cached_tls_accept_invalid_cert(tls_url).unwrap_or(false);
+    let mut builder = SyncClient::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
+    match tls_type {
+        TlsType::Plain => {}
+        TlsType::NativeTls => {
+            builder = builder
+                .use_native_tls()
+                .danger_accept_invalid_certs(accept_invalid);
+        }
+        TlsType::Rustls => {
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            {
+                builder = builder.use_preconfigured_tls(
+                    hbb_common::verifier::client_config(accept_invalid)?,
+                );
+            }
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                builder = builder
+                    .use_rustls_tls()
+                    .danger_accept_invalid_certs(accept_invalid);
+            }
+        }
+    }
+    if let Some(resolver) = fallback_resolver(tls_type, accept_invalid) {
+        builder = builder.dns_resolver(resolver);
+    }
+    if let Some(conf) = proxy_conf {
+        let proxy = Proxy::from_conf(&conf, None)?;
+        let mut configured = match &proxy.intercept {
+            ProxyScheme::Http { host, .. } => reqwest::Proxy::all(format!("http://{host}"))?,
+            ProxyScheme::Https { host, .. } => reqwest::Proxy::all(format!("https://{host}"))?,
+            ProxyScheme::Socks5 { addr, .. } => reqwest::Proxy::all(format!("socks5://{addr}"))?,
+        };
+        if let Some(auth) = proxy.intercept.maybe_auth() {
+            if !auth.username().is_empty() && !auth.password().is_empty() {
+                configured = configured.basic_auth(auth.username(), auth.password());
+            }
+        }
+        builder = builder.proxy(configured);
+    }
+    Ok(builder.build()?)
+}
+
 pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -> &'a str {
     if is_plain(url) {
         if let Some(conf) = proxy_conf {

@@ -72,6 +72,27 @@ struct Record {
 }
 
 impl Record {
+    fn report_reg(&self, state: &str, error: Option<&str>) {
+        let via = self.target.as_ref().map_or("", |target| target.via);
+        let host_port = self
+            .target
+            .as_ref()
+            .map_or_else(String::new, |target| format!("{}:{}", target.host, target.port));
+        crate::client_status::set_reg(
+            if self.several { "several" } else { state },
+            via,
+            &host_port,
+            error
+                .or_else(|| {
+                    self.failure
+                        .as_ref()
+                        .filter(|_| !self.several)
+                        .map(|failure| failure.text.as_str())
+                })
+                .map(crate::client_status::error_from_message),
+        );
+    }
+
     fn round(&mut self, picking: bool) {
         self.state = Some(if picking {
             State::Picking
@@ -230,17 +251,25 @@ fn record() -> MutexGuard<'static, Record> {
 
 /// A round of the registration loop begins, picking the entry first when there are entries.
 pub fn round(picking: bool) {
-    record().round(picking);
+    let mut record = record();
+    record.round(picking);
+    record.report_reg(if picking { "picking" } else { "connecting" }, None);
 }
 
 /// The servers the round registers with, `Self::start` for each.
 pub fn servers(count: usize) {
-    record().several = count > 1;
+    let mut record = record();
+    record.several = count > 1;
+    if record.several {
+        record.report_reg("several", None);
+    }
 }
 
 /// The service is stopped: nothing is connected, the API not either.
 pub fn stopped() {
-    record().stopped();
+    let mut record = record();
+    record.stopped();
+    record.report_reg("stopped", None);
 }
 
 /// `start_udp` or `start_tcp` begins for `host`, its port added.
@@ -251,22 +280,75 @@ pub fn connecting(host: &str, udp: bool) {
         (check_ws(host), Config::get_socks().map(|s| s.proxy))
     };
     let entry = Config::get_server_entry();
-    record().connecting(target(host, udp, &dial, proxy.as_deref(), entry.as_ref()));
+    let mut record = record();
+    let target = target(host, udp, &dial, proxy.as_deref(), entry.as_ref());
+    if record.several {
+        if let Some(target) = &target {
+            crate::client_status::set_reg(
+                "several",
+                target.via,
+                &format!("{}:{}", target.host, target.port),
+                None,
+            );
+        }
+    }
+    record.connecting(target);
+    if !record.several {
+        record.report_reg("connecting", None);
+    }
 }
 
 /// The ID server took the registration.
 pub fn registered() {
-    record().registered(Instant::now());
+    let mut record = record();
+    let first = record.state == Some(State::Connecting) && record.registered_at.is_none();
+    record.registered(Instant::now());
+    if first || record.several {
+        record.report_reg("registered", None);
+        let fields = record.target.as_ref().map_or_else(
+            || json!({}),
+            |target| json!({
+                "via": target.via,
+                "host_port": format!("{}:{}", target.host, target.port),
+            }),
+        );
+        crate::client_status::event("reg_ok", fields);
+    }
 }
 
 /// `Self::start` returned: with an error, a failure; `Ok`, a restart or another entry's turn.
 pub fn ended(error: Option<&str>) {
-    record().ended(error, Instant::now());
+    let mut record = record();
+    let stopped = record.state == Some(State::Stopped);
+    let dropped = record.registered_at.is_some();
+    record.ended(error, Instant::now());
+    if stopped {
+        return;
+    }
+    if !record.several || error.is_some() {
+        record.report_reg("connecting", error);
+    }
+    if let Some(error) = error {
+        let mut fields = json!({
+            "error": crate::client_status::error_from_message(error),
+        });
+        if !dropped {
+            if let Some(target) = &record.target {
+                fields["via"] = json!(target.via);
+                fields["host_port"] = json!(format!("{}:{}", target.host, target.port));
+            }
+        }
+        crate::client_status::event(if dropped { "reg_dropped" } else { "reg_failed" }, fields);
+    }
 }
 
 /// The loop backs off for `wait` before the next round.
 pub fn waiting(wait: Duration) {
-    record().waiting(wait, Instant::now());
+    let mut record = record();
+    record.waiting(wait, Instant::now());
+    if !record.several {
+        record.report_reg("waiting", None);
+    }
 }
 
 /// A heartbeat to `url` came back, `error` saying why it failed.

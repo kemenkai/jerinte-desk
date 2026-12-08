@@ -822,7 +822,12 @@ pub async fn start_server(is_server: bool, no_server: bool) {
         crate::platform::try_kill_broker();
         #[cfg(feature = "hwcodec")]
         scrap::hwcodec::start_check_process();
+        if !hbb_common::config::is_outgoing_only() {
+            crate::client_status::set_host_running(true);
+            crate::client_status::ensure_started("service");
+        }
         crate::RendezvousMediator::start_all().await;
+        crate::client_status::set_host_running(false);
     } else {
         match crate::ipc::connect(1000, "").await {
             Ok(mut conn) => {
@@ -837,6 +842,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                                         crate::trusted_devices::config::sync_config(config, config2)
                                     })
                                     .await
+                                    .map(|()| crate::client_status::mark_identity_ready())
                                 );
                                 #[cfg(not(target_os = "windows"))]
                                 {
@@ -846,6 +852,7 @@ pub async fn start_server(is_server: bool, no_server: bool) {
                                     if Config2::set(config2) {
                                         log::info!("config2 synced");
                                     }
+                                    crate::client_status::mark_identity_ready();
                                 }
                             }
                             _ => {}
@@ -1005,6 +1012,7 @@ async fn sync_and_watch_config_dir(sync_done_tx: Option<tokio::sync::oneshot::Se
                                             }
                                         }
                                         log::info!("sync config from root");
+                                        crate::client_status::mark_identity_ready();
                                     } else {
                                         // only on macos, because this issue was only reproduced on macos
                                         #[cfg(target_os = "macos")]
