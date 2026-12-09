@@ -162,6 +162,7 @@ pub(super) fn run() {
     let mut identity = (String::new(), String::new());
     let mut unsupported_until = None;
     let mut foreground = FOREGROUND.load(Ordering::Acquire);
+    let mut held: Option<&'static str> = None;
     loop {
         let now = Instant::now();
         while let Some(value) = ingress.entry.pop() {
@@ -200,13 +201,31 @@ pub(super) fn run() {
                 source.reset_target();
             }
         }
-        let can_send =
-            protocol::should_report(crate::is_public(&api_base), Config::no_register_device())
-                && (!cfg!(target_os = "android") || current_fg || host_running())
-                && (1..=100).contains(&id.chars().count())
-                && (1..=255).contains(&uuid.chars().count())
-                && unsupported_until.map_or(true, |until| now >= until);
-        if can_send {
+        let hold = if !protocol::should_report(
+            crate::is_public(&api_base),
+            Config::no_register_device(),
+        ) {
+            Some("no API of our own, or the device does not register")
+        } else if cfg!(target_os = "android") && !current_fg && !host_running() {
+            Some("a controller in the background")
+        } else if !(1..=100).contains(&id.chars().count())
+            || !(1..=255).contains(&uuid.chars().count())
+        {
+            Some("no ID yet")
+        } else if unsupported_until.map_or(false, |until| now < until) {
+            Some("the API does not take them")
+        } else {
+            None
+        };
+        // Once per change, so that a device that never shows can say why.
+        if hold != held {
+            match hold {
+                Some(why) => hbb_common::log::info!("[STATUS] reports held: {why}"),
+                None => hbb_common::log::info!("[STATUS] reports go out"),
+            }
+            held = hold;
+        }
+        if hold.is_none() {
             if let Some(url) = protocol::status_url(&api_base) {
                 let snapshot = snapshot(&entry, &reg, &out_last, ingress);
                 let hash = protocol::snapshot_hash(&snapshot);
@@ -262,6 +281,12 @@ pub(super) fn run() {
                     let finished = Instant::now();
                     match outcome {
                         protocol::Response::Success(ack) => {
+                            if source.failures > 0 {
+                                hbb_common::log::info!(
+                                    "[STATUS] {} reports go through again",
+                                    source.name
+                                );
+                            }
                             if let Some(sent_max) =
                                 events.last().and_then(|event| event["seq"].as_u64())
                             {
@@ -279,6 +304,13 @@ pub(super) fn run() {
                             break;
                         }
                         protocol::Response::Retry(delay) => {
+                            if source.failures == 0 {
+                                hbb_common::log::info!(
+                                    "[STATUS] {} report failed, retrying in {}s",
+                                    source.name,
+                                    delay.as_secs()
+                                );
+                            }
                             source.failures = source.failures.saturating_add(1);
                             source.retry_at = finished
                                 .checked_add(delay)
@@ -312,11 +344,23 @@ fn send(url: &str, body: Vec<u8>, failures: usize) -> protocol::Response {
         }
         Ok((status, retry, bytes))
     })();
+    // Only the first of a run of failures says why: the loop logs that one alone.
     match response {
         Ok((status, retry, bytes)) => {
+            if failures == 0 && !(200..300).contains(&status) {
+                hbb_common::log::info!("[STATUS] the API answered {status}");
+            }
             protocol::classify_response(status, retry.as_deref(), &bytes, failures)
         }
-        Err(_) => protocol::classify_response(0, None, &[], failures),
+        Err(err) => {
+            if failures == 0 {
+                hbb_common::log::info!(
+                    "[STATUS] the API is unreachable: {}",
+                    protocol::sanitize_error(&err.to_string())
+                );
+            }
+            protocol::classify_response(0, None, &[], failures)
+        }
     }
 }
 
