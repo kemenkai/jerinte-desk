@@ -613,9 +613,18 @@ async fn handle_received_peers(
     let config::LanPeers { server, mut peers } = config::LanPeers::load();
     // `store` marks the list with the server of the moment: should the client move to another
     // server while this run lasts, the peers of the old one are not stored as the new one's.
+    // A machine with several interfaces can hear its own answer on one whose MAC is not the one
+    // it compared: this client never lists itself.
+    let own = own_id();
+    peers.retain(|peer| peer.id != own);
     let store = |peers: &[config::DiscoveryPeer]| {
         if config::LanPeers::server_mark() == server {
-            config::LanPeers::store(peers);
+            let others: Vec<_> = peers
+                .iter()
+                .filter(|peer| peer.id != own)
+                .cloned()
+                .collect();
+            config::LanPeers::store(&others);
         }
     };
     peers.iter_mut().for_each(|peer| {
