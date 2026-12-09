@@ -18,7 +18,8 @@ use hbb_common::{
 use std::{
     collections::{HashMap, HashSet},
     net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
-    time::Instant,
+    sync::Mutex,
+    time::{Duration, Instant},
 };
 
 type Message = RendezvousMessage;
@@ -75,6 +76,167 @@ const QUERY_ROUNDS: u32 = 3;
 const QUERY_GAP: std::time::Duration = std::time::Duration::from_millis(300);
 /// Longest wait for our server's word on unmarked candidates.
 const CONFIRM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// At most this often does a client ask the API for the devices behind the same public exit;
+/// between asks the last answer is reused.
+const EXIT_PEERS_INTERVAL: Duration = Duration::from_secs(30);
+/// Longest wait for the API's answer.
+const EXIT_PEERS_TIMEOUT: Duration = Duration::from_secs(5);
+/// The API lists at most this many; anything beyond is ignored.
+const EXIT_PEERS_MAX: usize = 64;
+
+/// The last answer of the API's same-exit list, and when it was asked for.
+#[derive(Default)]
+struct ExitPeersCache {
+    url: String,
+    asked_at: Option<Instant>,
+    peers: Vec<config::DiscoveryPeer>,
+}
+
+impl ExitPeersCache {
+    /// The cached list if `url` was asked less than `EXIT_PEERS_INTERVAL` before `now`.
+    /// A failed ask is cached as an empty list: the API is not retried before the interval is up.
+    fn fresh(&self, url: &str, now: Instant) -> Option<Vec<config::DiscoveryPeer>> {
+        let asked_at = self.asked_at?;
+        (self.url == url && now.saturating_duration_since(asked_at) < EXIT_PEERS_INTERVAL)
+            .then(|| self.peers.clone())
+    }
+
+    fn remember(&mut self, url: &str, now: Instant, peers: Vec<config::DiscoveryPeer>) {
+        self.url = url.to_owned();
+        self.asked_at = Some(now);
+        self.peers = peers;
+    }
+}
+
+static EXIT_PEERS: Mutex<Option<ExitPeersCache>> = Mutex::new(None);
+
+/// The devices of our server that share this client's public exit and are online now. Empty
+/// when the API is not configured, cannot be reached, or answers anything but a list.
+async fn exit_peers(own_id: String) -> Vec<config::DiscoveryPeer> {
+    let url = crate::hbbs_http::sync::heartbeat_url().replace("/api/heartbeat", "/api/lan-peers");
+    if url.is_empty() || own_id.is_empty() {
+        return Vec::new();
+    }
+    let now = Instant::now();
+    if let Some(peers) = EXIT_PEERS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .fresh(&url, now)
+    {
+        return peers;
+    }
+    let body = serde_json::json!({
+        "id": own_id,
+        "uuid": crate::encode64(hbb_common::get_uuid()),
+    })
+    .to_string();
+    let request = crate::post_request_with_status(url.clone(), body, "");
+    let peers = match tokio::time::timeout(EXIT_PEERS_TIMEOUT, request).await {
+        Ok(Ok((200, text))) => parse_exit_peers(&text, &own_id),
+        Ok(Ok((status, _))) => {
+            log::info!("lan discovery: same-exit list answered {status}");
+            Vec::new()
+        }
+        Ok(Err(err)) => {
+            log::info!("lan discovery: same-exit list failed: {err}");
+            Vec::new()
+        }
+        Err(_) => {
+            log::info!("lan discovery: same-exit list timed out");
+            Vec::new()
+        }
+    };
+    EXIT_PEERS
+        .lock()
+        .unwrap()
+        .get_or_insert_with(Default::default)
+        .remember(&url, Instant::now(), peers.clone());
+    peers
+}
+
+/// Reads the API's `{"peers": [...]}` leniently: a body that is no such object gives none, an
+/// entry without a usable id is skipped, and a field that is missing or no string is empty.
+/// Entries are online by the API's word and have no addresses.
+fn parse_exit_peers(body: &str, own_id: &str) -> Vec<config::DiscoveryPeer> {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(list) = value.get("peers").and_then(|p| p.as_array()) else {
+        return Vec::new();
+    };
+    let text = |item: &serde_json::Value, key: &str| {
+        item.get(key)
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut seen = HashSet::new();
+    let mut peers = Vec::new();
+    for item in list {
+        let id = text(item, "id");
+        if id == own_id
+            || !crate::common::is_valid_untrusted_peer_id(&id)
+            || !seen.insert(id.clone())
+        {
+            continue;
+        }
+        peers.push(config::DiscoveryPeer {
+            hostname: text(item, "hostname"),
+            username: text(item, "username"),
+            platform: text(item, "platform"),
+            online: true,
+            ip_mac: HashMap::new(),
+            id,
+        });
+        if peers.len() >= EXIT_PEERS_MAX {
+            break;
+        }
+    }
+    peers
+}
+
+/// Adds the same-exit devices to `peers`. One the run already heard on the LAN stays as it is:
+/// that entry has addresses for wake-on-LAN. One only remembered from an earlier run is marked
+/// online again, keeping its addresses; any other goes in at the head. Run after the LAN
+/// answers, so `response_set` holds every id they gave.
+fn merge_exit_peers(
+    peers: &mut Vec<config::DiscoveryPeer>,
+    response_set: &mut HashSet<String>,
+    exit: Vec<config::DiscoveryPeer>,
+) {
+    for peer in exit {
+        if !response_set.insert(peer.id.clone()) {
+            continue;
+        }
+        let mut found = false;
+        for stored in peers.iter_mut().filter(|p| p.id == peer.id) {
+            found = true;
+            stored.online = true;
+            for (own, theirs) in [
+                (&mut stored.hostname, &peer.hostname),
+                (&mut stored.username, &peer.username),
+                (&mut stored.platform, &peer.platform),
+            ] {
+                if !theirs.is_empty() {
+                    *own = theirs.clone();
+                }
+            }
+        }
+        if !found {
+            peers.insert(0, peer);
+        }
+    }
+}
+
+/// This client's own ID; see `prepare_query` for why it differs by platform.
+fn own_id() -> String {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    return crate::ui_interface::get_id();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    return Config::get_id();
+}
 
 static DISCOVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -151,12 +313,14 @@ pub async fn discover() -> ResultType<()> {
         return Ok(());
     };
     let (sockets, probe) = prepare_query()?;
+    // Runs beside the LAN round on this runtime; its failure never reaches the LAN part.
+    let exit = tokio::spawn(exit_peers(own_id()));
     let senders: Vec<UdpSocket> = sockets.iter().filter_map(|s| s.try_clone().ok()).collect();
     let rx = spawn_wait_responses(sockets);
     let dest = SocketAddr::from(([255, 255, 255, 255], get_broadcast_port()));
     send_rounds(&senders, &probe, dest, QUERY_ROUNDS, QUERY_GAP).await;
     log::info!("discover ping sent");
-    handle_received_peers(rx).await?;
+    handle_received_peers(rx, exit).await?;
 
     log::info!("discover ping done");
     Ok(())
@@ -386,9 +550,7 @@ fn wait_response(
                             if local_mac.is_empty() && p.mac.is_empty() || local_mac != p.mac {
                                 let peer = config::DiscoveryPeer {
                                     id: p.id.clone(),
-                                    ip_mac: HashMap::from([
-                                        (addr.ip().to_string(), p.mac.clone(),)
-                                    ]),
+                                    ip_mac: HashMap::from([(addr.ip().to_string(), p.mac.clone())]),
                                     username: p.username.clone(),
                                     hostname: p.hostname.clone(),
                                     platform: p.platform.clone(),
@@ -445,6 +607,7 @@ fn merge_peer(
 
 async fn handle_received_peers(
     mut rx: UnboundedReceiver<(config::DiscoveryPeer, bool)>,
+    exit: tokio::task::JoinHandle<Vec<config::DiscoveryPeer>>,
 ) -> ResultType<()> {
     // Only peers found on this client's server: `LanPeers::load` leaves out a list found elsewhere.
     let config::LanPeers { server, mut peers } = config::LanPeers::load();
@@ -492,6 +655,13 @@ async fn handle_received_peers(
         }
     }
 
+    // Devices behind the same public exit, asked for while the LAN answers came in.
+    merge_exit_peers(
+        &mut peers,
+        &mut response_set,
+        exit.await.unwrap_or_default(),
+    );
+
     store(&peers);
     #[cfg(feature = "flutter")]
     crate::flutter_ffi::main_load_lan_peers();
@@ -500,15 +670,144 @@ async fn handle_received_peers(
 
 #[cfg(test)]
 mod tests {
-    use super::{confirmed, judge_answer, same_server, send_rounds, Answer};
+    use super::{
+        confirmed, judge_answer, merge_exit_peers, parse_exit_peers, same_server, send_rounds,
+        Answer, ExitPeersCache, EXIT_PEERS_INTERVAL, EXIT_PEERS_MAX,
+    };
     use hbb_common::config::{DiscoveryPeer, LanPeers};
-    use std::{collections::HashSet, net::UdpSocket, time::Duration};
+    use std::{
+        collections::{HashMap, HashSet},
+        net::UdpSocket,
+        time::{Duration, Instant},
+    };
 
     fn peer(id: &str) -> DiscoveryPeer {
         DiscoveryPeer {
             id: id.to_owned(),
             ..Default::default()
         }
+    }
+
+    fn lan_peer(id: &str, addr: &str, host: &str) -> DiscoveryPeer {
+        DiscoveryPeer {
+            id: id.to_owned(),
+            hostname: host.to_owned(),
+            online: true,
+            ip_mac: HashMap::from([(addr.to_owned(), "aa:bb:cc:dd:ee:ff".to_owned())]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn exit_peers_parse_leniently() {
+        let body = r#"{"peers":[
+            {"id":"111111111","hostname":"h1","username":"u1","platform":"Linux","extra":1},
+            {"id":"222222222"},
+            {"id":"333333333","hostname":7,"username":null},
+            {"id":"111111111","hostname":"again"},
+            {"hostname":"no id"},
+            {"id":"bad id"},
+            {"id":"999999999"},
+            "junk", 5, null
+        ],"more":true}"#;
+        let peers = parse_exit_peers(body, "999999999");
+        let ids: Vec<_> = peers.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["111111111", "222222222", "333333333"]);
+        assert_eq!(peers[0].hostname, "h1");
+        assert_eq!(peers[0].username, "u1");
+        assert_eq!(peers[0].platform, "Linux");
+        assert_eq!(peers[1].hostname, "");
+        assert_eq!(peers[2].hostname, "");
+        assert!(peers.iter().all(|p| p.online && p.ip_mac.is_empty()));
+    }
+
+    #[test]
+    fn exit_peers_answers_that_are_no_list_give_none() {
+        for body in [
+            "",
+            "not json",
+            "[]",
+            "{}",
+            r#"{"peers":null}"#,
+            r#"{"peers":{"id":"111111111"}}"#,
+            r#"{"peers":"111111111"}"#,
+        ] {
+            assert!(parse_exit_peers(body, "1").is_empty(), "{body}");
+        }
+        assert!(parse_exit_peers(r#"{"peers":[]}"#, "1").is_empty());
+    }
+
+    #[test]
+    fn exit_peers_are_capped() {
+        let items: Vec<String> = (0..EXIT_PEERS_MAX + 20)
+            .map(|i| format!(r#"{{"id":"{}"}}"#, 100000000 + i))
+            .collect();
+        let body = format!(r#"{{"peers":[{}]}}"#, items.join(","));
+        assert_eq!(parse_exit_peers(&body, "1").len(), EXIT_PEERS_MAX);
+    }
+
+    #[test]
+    fn exit_peers_merge_keeps_the_lan_entry() {
+        let mut peers = vec![lan_peer("111111111", "192.0.2.5", "lan-name")];
+        let mut heard: HashSet<String> = ["111111111".to_owned()].into();
+        let exit = parse_exit_peers(
+            r#"{"peers":[{"id":"111111111","hostname":"api-name"},{"id":"222222222","hostname":"far","platform":"Windows"}]}"#,
+            "1",
+        );
+        merge_exit_peers(&mut peers, &mut heard, exit);
+        assert_eq!(peers.len(), 2);
+        // The new one goes in at the head; the LAN one is untouched.
+        assert_eq!(peers[0].id, "222222222");
+        assert!(peers[0].online && peers[0].ip_mac.is_empty());
+        assert_eq!(peers[1].hostname, "lan-name");
+        assert_eq!(peers[1].ip_mac.len(), 1);
+    }
+
+    #[test]
+    fn exit_peers_merge_revives_a_remembered_entry_with_its_addresses() {
+        let mut stored = lan_peer("111111111", "203.0.113.7", "old");
+        stored.online = false;
+        let mut peers = vec![stored];
+        let exit = parse_exit_peers(
+            r#"{"peers":[{"id":"111111111","hostname":"new","username":"","platform":"Mac OS"}]}"#,
+            "1",
+        );
+        merge_exit_peers(&mut peers, &mut HashSet::new(), exit);
+        assert_eq!(peers.len(), 1);
+        assert!(peers[0].online);
+        assert_eq!(peers[0].hostname, "new");
+        assert_eq!(peers[0].platform, "Mac OS");
+        assert_eq!(peers[0].ip_mac.len(), 1);
+    }
+
+    #[test]
+    fn exit_peers_that_vanish_are_not_online_next_run() {
+        // A run marks every stored entry offline first; an exit device the API no longer lists
+        // therefore stays in the list as offline, as a silent LAN device does.
+        let mut peers = vec![lan_peer("111111111", "198.51.100.2", "gone")];
+        peers.iter_mut().for_each(|p| p.online = false);
+        merge_exit_peers(&mut peers, &mut HashSet::new(), Vec::new());
+        assert_eq!(peers.len(), 1);
+        assert!(!peers[0].online);
+    }
+
+    #[test]
+    fn exit_peers_are_asked_for_at_most_every_30_seconds() {
+        let url = "http://203.0.113.9/api/lan-peers";
+        let t0 = Instant::now();
+        let mut cache = ExitPeersCache::default();
+        assert!(cache.fresh(url, t0).is_none());
+        cache.remember(url, t0, vec![peer("111111111")]);
+        let later = t0 + EXIT_PEERS_INTERVAL - Duration::from_secs(1);
+        assert_eq!(cache.fresh(url, later).unwrap().len(), 1);
+        assert!(cache.fresh(url, t0 + EXIT_PEERS_INTERVAL).is_none());
+        // Another API address is not answered from this cache.
+        assert!(cache
+            .fresh("http://203.0.113.10/api/lan-peers", t0)
+            .is_none());
+        // A failed ask counts as an ask: it is reused, empty, until the interval is up.
+        cache.remember(url, t0, Vec::new());
+        assert!(cache.fresh(url, later).unwrap().is_empty());
     }
 
     #[test]
