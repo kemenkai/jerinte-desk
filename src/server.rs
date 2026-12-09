@@ -100,6 +100,9 @@ pub struct ConnectionMeta {
     /// How to end the stream's transport when the connection is over, for a transport that needs
     /// it; a stream handed on as a further path takes the duty with it.
     pub closer: Option<crate::session::registry::Closer>,
+    /// What the status report calls the transport, where the stream does not tell: a KCP session
+    /// is a `Stream::Tcp` like a TCP one.
+    pub transport: Option<&'static str>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

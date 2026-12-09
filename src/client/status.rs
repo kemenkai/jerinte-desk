@@ -4,13 +4,19 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Mutex,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 static ACTIVE: Mutex<AtomicUsize> = Mutex::new(AtomicUsize::new(0));
+/// Keys the video sessions' entries in the report's `out.quality`: two sessions with one peer
+/// (two windows) stay apart.
+static NEXT_WATCH: AtomicU64 = AtomicU64::new(1);
+/// The figures of a session go to the report no more often than this; a change of codec or path
+/// goes at once.
+const QUALITY_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Failure {
@@ -133,6 +139,36 @@ impl State {
     }
 }
 
+/// A connected session's quality, as the report shows it.
+struct Watch {
+    key: u64,
+    since: Instant,
+    codec: Option<String>,
+    transport: &'static str,
+    direct: bool,
+    /// `None` until the first measuring window is over (and for a session with no video).
+    quality: Option<client_status::Quality>,
+    published: Option<Instant>,
+}
+
+impl Watch {
+    fn fields(&self, peer: &str) -> Option<Value> {
+        let mut fields = self.quality?.fields();
+        fields["peer"] = json!(peer);
+        fields["codec"] = json!(self.codec);
+        fields["transport"] = json!(self.transport);
+        fields["direct"] = json!(self.direct);
+        Some(fields)
+    }
+
+    fn publish(&mut self, peer: &str) {
+        if let Some(fields) = self.fields(peer) {
+            client_status::set_out_quality(self.key, Some(fields));
+            self.published = Some(Instant::now());
+        }
+    }
+}
+
 pub(super) struct Attempt {
     peer: String,
     started: Instant,
@@ -140,6 +176,7 @@ pub(super) struct Attempt {
     transport: &'static str,
     direct: bool,
     connect_ms: u64,
+    watch: Option<Watch>,
 }
 
 impl Attempt {
@@ -152,6 +189,7 @@ impl Attempt {
             transport: "other",
             direct: false,
             connect_ms: 0,
+            watch: None,
         }
     }
 
@@ -184,6 +222,15 @@ impl Attempt {
     pub(super) fn connected(&mut self) {
         if self.state.connected() {
             change_active(true);
+            self.watch = Some(Watch {
+                key: NEXT_WATCH.fetch_add(1, Ordering::Relaxed),
+                since: Instant::now(),
+                codec: None,
+                transport: self.transport,
+                direct: self.direct,
+                quality: None,
+                published: None,
+            });
             client_status::event(
                 "conn_ok",
                 json!({
@@ -193,6 +240,52 @@ impl Attempt {
             );
             self.last("login", "ok", Value::Null);
         }
+    }
+
+    /// A video session's last measuring window. The figures go to the report at most every 30
+    /// seconds; the first, and a change of codec, at once.
+    pub(super) fn quality(&mut self, codec: Option<String>, quality: client_status::Quality) {
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        let due = watch.quality.is_none()
+            || watch.codec != codec
+            || watch.published.map_or(true, |at| {
+                now.saturating_duration_since(at) >= QUALITY_EVERY
+            });
+        watch.codec = codec;
+        watch.quality = Some(quality);
+        if due {
+            watch.publish(&self.peer);
+        }
+    }
+
+    /// The video now arrives on another path (`stream_type` as the connection names it). The
+    /// connect-time path in `out.last` stays as it was.
+    pub(super) fn switched(&mut self, stream_type: &str, direct: bool) {
+        let Some(watch) = self.watch.as_mut() else {
+            return;
+        };
+        let transport = transport_name(stream_type);
+        if (watch.transport, watch.direct) != (transport, direct) {
+            watch.transport = transport;
+            watch.direct = direct;
+            watch.publish(&self.peer);
+        }
+    }
+
+    /// The session is over: its entry leaves the report, and a session that measured anything
+    /// leaves a summary.
+    fn end_watch(&mut self) {
+        let Some(watch) = self.watch.take() else {
+            return;
+        };
+        if let Some(mut fields) = watch.fields(&self.peer) {
+            fields["duration_ms"] = json!(watch.since.elapsed().as_millis() as u64);
+            client_status::event("conn_quality", fields);
+        }
+        client_status::set_out_quality(watch.key, None);
     }
 
     pub(super) fn connect_failed(&mut self, error: &Error) {
@@ -217,6 +310,7 @@ impl Attempt {
         if let Some(active) = self.state.finish() {
             if active {
                 change_active(false);
+                self.end_watch();
                 client_status::event("conn_end", json!({"peer": self.peer, "error": error}));
             } else {
                 self.connect_ms = self.started.elapsed().as_millis() as u64;
@@ -235,6 +329,7 @@ impl Attempt {
         if let Some(active) = self.state.finish() {
             if active {
                 change_active(false);
+                self.end_watch();
             }
             client_status::event("conn_end", json!({"peer": self.peer, "error": null}));
         }
@@ -325,6 +420,48 @@ mod tests {
         assert_eq!(state.finish(), Some(true));
         assert_eq!(state.finish(), None);
         assert!(!state.connected());
+    }
+
+    #[test]
+    fn quality_goes_out_first_on_change_and_then_at_most_every_half_minute() {
+        let sample = client_status::Quality {
+            rtt_ms: Some(30),
+            fps: 30,
+            kbps: 2_000,
+            target_kbps: 4_000,
+            lowered: false,
+        };
+        let mut attempt = Attempt::new("123456789".to_owned());
+        // Not connected: nothing is watched.
+        attempt.quality(Some("H264".to_owned()), sample);
+        assert!(attempt.watch.is_none());
+        attempt.transport("Relay", false);
+        attempt.connected();
+        let published = |attempt: &Attempt| attempt.watch.as_ref().unwrap().published;
+        assert_eq!(published(&attempt), None);
+        attempt.quality(Some("H264".to_owned()), sample);
+        assert!(published(&attempt).is_some());
+        // Marked as published in the future, so that any later time is too soon.
+        let later = Instant::now() + Duration::from_secs(3600);
+        attempt.watch.as_mut().unwrap().published = Some(later);
+        // The figures moved, but too soon after the last.
+        attempt.quality(
+            Some("H264".to_owned()),
+            client_status::Quality { fps: 10, ..sample },
+        );
+        assert_eq!(published(&attempt), Some(later));
+        // The codec changed: at once.
+        attempt.quality(Some("VP9".to_owned()), sample);
+        assert_ne!(published(&attempt), Some(later));
+        attempt.watch.as_mut().unwrap().published = Some(later);
+        // So does a change of path.
+        attempt.switched("UDP", true);
+        assert_ne!(published(&attempt), Some(later));
+        let watch = attempt.watch.as_ref().unwrap();
+        assert_eq!((watch.transport, watch.direct), ("udp_punch", true));
+        assert_eq!(watch.fields("123456789").unwrap()["codec"], "VP9");
+        attempt.end();
+        assert!(attempt.watch.is_none());
     }
 
     #[test]

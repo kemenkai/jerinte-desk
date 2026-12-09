@@ -210,6 +210,62 @@ pub(super) fn snapshot_hash(snapshot: &Value) -> u64 {
     hasher.finish()
 }
 
+/// The snapshot's hash split in two: what it says about the device's state, and the figures that
+/// move with every measurement (`sys`, and `out.quality`'s numbers). Which entries `out.quality`
+/// has, and their codec and path, are state.
+pub(super) fn snapshot_hashes(snapshot: &Value) -> (u64, u64) {
+    let mut state = snapshot.clone();
+    let mut figures = serde_json::Map::new();
+    if let Some(sys) = state
+        .as_object_mut()
+        .and_then(|fields| fields.remove("sys"))
+    {
+        figures.insert("sys".into(), sys);
+    }
+    if let Some(entries) = state
+        .pointer_mut("/out/quality")
+        .and_then(Value::as_array_mut)
+    {
+        let numbers = entries
+            .iter_mut()
+            .map(|entry| {
+                let mut numbers = serde_json::Map::new();
+                if let Some(entry) = entry.as_object_mut() {
+                    for key in super::quality::VOLATILE {
+                        if let Some(value) = entry.remove(key) {
+                            numbers.insert(key.into(), value);
+                        }
+                    }
+                }
+                Value::Object(numbers)
+            })
+            .collect();
+        figures.insert("quality".into(), Value::Array(numbers));
+    }
+    (
+        snapshot_hash(&state),
+        snapshot_hash(&Value::Object(figures)),
+    )
+}
+
+/// A snapshot at least this often, changed or not.
+pub(super) const SNAPSHOT_EVERY: Duration = Duration::from_secs(600);
+
+/// Whether the next report carries the snapshot, and how long after the last attempt it may go.
+/// A change of state, events, or a snapshot due bring it forward to 5 s; figures that only moved
+/// wait for the routine 30 s report and ride on it.
+pub(super) fn plan(
+    state_changed: bool,
+    figures_changed: bool,
+    snapshot_age: Option<Duration>,
+    has_events: bool,
+) -> (bool, Duration) {
+    let due = snapshot_age.map_or(true, |age| age >= SNAPSHOT_EVERY);
+    let urgent = state_changed || due;
+    let interval = if urgent || has_events { 5 } else { 30 };
+    (urgent || figures_changed, Duration::from_secs(interval))
+}
+
 pub(super) fn sanitize_error(text: &str) -> String {
     let mut sanitized = String::with_capacity(text.len());
     let mut remaining = text;
@@ -473,6 +529,71 @@ mod tests {
         assert_eq!(snapshot_hash(&first), snapshot_hash(&second));
         second["out"]["last"]["t_ms"] = json!(10);
         assert_ne!(snapshot_hash(&first), snapshot_hash(&second));
+    }
+
+    #[test]
+    fn figures_are_hashed_apart_from_state() {
+        let base = json!({
+            "client": {"ver": "1"},
+            "out": {"active": 1, "quality": [{
+                "peer": "123456789", "codec": "H264", "transport": "relay", "direct": false,
+                "rtt_ms": 30, "fps": 30, "kbps": 2500, "target_kbps": 4000, "lowered": false
+            }]},
+            "sys": {"cpu_pct": 10, "mem_pct": 50, "mem_total_mb": 8192, "net": "wired"}
+        });
+        let (state, figures) = snapshot_hashes(&base);
+        for (pointer, value) in [
+            ("/sys/cpu_pct", json!(15)),
+            ("/sys/net", json!("wifi")),
+            ("/out/quality/0/rtt_ms", json!(40)),
+            ("/out/quality/0/lowered", json!(true)),
+        ] {
+            let mut moved = base.clone();
+            *moved.pointer_mut(pointer).unwrap() = value;
+            let (moved_state, moved_figures) = snapshot_hashes(&moved);
+            assert_eq!(moved_state, state, "{pointer}");
+            assert_ne!(moved_figures, figures, "{pointer}");
+        }
+        for (pointer, value) in [
+            ("/out/quality/0/codec", json!("VP9")),
+            ("/out/quality/0/direct", json!(true)),
+            ("/out/quality/0/transport", json!("udp_punch")),
+            ("/out/active", json!(2)),
+        ] {
+            let mut moved = base.clone();
+            *moved.pointer_mut(pointer).unwrap() = value;
+            assert_ne!(snapshot_hashes(&moved).0, state, "{pointer}");
+        }
+        // An entry that goes is a change of state.
+        let mut fewer = base.clone();
+        fewer["out"]["quality"] = json!([]);
+        assert_ne!(snapshot_hashes(&fewer).0, state);
+    }
+
+    #[test]
+    fn only_a_change_of_state_brings_a_report_forward() {
+        let fresh = Some(Duration::from_secs(60));
+        let secs = Duration::from_secs;
+        // State changed: within 5 s, with the snapshot.
+        assert_eq!(plan(true, false, fresh, false), (true, secs(5)));
+        assert_eq!(plan(true, true, fresh, false), (true, secs(5)));
+        // Figures only: the routine 30 s report, carrying the snapshot.
+        assert_eq!(plan(false, true, fresh, false), (true, secs(30)));
+        // Nothing: a light report every 30 s.
+        assert_eq!(plan(false, false, fresh, false), (false, secs(30)));
+        // Events go within 5 s; moved figures ride along.
+        assert_eq!(plan(false, false, fresh, true), (false, secs(5)));
+        assert_eq!(plan(false, true, fresh, true), (true, secs(5)));
+        // The first snapshot, and one every 10 minutes, as before.
+        assert_eq!(plan(false, false, None, false), (true, secs(5)));
+        assert_eq!(
+            plan(false, false, Some(SNAPSHOT_EVERY), false),
+            (true, secs(5))
+        );
+        assert_eq!(
+            plan(false, false, Some(SNAPSHOT_EVERY - secs(1)), false),
+            (false, secs(30))
+        );
     }
 
     #[test]

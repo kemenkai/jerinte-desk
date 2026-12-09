@@ -9,6 +9,8 @@ struct Source {
     last_attempt: Option<Instant>,
     last_snapshot: Option<Instant>,
     hash: Option<u64>,
+    /// The hash of the figures the last snapshot carried (see `protocol::snapshot_hashes`).
+    figures: Option<u64>,
     retry_at: Option<Instant>,
     failures: usize,
 }
@@ -21,6 +23,7 @@ impl Source {
             last_attempt: None,
             last_snapshot: None,
             hash: None,
+            figures: None,
             retry_at: None,
             failures: 0,
         }
@@ -28,6 +31,7 @@ impl Source {
 
     fn reset_target(&mut self) {
         self.hash = None;
+        self.figures = None;
         self.last_snapshot = None;
         self.retry_at = None;
         self.failures = 0;
@@ -35,12 +39,19 @@ impl Source {
     }
 }
 
-fn snapshot(entry: &Value, reg: &Value, last: &Value, ingress: &Ingress) -> Value {
+fn snapshot(
+    entry: &Value,
+    reg: &Value,
+    last: &Value,
+    sys: Option<Value>,
+    ingress: &Ingress,
+) -> Value {
     let mut roles = Vec::new();
     if APP.load(Ordering::Acquire) && !hbb_common::config::is_incoming_only() {
         roles.push("controller");
     }
-    if host_running() {
+    let host = host_running();
+    if host {
         roles.push("host");
     }
     let fg = if cfg!(target_os = "android") {
@@ -54,10 +65,51 @@ fn snapshot(entry: &Value, reg: &Value, last: &Value, ingress: &Ingress) -> Valu
         "entry": entry, "reg": reg,
         "out": {"active": ingress.out_active.load(Ordering::Acquire), "last": last}
     });
-    if serde_json::to_vec(&value).map_or(true, |bytes| bytes.len() > 4096) {
-        trim_snapshot(&mut value);
+    let quality: Vec<Value> = lock(&ingress.out_quality)
+        .values()
+        .take(MAX_OUT_QUALITY)
+        .cloned()
+        .collect();
+    if !quality.is_empty() {
+        value["out"]["quality"] = Value::Array(quality);
     }
+    let inbound = {
+        let inbound = lock(&ingress.inbound);
+        (host || !inbound.is_empty()).then(|| inbound.snapshot())
+    };
+    if let Some(inbound) = inbound {
+        value["in"] = inbound;
+    }
+    if let Some(sys) = sys {
+        value["sys"] = sys;
+    }
+    fit_snapshot(&mut value);
     value
+}
+
+const MAX_SNAPSHOT_BYTES: usize = 4096;
+const MAX_OUT_QUALITY: usize = 4;
+
+fn oversized(value: &Value) -> bool {
+    serde_json::to_vec(value).map_or(true, |bytes| bytes.len() > MAX_SNAPSHOT_BYTES)
+}
+
+/// Over the limit, the listed sessions go first, last ones first, so that what says why a device
+/// cannot connect (`reg`, `out.last`) survives whole; only then are long strings cut.
+fn fit_snapshot(value: &mut Value) {
+    for pointer in ["/in/sessions", "/out/quality"] {
+        while oversized(value) {
+            match value.pointer_mut(pointer).and_then(Value::as_array_mut) {
+                Some(list) if !list.is_empty() => {
+                    list.pop();
+                }
+                _ => break,
+            }
+        }
+    }
+    if oversized(value) {
+        trim_snapshot(value);
+    }
 }
 
 fn registration_snapshot(reg: &Value, online: i64) -> Value {
@@ -163,6 +215,7 @@ pub(super) fn run() {
     let mut unsupported_until = None;
     let mut foreground = FOREGROUND.load(Ordering::Acquire);
     let mut held: Option<&'static str> = None;
+    let mut sys = sys::Sampler::new();
     loop {
         let now = Instant::now();
         while let Some(value) = ingress.entry.pop() {
@@ -227,8 +280,14 @@ pub(super) fn run() {
         }
         if hold.is_none() {
             if let Some(url) = protocol::status_url(&api_base) {
-                let snapshot = snapshot(&entry, &reg, &out_last, ingress);
-                let hash = protocol::snapshot_hash(&snapshot);
+                // Read here, never while held: a device in the background is left alone.
+                sys.refresh(
+                    now,
+                    &api_base,
+                    ingress.net_changed.swap(false, Ordering::AcqRel),
+                );
+                let snapshot = snapshot(&entry, &reg, &out_last, sys.value(), ingress);
+                let (hash, figures) = protocol::snapshot_hashes(&snapshot);
                 for source in &mut sources {
                     if !enabled(source.name) {
                         continue;
@@ -243,16 +302,16 @@ pub(super) fn run() {
                     if !resumed && source.retry_at.map_or(false, |at| now < at) {
                         continue;
                     }
-                    let full = source.hash != Some(hash)
-                        || source.last_snapshot.map_or(true, |at| {
-                            now.duration_since(at) >= Duration::from_secs(600)
-                        });
                     let (events, dropped) = {
                         let buffer = ingress.events();
                         (buffer.batch_after(source.ack), buffer.dropped())
                     };
-                    let changed = full || !events.is_empty();
-                    let interval = Duration::from_secs(if changed { 5 } else { 30 });
+                    let (full, interval) = protocol::plan(
+                        source.hash != Some(hash),
+                        source.figures != Some(figures),
+                        source.last_snapshot.map(|at| now.duration_since(at)),
+                        !events.is_empty(),
+                    );
                     if !resumed
                         && source
                             .last_attempt
@@ -296,6 +355,7 @@ pub(super) fn run() {
                             source.failures = 0;
                             if full {
                                 source.hash = Some(hash);
+                                source.figures = Some(figures);
                                 source.last_snapshot = Some(finished);
                             }
                         }
@@ -394,15 +454,7 @@ mod tests {
 
     #[test]
     fn snapshots_bound_unicode_and_keep_stopped_state_and_peer_identity() {
-        let ingress = Ingress {
-            start: Instant::now(),
-            events: Mutex::new(protocol::EventBuffer::default()),
-            entry: ArrayQueue::new(1),
-            reg: ArrayQueue::new(1),
-            out_last: ArrayQueue::new(1),
-            out_active: AtomicU64::new(0),
-            dropped: AtomicU64::new(0),
-        };
+        let ingress = Ingress::new(protocol::EventBuffer::default(), 0);
         let message = "界".repeat(300);
         let peer = "1".repeat(100);
         let entry = json!({"name": message, "verified": false});
@@ -411,9 +463,57 @@ mod tests {
             "error": {"code": "other", "msg": message}
         });
         let last = json!({"peer": peer, "error": {"code": "other", "msg": message}});
-        let value = snapshot(&entry, &reg, &last, &ingress);
+        let value = snapshot(&entry, &reg, &last, None, &ingress);
         assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
         assert_eq!(value["reg"]["state"], "stopped");
+        assert_eq!(value["out"]["last"]["peer"], peer);
+    }
+
+    #[test]
+    fn an_oversized_snapshot_sheds_listed_sessions_before_cutting_strings() {
+        let ingress = Ingress::new(protocol::EventBuffer::default(), 0);
+        let peer = "1".repeat(100);
+        {
+            let mut inbound = lock(&ingress.inbound);
+            for conn_id in 1..=20 {
+                inbound.start(conn_id, &peer, "remote", "tcp", Some(true), 0);
+            }
+        }
+        {
+            let mut quality = lock(&ingress.out_quality);
+            for key in 1..=6 {
+                quality.insert(
+                    key,
+                    json!({"peer": peer, "codec": "H264", "transport": "relay", "direct": false}),
+                );
+            }
+        }
+        let message = "x".repeat(1000);
+        let entry = json!({"name": message, "verified": true});
+        let reg = json!({"state": "registered", "host_port": message});
+        let last = json!({"peer": peer});
+        let value = snapshot(&entry, &reg, &last, None, &ingress);
+        assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
+        // Sessions were shed from the end, and strings were left whole.
+        assert_eq!(value["entry"]["name"], message);
+        assert_eq!(value["in"]["active"], 20);
+        let sessions = value["in"]["sessions"].as_array().unwrap();
+        assert!(sessions.len() < inbound::MAX_LISTED);
+        assert_eq!(sessions[0]["conn_id"], 1);
+        assert_eq!(
+            value["out"]["quality"].as_array().unwrap().len(),
+            MAX_OUT_QUALITY
+        );
+
+        // With more to shed than the lists hold, the lists go first, then strings are cut.
+        let message = "x".repeat(1500);
+        let entry = json!({"name": message, "verified": true});
+        let reg = json!({"state": "registered", "host_port": message, "error": {"code": "other", "msg": message}});
+        let value = snapshot(&entry, &reg, &last, None, &ingress);
+        assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
+        assert_eq!(value["in"]["sessions"], json!([]));
+        assert_eq!(value["out"]["quality"], json!([]));
+        assert_ne!(value["entry"]["name"], message);
         assert_eq!(value["out"]["last"]["peer"], peer);
     }
 }

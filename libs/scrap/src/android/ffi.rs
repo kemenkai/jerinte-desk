@@ -534,3 +534,29 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
     }
     Ok(result?)
 }
+
+/// The kind of network the active connection rides on, from `MainApplication.rustNetType`:
+/// "wired", "wifi", "cellular", or empty when Android does not say. Any failure is an error,
+/// never a panic: the caller reports no answer.
+pub fn call_application_net_type() -> JniResult<String> {
+    let context = APPLICATION_CONTEXT
+        .read()
+        .ok()
+        .and_then(|context| context.clone())
+        .ok_or(JniError::ThrowFailed(-1))?;
+    let jvm = JVM.read().map_err(|_| JniError::ThrowFailed(-1))?;
+    let jvm = jvm.as_ref().ok_or(JniError::ThrowFailed(-1))?;
+    let mut env = jvm.attach_current_thread_as_daemon()?;
+    let result = env.with_local_frame(4, |env| -> JniResult<String> {
+        let value = env
+            .call_method(&context, "rustNetType", "()Ljava/lang/String;", &[])?
+            .l()?;
+        let value = JString::from(value);
+        let value = env.get_string(&value)?;
+        Ok(value.into())
+    });
+    if result.is_err() && env.exception_check()? {
+        env.exception_clear()?;
+    }
+    result
+}

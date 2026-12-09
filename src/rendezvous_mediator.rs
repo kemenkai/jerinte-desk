@@ -1668,6 +1668,10 @@ impl RendezvousMediator {
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply, so the place goes back for the next punch.
         drop(slot);
+        let meta = ConnectionMeta {
+            transport: Some("kcp"),
+            ..meta
+        };
         crate::server::create_tcp_connection(server, stream, peer, true, meta).await?;
         Ok(())
     }
@@ -1735,6 +1739,10 @@ impl RendezvousMediator {
         })?;
         log::info!("sym punch: KCP session up with {peer} after {:?}", tm.elapsed());
         drop(slot);
+        let meta = ConnectionMeta {
+            transport: Some("kcp"),
+            ..meta
+        };
         crate::server::create_tcp_connection(server, stream, peer, true, meta).await?;
         Ok(())
     }
@@ -2065,6 +2073,10 @@ async fn udp_nat_listen(
         // The KCP session is up: from here it is a connection like any other and the connection
         // layer's own limits apply to it, so the place goes back for the next punch.
         drop(slot);
+        let meta = ConnectionMeta {
+            transport: Some("kcp"),
+            ..meta
+        };
         crate::server::create_tcp_connection(server, stream.1, peer_addr_v4, true, meta).await?;
         Ok(())
     };

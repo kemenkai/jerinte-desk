@@ -51,6 +51,10 @@ pub struct QosReport {
     delay_ms: u32,
     target_kbps: u32,
     state: u32,
+    // Whether the controlled side has said anything yet: `delay_ms` 0 is no measurement before.
+    probed: bool,
+    // The last full window's frame rate and kbps, for the status report.
+    last_window: Option<(u32, u32)>,
     // What arrived since the last log line.
     bytes: u64,
     frames: u64,
@@ -72,6 +76,7 @@ impl QosReport {
         self.delay_ms = delay_ms;
         self.target_kbps = target_kbps;
         self.state = state;
+        self.probed = true;
         let lowered = state == QOS_STATE_LOWERED;
         if lowered == (self.told_state == QOS_STATE_LOWERED) {
             return None;
@@ -108,18 +113,30 @@ impl QosReport {
             return None;
         }
         let secs = self.window.as_secs_f64();
+        let fps = self.frames as f64 / secs;
+        let kbps = self.bytes as f64 * 8.0 / 1000.0 / secs;
+        self.last_window = Some((fps.round() as u32, kbps.round() as u32));
         let line = format!(
             "fps={:.0} kbps={:.0} target_kbps={} delay_ms={} state={}",
-            self.frames as f64 / secs,
-            self.bytes as f64 * 8.0 / 1000.0 / secs,
-            self.target_kbps,
-            self.delay_ms,
-            self.state,
+            fps, kbps, self.target_kbps, self.delay_ms, self.state,
         );
         self.bytes = 0;
         self.frames = 0;
         self.window = Duration::ZERO;
         Some(line)
+    }
+
+    /// The last full window with the controlled side's latest word, for the status report;
+    /// `None` before the first window is over.
+    pub(crate) fn quality(&self) -> Option<crate::client_status::Quality> {
+        let (fps, kbps) = self.last_window?;
+        Some(crate::client_status::Quality {
+            rtt_ms: self.probed.then_some(self.delay_ms),
+            fps,
+            kbps,
+            target_kbps: self.target_kbps,
+            lowered: self.state == QOS_STATE_LOWERED,
+        })
     }
 }
 
@@ -176,6 +193,26 @@ mod tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn the_quality_is_the_last_full_window_with_the_latest_word() {
+        let mut r = QosReport::default();
+        assert_eq!(r.quality(), None);
+        // 250 kB/s at 30 fps for ten seconds.
+        for _ in 0..9 {
+            assert!(r.on_status(250_000, 30, Duration::from_secs(1)).is_none());
+            assert_eq!(r.quality(), None);
+        }
+        assert!(r.on_status(250_000, 30, Duration::from_secs(1)).is_some());
+        let quality = r.quality().unwrap();
+        assert_eq!((quality.fps, quality.kbps), (30, 2_000));
+        assert_eq!(quality.rtt_ms, None, "no probe answered yet");
+        r.on_test_delay(42, 4_000, QOS_STATE_LOWERED, Instant::now());
+        let quality = r.quality().unwrap();
+        assert_eq!(quality.rtt_ms, Some(42));
+        assert_eq!(quality.target_kbps, 4_000);
+        assert!(quality.lowered);
     }
 
     #[test]

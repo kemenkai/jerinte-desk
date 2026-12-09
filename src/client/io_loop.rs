@@ -482,6 +482,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             // arrives on, which a switch changes.
                             if let Some((name, d)) = self.report_transport(&ev, is_secured) {
                                 direct = d;
+                                self.status.switched(name, d);
                                 log::info!("[CONN-PATH] transport now {name} (direct: {d})");
                             }
                             self.on_mux_event(ev, &mut peer).await;
@@ -1820,9 +1821,10 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     /// Hands the second's measurements to the quality report, and writes its `[CONN-QOS]` line
-    /// when one is due. The frame rate is that of the busiest display.
+    /// when one is due, the window going to the status report too for a video session. The frame
+    /// rate is that of the busiest display.
     fn log_qos(
-        &self,
+        &mut self,
         bytes_per_sec: usize,
         fps: &HashMap<usize, i32>,
         elapsed_ms: u64,
@@ -1847,6 +1849,14 @@ impl<T: InvokeUiSession> Remote<T> {
         log::info!(
             "[CONN-QOS] id={id} transport={transport} direct={direct} codec={codec} {fields}"
         );
+        let video = lc.conn_type == ConnType::DEFAULT_CONN || lc.conn_type == ConnType::VIEW_CAMERA;
+        let quality = lc.qos_report.quality();
+        drop(lc);
+        if let Some(quality) = quality.filter(|_| video) {
+            let codec =
+                (self.video_format != CodecFormat::Unknown).then(|| self.video_format.to_string());
+            self.status.quality(codec, quality);
+        }
     }
 
     // Currently, this function only considers decoding speed and queue length, not network delay.

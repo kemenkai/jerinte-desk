@@ -1,12 +1,18 @@
+mod inbound;
 mod protocol;
+mod quality;
 mod reporter;
+mod sys;
+
+pub(crate) use quality::Quality;
 
 use crossbeam_queue::ArrayQueue;
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
-        Mutex, OnceLock,
+        Mutex, MutexGuard, OnceLock,
     },
     thread::Thread,
     time::Instant,
@@ -29,13 +35,38 @@ struct Ingress {
     reg: ArrayQueue<Value>,
     out_last: ArrayQueue<Value>,
     out_active: AtomicU64,
+    /// The video sessions this side controls, by a key of the session's own.
+    out_quality: Mutex<BTreeMap<u64, Value>>,
+    inbound: Mutex<inbound::Inbound>,
+    /// The way out changed: the network type is looked at again on the next round.
+    net_changed: AtomicBool,
     dropped: AtomicU64,
 }
 
+/// The ingress locks are held only to copy or move what they guard, never across I/O, so
+/// waiting for one is brief; and none is taken while another is held.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Ingress {
-    /// Held only to copy or move events, never across I/O, so waiting for it is brief.
-    fn events(&self) -> std::sync::MutexGuard<'_, protocol::EventBuffer> {
-        self.events.lock().unwrap_or_else(|e| e.into_inner())
+    fn new(events: protocol::EventBuffer, dropped: u64) -> Self {
+        Self {
+            start: Instant::now(),
+            events: Mutex::new(events),
+            entry: ArrayQueue::new(1),
+            reg: ArrayQueue::new(1),
+            out_last: ArrayQueue::new(1),
+            out_active: AtomicU64::new(0),
+            out_quality: Default::default(),
+            inbound: Default::default(),
+            net_changed: AtomicBool::new(false),
+            dropped: AtomicU64::new(dropped),
+        }
+    }
+
+    fn events(&self) -> MutexGuard<'_, protocol::EventBuffer> {
+        lock(&self.events)
     }
 }
 
@@ -59,15 +90,7 @@ pub(crate) fn ensure_started(source: &'static str) {
                 .push("boot", json!({"roles": roles, "ver": crate::VERSION}), 0)
                 .is_err(),
         );
-        Ingress {
-            start: Instant::now(),
-            events: Mutex::new(events),
-            entry: ArrayQueue::new(1),
-            reg: ArrayQueue::new(1),
-            out_last: ArrayQueue::new(1),
-            out_active: AtomicU64::new(0),
-            dropped: AtomicU64::new(dropped),
-        }
+        Ingress::new(events, dropped)
     });
     if STARTED
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -191,11 +214,10 @@ fn trim_fields(value: &mut Value, limit: usize) {
     }
 }
 
-pub(crate) fn event(kind: &str, fields: Value) {
-    let Some(ingress) = INGRESS.get() else {
-        return;
-    };
-    let allowed: &[&str] = match kind {
+/// The fields each event type carries; `None` for a type the protocol does not know. None of
+/// them may be `type`, `seq` or `t_ms`, which every event has for itself.
+fn event_fields(kind: &str) -> Option<&'static [&'static str]> {
+    Some(match kind {
         "boot" => &["roles", "ver"],
         "fg" => &["fg"],
         "net_change" | "entry_none" | "uuid_mismatch" | "not_deployed" => &[],
@@ -208,8 +230,35 @@ pub(crate) fn event(kind: &str, fields: Value) {
         "conn_need_password" => &["peer", "transport", "connect_ms"],
         "conn_failed" => &["peer", "stage", "error"],
         "conn_end" => &["peer", "error"],
-        _ => return,
+        "in_start" => &["conn_id", "peer", "kind", "transport", "direct"],
+        "in_switch" => &["conn_id", "peer", "transport", "direct"],
+        "in_end" => &["conn_id", "peer", "kind", "duration_ms", "reason"],
+        "conn_quality" => &[
+            "peer",
+            "codec",
+            "transport",
+            "direct",
+            "rtt_ms",
+            "fps",
+            "kbps",
+            "target_kbps",
+            "lowered",
+            "duration_ms",
+        ],
+        _ => return None,
+    })
+}
+
+pub(crate) fn event(kind: &str, fields: Value) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
     };
+    let Some(allowed) = event_fields(kind) else {
+        return;
+    };
+    if kind == "net_change" {
+        ingress.net_changed.store(true, Ordering::Release);
+    }
     let mut value = json!({"type": kind, "t_ms": now_ms()});
     for key in allowed {
         if let Some(field) = fields.get(*key) {
@@ -315,5 +364,123 @@ pub(crate) fn set_out_last(last: Value) {
             let _ = ingress.out_last.force_push(clean);
             notify();
         }
+    }
+}
+
+/// A peer's ID as the snapshot keeps it: the snapshot's trimming spares `peer`, so it is bounded
+/// here, as the protocol bounds a device ID.
+fn peer_id(peer: &str) -> String {
+    protocol::sanitize_error(peer).chars().take(100).collect()
+}
+
+/// A connection to this device logged in; `direct` is `None` where it is not known without
+/// waiting (WebRTC, which may run over TURN).
+pub(crate) fn in_start(
+    conn_id: i32,
+    peer: &str,
+    kind: &'static str,
+    transport: &'static str,
+    direct: Option<bool>,
+) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
+    };
+    let started =
+        lock(&ingress.inbound).start(conn_id, &peer_id(peer), kind, transport, direct, now_ms());
+    if let Some(fields) = started {
+        event("in_start", fields);
+    }
+}
+
+/// A logged-in connection now sends on another kind of path; told only when it differs.
+pub(crate) fn in_switch(conn_id: i32, transport: &'static str, direct: Option<bool>) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
+    };
+    let switched = lock(&ingress.inbound).switch(conn_id, transport, direct);
+    if let Some(fields) = switched {
+        event("in_switch", fields);
+    }
+}
+
+/// A logged-in connection is over; a second call for it does nothing.
+pub(crate) fn in_end(conn_id: i32, reason: &str) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
+    };
+    // Short, so that the event stays within its 512 bytes even in three-byte characters.
+    let reason: String = protocol::sanitize_error(reason).chars().take(80).collect();
+    let ended = lock(&ingress.inbound).end(conn_id, &reason, now_ms());
+    if let Some(fields) = ended {
+        event("in_end", fields);
+    }
+}
+
+/// The quality of a video session this side controls (`peer`, `codec`, `transport`, `direct` and
+/// the `Quality` fields), or `None` once it is over.
+pub(crate) fn set_out_quality(key: u64, entry: Option<Value>) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
+    };
+    let Some(entry) = entry else {
+        if lock(&ingress.out_quality).remove(&key).is_some() {
+            notify();
+        }
+        return;
+    };
+    let mut clean = json!({});
+    for field in ["peer", "codec", "transport"] {
+        clean[field] = match entry.get(field).and_then(Value::as_str) {
+            Some(text) if field == "peer" => json!(peer_id(text)),
+            Some(text) => json!(protocol::sanitize_error(text)
+                .chars()
+                .take(32)
+                .collect::<String>()),
+            None => Value::Null,
+        };
+    }
+    for field in ["direct"].iter().chain(quality::VOLATILE.iter()) {
+        clean[*field] = match entry.get(*field) {
+            Some(value) if value.is_boolean() || value.is_u64() => value.clone(),
+            _ => Value::Null,
+        };
+    }
+    lock(&ingress.out_quality).insert(key, clean);
+    notify();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_event_field_takes_a_reserved_name() {
+        for kind in [
+            "boot",
+            "fg",
+            "net_change",
+            "entry_picked",
+            "entry_none",
+            "reg_ok",
+            "reg_failed",
+            "reg_dropped",
+            "uuid_mismatch",
+            "not_deployed",
+            "conn_start",
+            "conn_ok",
+            "conn_need_password",
+            "conn_failed",
+            "conn_end",
+            "in_start",
+            "in_switch",
+            "in_end",
+            "conn_quality",
+        ] {
+            let fields = event_fields(kind).unwrap_or_else(|| panic!("{kind} unknown"));
+            for reserved in ["type", "seq", "t_ms"] {
+                assert!(!fields.contains(&reserved), "{kind} carries {reserved}");
+            }
+        }
+        assert!(event_fields("made_up").is_none());
     }
 }

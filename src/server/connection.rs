@@ -398,6 +398,11 @@ pub struct Connection {
     privacy_mode: bool,
     control_permissions: Option<ControlPermissions>,
     relayed: bool, // through the relay, where the stream keeps under the relay's limit
+    /// The transport the status report names for this connection when it logs in.
+    status_transport: &'static str,
+    /// Counted in the status report's inbound sessions; ended exactly once, by `on_close` or,
+    /// failing that, by `drop`.
+    status_in_recorded: bool,
     last_test_delay: Option<Instant>,
     // What the path delivers, from the probes: the video written to the stream so far, and the
     // probes that are out, each with how much of it was written when it went out.
@@ -987,7 +992,15 @@ impl Connection {
             controlled_context,
             relayed,
             closer,
+            transport,
         } = meta;
+        let status_transport = transport.unwrap_or(if stream.is_webrtc() {
+            "webrtc"
+        } else if relayed {
+            "relay"
+        } else {
+            "tcp"
+        });
         // Android is not supported yet, so we always set control_permissions to None.
         #[cfg(target_os = "android")]
         let control_permissions = None;
@@ -1055,6 +1068,8 @@ impl Connection {
             privacy_mode: Self::permission(keys::OPTION_ENABLE_PRIVACY_MODE, &control_permissions),
             control_permissions,
             relayed,
+            status_transport,
+            status_in_recorded: false,
             last_test_delay: None,
             video_bytes_sent: 0,
             video_bytes_ack: VideoBytesAckState::default(),
@@ -2638,6 +2653,7 @@ impl Connection {
             }
             msg_out.set_login_response(res);
             self.send(msg_out).await;
+            self.status_in_start(auth_conn_type);
             return true;
         }
         #[cfg(target_os = "linux")]
@@ -2788,9 +2804,13 @@ impl Connection {
         if !self.enroll_trusted_device(&mut res).await {
             return false;
         }
+        let logged_in = !res.has_error();
         let mut msg_out = Message::new();
         msg_out.set_login_response(res);
         self.send(msg_out).await;
+        if logged_in {
+            self.status_in_start(auth_conn_type);
+        }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
             self.keyboard = false;
@@ -5338,6 +5358,20 @@ impl Connection {
         if !ev.moves(Role::Server, Direction::ServerToClient) {
             return probe_now;
         }
+        if self.status_in_recorded {
+            use crate::session::{mux::MuxEvent, path::PathKind};
+            if let MuxEvent::OutSwitched { kind, .. } | MuxEvent::FellBack { kind, .. } = ev {
+                // As the controlling side names them; WebRTC may run over TURN, which only an
+                // await could tell.
+                let (transport, direct) = match kind {
+                    PathKind::Tcp => ("tcp", Some(true)),
+                    PathKind::Udp => ("udp_punch", Some(true)),
+                    PathKind::WebRtc => ("webrtc", None),
+                    PathKind::Relay | PathKind::WebSocket => ("relay", Some(false)),
+                };
+                crate::client_status::in_switch(self.inner.id(), transport, direct);
+            }
+        }
         let dropped = crate::session::mux::drain_stale(rx_video);
         log::info!("#{} sending path changed: {dropped} stale video frames dropped, key frames asked", self.inner.id());
         self.refresh_video_display(None);
@@ -6116,11 +6150,30 @@ impl Connection {
         }
     }
 
+    /// Counts the logged-in connection among the status report's inbound sessions, once. Called
+    /// after the login response went out, and it never waits.
+    fn status_in_start(&mut self, kind: AuthConnType) {
+        if std::mem::replace(&mut self.status_in_recorded, true) {
+            return;
+        }
+        let direct = (self.status_transport != "webrtc").then_some(!self.relayed);
+        crate::client_status::in_start(
+            self.inner.id(),
+            &self.lr.my_id,
+            kind.as_str(),
+            self.status_transport,
+            direct,
+        );
+    }
+
     async fn on_close(&mut self, reason: &str, lock: bool) {
         if self.closed {
             return;
         }
         self.closed = true;
+        if std::mem::take(&mut self.status_in_recorded) {
+            crate::client_status::in_end(self.inner.id(), reason);
+        }
         video_service::inflight::remove_connection(self.inner.id());
         // If voice A,B -> C, and A,B has voice call
         // B disconnects, C will reset the voice call input.
@@ -7652,6 +7705,10 @@ impl Default for PortableState {
 impl Drop for Connection {
     fn drop(&mut self) {
         video_service::inflight::remove_connection(self.inner.id());
+        // Ended without `on_close`: the task was cancelled.
+        if std::mem::take(&mut self.status_in_recorded) {
+            crate::client_status::in_end(self.inner.id(), "aborted");
+        }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
             self.release_pressed_modifiers();
