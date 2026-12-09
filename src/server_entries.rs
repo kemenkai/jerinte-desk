@@ -338,7 +338,11 @@ pub async fn watch() {
             continue;
         }
         #[cfg(target_os = "android")]
-        if resumed && routes.settled.as_ref() != Some(&seen) {
+        let changed = resumed && routes.settled.as_ref() != Some(&seen);
+        #[cfg(not(target_os = "android"))]
+        let changed = false;
+        #[cfg(target_os = "android")]
+        if changed {
             crate::client_status::event("net_change", serde_json::json!({}));
             pending = true;
             // Settled at once, so that the next check does not take it for new again.
@@ -346,7 +350,10 @@ pub async fn watch() {
             routes.seen = None;
         }
         if routes.see(seen) || slept {
-            crate::client_status::event("net_change", serde_json::json!({}));
+            // A wake that also changed the way out is one change, noted above.
+            if !changed {
+                crate::client_status::event("net_change", serde_json::json!({}));
+            }
             log::info!(
                 "[ENTRY] {}; registering again",
                 if slept { "woke from sleep" } else { "the way out changed" }

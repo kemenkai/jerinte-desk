@@ -100,6 +100,8 @@ pub(crate) fn set_host_running(running: bool) {
     notify();
 }
 
+// Only Android tells the foreground.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn set_foreground(foreground: bool) {
     if FOREGROUND.swap(foreground, Ordering::AcqRel) != foreground {
         RESUMED.store(foreground, Ordering::Release);
@@ -125,11 +127,28 @@ pub(crate) fn error(code: &str, message: &str) -> Value {
 
 pub(crate) fn error_from_message(message: &str) -> Value {
     let lower = message.to_ascii_lowercase();
-    let code = if lower.contains("dns") || lower.contains("resolve") {
+    // The OS resolvers' own wordings name neither "dns" nor "resolve".
+    let code = if [
+        "dns",
+        "resolve",
+        "failed to lookup address",
+        "failed to look up host",
+        "name or service not known",
+        "nodename nor servname",
+        "no such host is known",
+        "temporary failure in name resolution",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    {
         "dns_failed"
     } else if lower.contains("refused") {
         "connect_refused"
-    } else if lower.contains("timeout") || lower.contains("timed out") {
+    } else if lower.contains("timeout")
+        || lower.contains("timed out")
+        // tokio's `timeout`, as `hbb_common::timeout` reports it.
+        || lower.contains("deadline has elapsed")
+    {
         "connect_timeout"
     } else if lower.contains("tls") || lower.contains("certificate") {
         "tls_failed"

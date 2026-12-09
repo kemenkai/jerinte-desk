@@ -90,7 +90,7 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     // Fork: the connections run in this process, which never runs `test_nat_type` on a desktop:
     // the symmetric punch's NAT class is measured from the start, so the first connection has it.
     crate::sym_punch::plan::network_changed();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::client_status::ensure_started("app");
 }
 

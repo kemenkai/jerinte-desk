@@ -303,7 +303,8 @@ pub fn registered() {
     let mut record = record();
     let first = record.state == Some(State::Connecting) && record.registered_at.is_none();
     record.registered(Instant::now());
-    if first || record.several {
+    // Several servers answer on and on, none of them tracked: the snapshot says "several" already.
+    if first && !record.several {
         record.report_reg("registered", None);
         let fields = record.target.as_ref().map_or_else(
             || json!({}),
@@ -325,7 +326,7 @@ pub fn ended(error: Option<&str>) {
     if stopped {
         return;
     }
-    if !record.several || error.is_some() {
+    if !record.several {
         record.report_reg("connecting", error);
     }
     if let Some(error) = error {

@@ -76,19 +76,6 @@ fn transport_name(stream_type: &str) -> &'static str {
 
 fn failure(stage: &str, message: &str) -> Value {
     if stage == "rendezvous" || stage == "closed" {
-        let lower = message.to_ascii_lowercase();
-        if [
-            "failed to lookup address",
-            "name or service not known",
-            "nodename nor servname",
-            "no such host is known",
-            "temporary failure in name resolution",
-        ]
-        .iter()
-        .any(|reason| lower.contains(reason))
-        {
-            return client_status::error("dns_failed", message);
-        }
         let error = client_status::error_from_message(message);
         if stage == "closed" && error["code"] == "other" {
             client_status::error("closed", message)
@@ -299,8 +286,14 @@ mod tests {
             ("TCP connection race timed out", "connect_timeout"),
             ("TLS certificate failed", "tls_failed"),
             ("WebSocket handshake failed", "ws_failed"),
+            // Before "websocket", so a websocket that could not resolve or timed out says why.
+            ("WebSocket error: failed to lookup address information", "dns_failed"),
+            ("Failed to look up host for example.com", "dns_failed"),
+            ("WebSocket error: deadline has elapsed", "connect_timeout"),
         ] {
             assert_eq!(failure("rendezvous", message)["code"], code);
+            // The registration reports through the same words.
+            assert_eq!(client_status::error_from_message(message)["code"], code);
         }
         assert_eq!(transport_name("UDP"), "udp_punch");
         assert_eq!(transport_name("TCP"), "tcp");
