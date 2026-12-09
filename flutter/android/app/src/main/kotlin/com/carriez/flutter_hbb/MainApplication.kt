@@ -59,7 +59,7 @@ class MainApplication : Application() {
                 JSONObject.NULL
             }
             JSONObject().apply {
-                put("screen", MainService.isStart)
+                put("screen", MainService.isReady)
                 put("input", InputService.isOpen)
                 put("battery_opt", batteryOpt)
             }.toString()

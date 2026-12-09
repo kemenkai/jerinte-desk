@@ -1,12 +1,16 @@
 //! Events that can come in bursts (a peer guessing passwords, a peer that keeps asking for a
-//! relay that fails) are merged: per key, the first goes at once with `count` 1, and the ones
-//! after it within a minute go as one event at the minute's end, with their `count`. Under a
-//! steady stream that is one event a minute per key.
+//! relay that fails) are merged: per key, the first `IMMEDIATE` of a minute go at once with
+//! `count` 1, and the ones after them go as one event at the minute's end, with their `count`.
+//! Under a steady stream that is one event a minute per key. A few mistyped passwords thus go
+//! out before a process that ends soon after (the desktop service restarts after a session)
+//! could lose them.
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 pub(super) const WINDOW_MS: u64 = 60_000;
+/// Occurrences per key and minute that go at once, before merging starts.
+pub(super) const IMMEDIATE: u64 = 3;
 /// Keys of a peer tracked at once; past that, a new peer is merged under no peer, so that peers
 /// made up on the spot cannot grow this without bound (the keys of no peer are a handful: one per
 /// type and reason).
@@ -19,8 +23,10 @@ struct Window {
     opened_ms: u64,
     /// The fields of the last event merged, `count` aside.
     fields: Value,
-    /// Merged since the window opened, not counting the one that opened it.
+    /// Merged since the window opened, not counting the ones that went at once.
     count: u64,
+    /// Gone at once in this window.
+    sent: u64,
 }
 
 #[derive(Default)]
@@ -49,15 +55,21 @@ impl Coalescer {
         }
         match self.windows.get_mut(&key) {
             Some(window) if now_ms.saturating_sub(window.opened_ms) < WINDOW_MS => {
+                if window.sent < IMMEDIATE {
+                    window.sent += 1;
+                    return Some(with_count(fields, 1));
+                }
                 window.count += 1;
                 window.fields = fields;
                 None
             }
             Some(window) => {
-                // A window past its end that `due` has not taken yet: what it holds goes first.
+                // A window past its end that `due` has not taken yet: what it holds goes first,
+                // and a burst still going on gets nothing at once in the new minute.
                 let held = window.count;
                 window.opened_ms = now_ms;
                 window.count = 0;
+                window.sent = if held > 0 { IMMEDIATE } else { 1 };
                 window.fields = fields.clone();
                 Some(with_count(fields, held + 1))
             }
@@ -68,6 +80,7 @@ impl Coalescer {
                         opened_ms: now_ms,
                         fields: fields.clone(),
                         count: 0,
+                        sent: 1,
                     },
                 );
                 Some(with_count(fields, 1))
@@ -89,6 +102,8 @@ impl Coalescer {
             out.push((*kind, with_count(window.fields.clone(), window.count)));
             window.opened_ms = now_ms;
             window.count = 0;
+            // Still a burst: its next minute merges from the first.
+            window.sent = IMMEDIATE;
             true
         });
         out
@@ -112,13 +127,22 @@ mod tests {
     }
 
     #[test]
-    fn a_burst_goes_as_the_first_and_then_one_a_minute() {
+    fn a_burst_goes_as_the_first_few_and_then_one_a_minute() {
         let mut merged = Coalescer::default();
-        let first = merged
-            .record("in_reject", "1", "password", reject("1", "password"), 0)
-            .unwrap();
-        assert_eq!(first["count"], 1);
-        for t in 1..=9 {
+        // The first `IMMEDIATE` of a minute go at once, one by one.
+        for t in 0..IMMEDIATE {
+            let sent = merged
+                .record(
+                    "in_reject",
+                    "1",
+                    "password",
+                    reject("1", "password"),
+                    t * 1_000,
+                )
+                .unwrap();
+            assert_eq!(sent["count"], 1);
+        }
+        for t in IMMEDIATE..=9 {
             assert!(merged
                 .record(
                     "in_reject",
@@ -142,7 +166,7 @@ mod tests {
         assert_eq!(due[0].0, "in_reject");
         assert_eq!(
             due[0].1,
-            json!({"peer": "1", "reason": "password", "count": 9})
+            json!({"peer": "1", "reason": "password", "count": 10 - IMMEDIATE})
         );
         // The burst goes on: merged into the next minute, not sent one by one.
         assert!(merged
@@ -179,6 +203,13 @@ mod tests {
         merged.record("in_failed", "", "relay", fields.clone(), 0);
         merged.record("in_failed", "", "relay", fields.clone(), 10);
         merged.record("in_failed", "", "relay", fields.clone(), 20);
+        // Past the ones that go at once, two are held.
+        assert!(merged
+            .record("in_failed", "", "relay", fields.clone(), 30)
+            .is_none());
+        assert!(merged
+            .record("in_failed", "", "relay", fields.clone(), 40)
+            .is_none());
         // `due` did not run in time: the two held are counted with this one.
         let sent = merged
             .record("in_failed", "", "relay", fields, WINDOW_MS + 5)
@@ -196,18 +227,20 @@ mod tests {
                 .record("in_reject", &peer, "password", reject(&peer, "password"), 0)
                 .is_some());
         }
-        // Over the bound: merged under no peer, the first of them still going at once.
-        let sent = merged
-            .record(
-                "out_login_error",
-                "x",
-                "password",
-                json!({"peer": "x", "code": "password"}),
-                0,
-            )
-            .unwrap();
-        assert!(sent.get("peer").is_none());
-        assert_eq!(sent["count"], 1);
+        // Over the bound: merged under no peer, the first few of them still going at once.
+        for peer in ["u", "v", "x"] {
+            let sent = merged
+                .record(
+                    "out_login_error",
+                    peer,
+                    "password",
+                    json!({"peer": peer, "code": "password"}),
+                    0,
+                )
+                .unwrap();
+            assert!(sent.get("peer").is_none());
+            assert_eq!(sent["count"], 1);
+        }
         for peer in ["y", "z"] {
             assert!(merged
                 .record(

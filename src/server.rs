@@ -395,7 +395,7 @@ async fn identity_handshake(stream: &mut Stream, secure: bool) -> ResultType<()>
                 }
             }
             None => {
-                bail!("Failed to receive public key");
+                bail!(RELAY_PEER_NEVER_CAME);
             }
         }
     }
@@ -449,6 +449,9 @@ pub(crate) async fn accept_connection_on_timeout(
     }
 }
 
+/// What a relayed connection ends with when the peer never sent its key on it.
+const RELAY_PEER_NEVER_CAME: &str = "Failed to receive public key";
+
 pub async fn create_relay_connection(
     server: ServerPtr,
     relay_server: String,
@@ -469,7 +472,11 @@ pub async fn create_relay_connection(
     )
     .await
     {
-        crate::client_status::in_failed("relay", &format!("{err:#}"));
+        // A relay the peer never came to (it took another path, or gave up) failed nothing here.
+        let err_text = format!("{err:#}");
+        if !err_text.contains(RELAY_PEER_NEVER_CAME) {
+            crate::client_status::in_failed("relay", &err_text);
+        }
         log::error!(
             "Failed to create relay connection for {} with uuid {}: {}",
             peer_addr,
