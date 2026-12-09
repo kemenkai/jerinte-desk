@@ -567,12 +567,12 @@ fn flush_merged(ingress: &Ingress) {
     }
 }
 
-/// Whether the app reaches the service it would hand incoming connections to (desktop only).
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 /// The service as the app sees it: 0 not known, 1 down, 2 up. Kept outside `Ingress` so a state
 /// told before the reports start is not lost.
 pub(super) static SERVICE_UP: AtomicU8 = AtomicU8::new(0);
 
+/// Whether the app reaches the service it would hand incoming connections to (desktop only).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn set_service_up(up: bool) {
     let value = if up { 2 } else { 1 };
     if SERVICE_UP.swap(value, Ordering::AcqRel) != value {
