@@ -403,6 +403,10 @@ pub struct Connection {
     /// Counted in the status report's inbound sessions; ended exactly once, by `on_close` or,
     /// failing that, by `drop`.
     status_in_recorded: bool,
+    /// Told to the status report as turned away (`in_reject`): its end is not told again.
+    status_in_rejected: bool,
+    /// Someone on this side was asked to accept it.
+    status_in_asked: bool,
     last_test_delay: Option<Instant>,
     // What the path delivers, from the probes: the video written to the stream so far, and the
     // probes that are out, each with how much of it was written when it went out.
@@ -1070,6 +1074,8 @@ impl Connection {
             relayed,
             status_transport,
             status_in_recorded: false,
+            status_in_rejected: false,
+            status_in_asked: false,
             last_test_delay: None,
             video_bytes_sent: 0,
             video_bytes_ack: VideoBytesAckState::default(),
@@ -2678,6 +2684,7 @@ impl Connection {
                 }
             }
             if !msg.is_empty() {
+                self.status_in_reject("other");
                 res.set_error(msg);
                 let mut msg_out = Message::new();
                 msg_out.set_login_response(res);
@@ -2810,6 +2817,8 @@ impl Connection {
         self.send(msg_out).await;
         if logged_in {
             self.status_in_start(auth_conn_type);
+        } else {
+            self.status_in_reject("other");
         }
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
@@ -2991,6 +3000,7 @@ impl Connection {
     }
 
     fn try_start_cm(&mut self, peer_id: String, name: String, authorized: bool) {
+        self.status_in_asked |= !authorized;
         self.send_to_cm(ipc::Data::Login {
             id: self.inner.id(),
             is_file_transfer: self.file_transfer.is_some(),
@@ -3035,9 +3045,13 @@ impl Connection {
     }
 
     async fn send_login_error<T: std::string::ToString>(&mut self, err: T) {
+        let err = err.to_string();
+        if let Some(reason) = status_reject_reason(&err) {
+            self.status_in_reject(reason);
+        }
         let mut msg_out = Message::new();
         let mut res = LoginResponse::new();
-        res.set_error(err.to_string());
+        res.set_error(err);
         res.trusted_device_v2_supported =
             self.lr.trusted_device_v2_supported && self.trusted_device.is_some();
         msg_out.set_login_response(res);
@@ -6166,6 +6180,30 @@ impl Connection {
         );
     }
 
+    /// Tells the status report this connection was turned away (`in_reject`). Never waits.
+    fn status_in_reject(&mut self, reason: &'static str) {
+        self.status_in_rejected = true;
+        crate::client_status::in_reject(&self.lr.my_id, reason);
+    }
+
+    /// A connection that asked to log in and ends without having done so is told as turned
+    /// away, once, unless it was told so already: `denied` when someone here was asked to accept
+    /// it and it was closed from here, `closed_before_login` otherwise. One
+    /// that never asked (a path that lost a race, a further path of a session) is not told.
+    fn status_in_end_unlogged(&mut self, reason: &str) {
+        if self.authorized || self.status_in_rejected || self.lr.my_id.is_empty() {
+            return;
+        }
+        // Only a close from the connection manager is someone here saying no: a login that timed
+        // out may be the peer giving up at its own password prompt.
+        let why = if self.status_in_asked && reason == "connection manager" {
+            "denied"
+        } else {
+            "closed_before_login"
+        };
+        self.status_in_reject(why);
+    }
+
     async fn on_close(&mut self, reason: &str, lock: bool) {
         if self.closed {
             return;
@@ -6173,6 +6211,8 @@ impl Connection {
         self.closed = true;
         if std::mem::take(&mut self.status_in_recorded) {
             crate::client_status::in_end(self.inner.id(), reason);
+        } else {
+            self.status_in_end_unlogged(reason);
         }
         video_service::inflight::remove_connection(self.inner.id());
         // If voice A,B -> C, and A,B has voice call
@@ -7708,6 +7748,8 @@ impl Drop for Connection {
         // Ended without `on_close`: the task was cancelled.
         if std::mem::take(&mut self.status_in_recorded) {
             crate::client_status::in_end(self.inner.id(), "aborted");
+        } else {
+            self.status_in_end_unlogged("aborted");
         }
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
@@ -8119,6 +8161,25 @@ mod raii {
     }
 }
 
+/// What a login error this side sends says to the status report (`in_reject`'s reason): `None`
+/// for the prompts (a password or a code asked for, a click awaited), which turn nobody away.
+/// Only the reason goes to the report, never the words.
+fn status_reject_reason(error: &str) -> Option<&'static str> {
+    use crate::client::{
+        LOGIN_MSG_2FA_WRONG, LOGIN_MSG_NO_PASSWORD_ACCESS, LOGIN_MSG_PASSWORD_EMPTY,
+        LOGIN_MSG_PASSWORD_WRONG, REQUIRE_2FA,
+    };
+    Some(match error {
+        LOGIN_MSG_PASSWORD_EMPTY | REQUIRE_2FA | LOGIN_MSG_NO_PASSWORD_ACCESS => return None,
+        LOGIN_MSG_PASSWORD_WRONG | LOGIN_MSG_2FA_WRONG => "password",
+        "Your ip is blocked by the peer" | "Your ID is blocked by the peer" => "blocked",
+        "Please try 1 minute later" => "too_many",
+        _ if error.starts_with("Too many wrong attempts") => "too_many",
+        _ if error.starts_with("No permission of") => "no_permission",
+        _ => "other",
+    })
+}
+
 // An empty whitelist allows everyone.
 //
 // A peer connecting across servers reports `<its id>@<its own server>` (see
@@ -8211,6 +8272,32 @@ pub(crate) mod test {
 
     fn unauthorized_count() -> usize {
         UNAUTHORIZED_CONNS.lock().unwrap().len()
+    }
+
+    #[test]
+    fn login_errors_name_their_reject_reason_and_prompts_none() {
+        for prompt in [
+            crate::client::LOGIN_MSG_PASSWORD_EMPTY,
+            crate::client::REQUIRE_2FA,
+            crate::client::LOGIN_MSG_NO_PASSWORD_ACCESS,
+        ] {
+            assert_eq!(status_reject_reason(prompt), None, "{prompt}");
+        }
+        for (error, reason) in [
+            (crate::client::LOGIN_MSG_PASSWORD_WRONG, "password"),
+            (crate::client::LOGIN_MSG_2FA_WRONG, "password"),
+            ("Your ip is blocked by the peer", "blocked"),
+            ("Your ID is blocked by the peer", "blocked"),
+            ("Too many wrong attempts", "too_many"),
+            ("Too many wrong attempts for IPv6 prefix /64", "too_many"),
+            ("Please try 1 minute later", "too_many"),
+            ("No permission of file transfer", "no_permission"),
+            ("No permission of IP tunneling", "no_permission"),
+            (crate::client::LOGIN_MSG_OFFLINE, "other"),
+            ("Connection not allowed", "other"),
+        ] {
+            assert_eq!(status_reject_reason(error), Some(reason), "{error}");
+        }
     }
 
     #[test]

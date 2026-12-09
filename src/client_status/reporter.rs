@@ -3,6 +3,10 @@ use hbb_common::config::Config;
 use serde_json::json;
 use std::{io::Read, time::Duration};
 
+/// The snapshot is built again at least this often, for what changes with no hook to say so
+/// (the NAT type, options read from the config).
+const REBUILD_EVERY: Duration = Duration::from_secs(30);
+
 struct Source {
     name: &'static str,
     ack: u64,
@@ -13,6 +17,19 @@ struct Source {
     figures: Option<u64>,
     retry_at: Option<Instant>,
     failures: usize,
+    /// What the next request leaves out, after the API refused one as malformed.
+    leave: protocol::Leave,
+}
+
+/// What a request carried, to take its answer by.
+struct Sent {
+    events: usize,
+    /// The last event's `seq`, when it carried any.
+    last_seq: Option<u64>,
+    /// It carried the snapshot with these hashes.
+    full: bool,
+    hash: u64,
+    figures: u64,
 }
 
 impl Source {
@@ -26,6 +43,7 @@ impl Source {
             figures: None,
             retry_at: None,
             failures: 0,
+            leave: protocol::Leave::Nothing,
         }
     }
 
@@ -36,6 +54,105 @@ impl Source {
         self.retry_at = None;
         self.failures = 0;
         self.last_attempt = None;
+        self.leave = protocol::Leave::Nothing;
+    }
+
+    fn snapshot_taken(&mut self, sent: &Sent, at: Instant) {
+        self.hash = Some(sent.hash);
+        self.figures = Some(sent.figures);
+        self.last_snapshot = Some(at);
+    }
+
+    fn back_off(&mut self, delay: Duration, at: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = at
+            .checked_add(delay)
+            .or_else(|| at.checked_add(Duration::from_secs(120)));
+    }
+
+    /// Takes the answer, given at `at`, to a request that carried `sent`. Returns until when the
+    /// API is left alone when it does not take reports; the events given up for a 400 are counted
+    /// in `dropped`.
+    fn answered(
+        &mut self,
+        outcome: protocol::Response,
+        sent: &Sent,
+        at: Instant,
+        dropped: &AtomicU64,
+    ) -> Option<Instant> {
+        match outcome {
+            protocol::Response::Success(ack) => {
+                if self.failures > 0 || self.leave != protocol::Leave::Nothing {
+                    hbb_common::log::info!("[STATUS] {} reports go through again", self.name);
+                }
+                if let Some(sent_max) = sent.last_seq {
+                    self.ack = self.ack.max(ack.min(sent_max));
+                }
+                self.retry_at = None;
+                self.failures = 0;
+                self.leave = protocol::Leave::Nothing;
+                if sent.full {
+                    self.snapshot_taken(sent, at);
+                }
+            }
+            protocol::Response::Unsupported => {
+                return Some(at + protocol::UNSUPPORTED_FOR);
+            }
+            protocol::Response::Rejected(delay) => {
+                if self.leave == protocol::Leave::Nothing {
+                    hbb_common::log::info!(
+                        "[STATUS] {} report refused as malformed: what it carried is given up",
+                        self.name
+                    );
+                }
+                let (leave, wait) = protocol::Leave::after_rejected(sent.last_seq.is_some());
+                if let Some(sent_max) = sent.last_seq {
+                    self.ack = self.ack.max(sent_max);
+                    dropped.fetch_add(sent.events as u64, Ordering::Relaxed);
+                } else if sent.full {
+                    // Not sent again until it changes, or the routine snapshot is due.
+                    self.snapshot_taken(sent, at);
+                }
+                self.leave = leave;
+                if wait {
+                    self.back_off(delay, at);
+                }
+            }
+            protocol::Response::Retry(delay) => {
+                if self.failures == 0 {
+                    hbb_common::log::info!(
+                        "[STATUS] {} report failed, retrying in {}s",
+                        self.name,
+                        delay.as_secs()
+                    );
+                }
+                self.back_off(delay, at);
+            }
+        }
+        None
+    }
+}
+
+/// The snapshot as last built, with its hashes.
+struct Built {
+    value: Value,
+    hash: u64,
+    figures: u64,
+    at: Instant,
+}
+
+/// What the snapshot shows that changes with no hook to say so, read every round: a change
+/// builds the snapshot again at once. Whether the device is online, and whether this process
+/// serves connections.
+fn probe() -> (bool, bool) {
+    (hbb_common::config::get_online_state() > 0, host_running())
+}
+
+fn nat_name(nat_type: i32) -> &'static str {
+    match nat_type {
+        1 => "asymmetric",
+        2 => "symmetric",
+        _ => "unknown",
     }
 }
 
@@ -44,6 +161,7 @@ fn snapshot(
     reg: &Value,
     last: &Value,
     sys: Option<Value>,
+    perm: Option<Value>,
     ingress: &Ingress,
 ) -> Value {
     let mut roles = Vec::new();
@@ -59,7 +177,8 @@ fn snapshot(
     } else {
         Value::Null
     };
-    let reg = registration_snapshot(reg, hbb_common::config::get_online_state());
+    let mut reg = registration_snapshot(reg, hbb_common::config::get_online_state());
+    reg["nat"] = json!(nat_name(Config::get_nat_type()));
     let mut value = json!({
         "client": {"ver": crate::VERSION, "platform": platform(), "edition": edition(), "roles": roles, "fg": fg},
         "entry": entry, "reg": reg,
@@ -82,6 +201,17 @@ fn snapshot(
     }
     if let Some(sys) = sys {
         value["sys"] = sys;
+    }
+    if let Some(perm) = perm {
+        value["perm"] = perm;
+    }
+    // The app's view of the service it hands incoming connections to (desktop only).
+    if APP.load(Ordering::Acquire) && !cfg!(any(target_os = "android", target_os = "ios")) {
+        value["svc_up"] = match super::SERVICE_UP.load(Ordering::Acquire) {
+            2 => json!(true),
+            1 => json!(false),
+            _ => Value::Null,
+        };
     }
     fit_snapshot(&mut value);
     value
@@ -216,8 +346,13 @@ pub(super) fn run() {
     let mut foreground = FOREGROUND.load(Ordering::Acquire);
     let mut held: Option<&'static str> = None;
     let mut sys = sys::Sampler::new();
+    let mut built: Option<Built> = None;
+    let mut probed = None;
+    let mut client = crate::hbbs_http::StatusHttpClient::default();
     loop {
         let now = Instant::now();
+        // Merged events go to the buffer even while reports are held, as any other event.
+        flush_merged(ingress);
         while let Some(value) = ingress.entry.pop() {
             entry = value;
         }
@@ -280,14 +415,44 @@ pub(super) fn run() {
         }
         if hold.is_none() {
             if let Some(url) = protocol::status_url(&api_base) {
+                let probe = probe();
                 // Read here, never while held: a device in the background is left alone.
-                sys.refresh(
+                let sampled = sys.refresh(
                     now,
                     &api_base,
                     ingress.net_changed.swap(false, Ordering::AcqRel),
+                    probe.1,
                 );
-                let snapshot = snapshot(&entry, &reg, &out_last, sys.value(), ingress);
-                let (hash, figures) = protocol::snapshot_hashes(&snapshot);
+                // Taken first, so that a hook running meanwhile marks the next round.
+                let dirty = DIRTY.swap(false, Ordering::AcqRel)
+                    | sampled
+                    | (probed != Some(probe))
+                    | built
+                        .as_ref()
+                        .map_or(true, |built| now.duration_since(built.at) >= REBUILD_EVERY);
+                probed = Some(probe);
+                if dirty {
+                    let value = snapshot(&entry, &reg, &out_last, sys.value(), sys.perm(), ingress);
+                    let (hash, figures) = protocol::snapshot_hashes(&value);
+                    built = Some(Built {
+                        value,
+                        hash,
+                        figures,
+                        at: now,
+                    });
+                }
+                // Built in this round at the latest.
+                let Some(Built {
+                    value: snapshot,
+                    hash,
+                    figures,
+                    ..
+                }) = built.as_ref()
+                else {
+                    std::thread::park_timeout(Duration::from_secs(1));
+                    continue;
+                };
+                let (hash, figures) = (*hash, *figures);
                 for source in &mut sources {
                     if !enabled(source.name) {
                         continue;
@@ -304,14 +469,19 @@ pub(super) fn run() {
                     }
                     let (events, dropped) = {
                         let buffer = ingress.events();
-                        (buffer.batch_after(source.ack), buffer.dropped())
+                        let events = if source.leave.carries_events() {
+                            buffer.batch_after(source.ack)
+                        } else {
+                            Vec::new()
+                        };
+                        (events, buffer.dropped())
                     };
-                    let (full, interval) = protocol::plan(
+                    let (full, interval) = source.leave.plan(protocol::plan(
                         source.hash != Some(hash),
                         source.figures != Some(figures),
                         source.last_snapshot.map(|at| now.duration_since(at)),
                         !events.is_empty(),
-                    );
+                    ));
                     if !resumed
                         && source
                             .last_attempt
@@ -336,46 +506,19 @@ pub(super) fn run() {
                         _ => continue,
                     };
                     source.last_attempt = Some(Instant::now());
-                    let outcome = send(&url, bytes, source.failures);
-                    let finished = Instant::now();
-                    match outcome {
-                        protocol::Response::Success(ack) => {
-                            if source.failures > 0 {
-                                hbb_common::log::info!(
-                                    "[STATUS] {} reports go through again",
-                                    source.name
-                                );
-                            }
-                            if let Some(sent_max) =
-                                events.last().and_then(|event| event["seq"].as_u64())
-                            {
-                                source.ack = source.ack.max(ack.min(sent_max));
-                            }
-                            source.retry_at = None;
-                            source.failures = 0;
-                            if full {
-                                source.hash = Some(hash);
-                                source.figures = Some(figures);
-                                source.last_snapshot = Some(finished);
-                            }
-                        }
-                        protocol::Response::Unsupported => {
-                            unsupported_until = Some(finished + Duration::from_secs(24 * 60 * 60));
-                            break;
-                        }
-                        protocol::Response::Retry(delay) => {
-                            if source.failures == 0 {
-                                hbb_common::log::info!(
-                                    "[STATUS] {} report failed, retrying in {}s",
-                                    source.name,
-                                    delay.as_secs()
-                                );
-                            }
-                            source.failures = source.failures.saturating_add(1);
-                            source.retry_at = finished
-                                .checked_add(delay)
-                                .or_else(|| finished.checked_add(Duration::from_secs(120)));
-                        }
+                    let outcome = send(&mut client, &url, bytes, source.failures);
+                    let sent = Sent {
+                        events: events.len(),
+                        last_seq: events.last().and_then(|event| event["seq"].as_u64()),
+                        full,
+                        hash,
+                        figures,
+                    };
+                    if let Some(until) =
+                        source.answered(outcome, &sent, Instant::now(), &ingress.dropped)
+                    {
+                        unsupported_until = Some(until);
+                        break;
                     }
                 }
             }
@@ -384,9 +527,14 @@ pub(super) fn run() {
     }
 }
 
-fn send(url: &str, body: Vec<u8>, failures: usize) -> protocol::Response {
+fn send(
+    client: &mut crate::hbbs_http::StatusHttpClient,
+    url: &str,
+    body: Vec<u8>,
+    failures: usize,
+) -> protocol::Response {
     let response = (|| -> hbb_common::ResultType<_> {
-        let client = crate::hbbs_http::create_status_http_client(url)?;
+        let client = client.get(url)?;
         let response = client
             .post(url)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -413,6 +561,8 @@ fn send(url: &str, body: Vec<u8>, failures: usize) -> protocol::Response {
             protocol::classify_response(status, retry.as_deref(), &bytes, failures)
         }
         Err(err) => {
+            // A connection kept from before may be what failed: the next request starts afresh.
+            client.reset();
             if failures == 0 {
                 hbb_common::log::info!(
                     "[STATUS] the API is unreachable: {}",
@@ -463,7 +613,7 @@ mod tests {
             "error": {"code": "other", "msg": message}
         });
         let last = json!({"peer": peer, "error": {"code": "other", "msg": message}});
-        let value = snapshot(&entry, &reg, &last, None, &ingress);
+        let value = snapshot(&entry, &reg, &last, None, None, &ingress);
         assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
         assert_eq!(value["reg"]["state"], "stopped");
         assert_eq!(value["out"]["last"]["peer"], peer);
@@ -492,7 +642,7 @@ mod tests {
         let entry = json!({"name": message, "verified": true});
         let reg = json!({"state": "registered", "host_port": message});
         let last = json!({"peer": peer});
-        let value = snapshot(&entry, &reg, &last, None, &ingress);
+        let value = snapshot(&entry, &reg, &last, None, None, &ingress);
         assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
         // Sessions were shed from the end, and strings were left whole.
         assert_eq!(value["entry"]["name"], message);
@@ -509,11 +659,168 @@ mod tests {
         let message = "x".repeat(1500);
         let entry = json!({"name": message, "verified": true});
         let reg = json!({"state": "registered", "host_port": message, "error": {"code": "other", "msg": message}});
-        let value = snapshot(&entry, &reg, &last, None, &ingress);
+        let value = snapshot(&entry, &reg, &last, None, None, &ingress);
         assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
         assert_eq!(value["in"]["sessions"], json!([]));
         assert_eq!(value["out"]["quality"], json!([]));
         assert_ne!(value["entry"]["name"], message);
         assert_eq!(value["out"]["last"]["peer"], peer);
+    }
+
+    #[test]
+    fn a_snapshot_at_its_largest_fits_without_cutting_what_matters() {
+        let ingress = Ingress::new(protocol::EventBuffer::default(), 0);
+        super::SERVICE_UP.store(1, Ordering::Release);
+        let peer = "9".repeat(100);
+        let relay = format!("{}:21117", "r".repeat(MAX_RELAY_CHARS));
+        let relay = relay_address(&relay);
+        {
+            let mut inbound = lock(&ingress.inbound);
+            for conn_id in 1..=inbound::MAX_LISTED as i32 {
+                inbound.start(
+                    i32::MAX - conn_id,
+                    &peer,
+                    "file_transfer",
+                    "udp_punch",
+                    Some(false),
+                    u64::MAX,
+                );
+            }
+        }
+        {
+            let mut quality = lock(&ingress.out_quality);
+            for key in 1..=MAX_OUT_QUALITY as u64 {
+                quality.insert(
+                    key,
+                    json!({
+                        "peer": peer, "codec": "x".repeat(32), "transport": "relay",
+                        "direct": false, "rtt_ms": u32::MAX, "fps": u32::MAX,
+                        "kbps": u32::MAX, "target_kbps": u32::MAX, "lowered": true,
+                        "relay": relay
+                    }),
+                );
+            }
+        }
+        let message = "界".repeat(300);
+        let entry = json!({"name": message, "verified": false});
+        let reg = json!({
+            "state": "connecting", "via": "wss", "host_port": "h".repeat(300),
+            "error": {"code": "connect_timeout", "msg": message}
+        });
+        let last = json!({
+            "peer": peer, "stage": "rendezvous", "result": "failed",
+            "error": {"code": "connect_timeout", "msg": message}, "transport": "relay",
+            "direct": false, "connect_ms": u64::MAX, "t_ms": u64::MAX, "relay": relay
+        });
+        let sys = json!({
+            "cpu_pct": 100, "mem_pct": 100, "mem_total_mb": u64::MAX, "net": "cellular"
+        });
+        let perm = json!({
+            "screen": false, "input": false, "display": "wayland", "locked": false,
+            "installed": false, "battery_opt": false
+        });
+        let value = snapshot(&entry, &reg, &last, Some(sys), Some(perm.clone()), &ingress);
+        assert!(serde_json::to_vec(&value).unwrap().len() <= 4096);
+        // What says why a device cannot be reached or controlled is all there.
+        assert_eq!(value["perm"], perm);
+        // Only an app process names the service; tests do not start one.
+        if APP.load(Ordering::Acquire) {
+            assert_eq!(value["svc_up"], false);
+        }
+        assert!(value["reg"]["nat"].is_string());
+        assert_eq!(value["out"]["last"]["peer"], peer);
+        assert_eq!(value["out"]["last"]["relay"], relay);
+        assert_eq!(value["in"]["active"], inbound::MAX_LISTED);
+        assert_eq!(value["sys"]["net"], "cellular");
+        assert!(depth(&value) <= 4);
+    }
+
+    fn depth(value: &Value) -> usize {
+        match value {
+            Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+            Value::Array(values) => 1 + values.iter().map(depth).max().unwrap_or(0),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn nat_types_are_named() {
+        assert_eq!(nat_name(0), "unknown");
+        assert_eq!(nat_name(1), "asymmetric");
+        assert_eq!(nat_name(2), "symmetric");
+        assert_eq!(nat_name(-1), "unknown");
+    }
+
+    fn sent(events: usize, full: bool) -> Sent {
+        Sent {
+            events,
+            last_seq: (events > 0).then_some(10 + events as u64),
+            full,
+            hash: 7,
+            figures: 8,
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_the_protocol_s_is_retried_and_a_missing_api_rests_an_hour() {
+        let dropped = AtomicU64::new(0);
+        let at = Instant::now();
+        let mut source = Source::new("app");
+        let outcome = protocol::classify_response(200, None, b"<html>ok</html>", 0);
+        assert_eq!(source.answered(outcome, &sent(2, true), at, &dropped), None);
+        assert_eq!(source.retry_at, Some(at + Duration::from_secs(30)));
+        assert_eq!(source.failures, 1);
+        // Nothing was taken: the events and the snapshot go again.
+        assert_eq!(source.ack, 0);
+        assert_eq!(source.hash, None);
+        let outcome = protocol::classify_response(404, None, b"", 1);
+        assert_eq!(
+            source.answered(outcome, &sent(0, false), at, &dropped),
+            Some(at + Duration::from_secs(3600))
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_malformed_request_is_never_sent_again_as_it_was() {
+        let dropped = AtomicU64::new(0);
+        let at = Instant::now();
+        let mut source = Source::new("service");
+        let rejected = || protocol::classify_response(400, None, b"", 0);
+        // With events: they are given up (and counted), the snapshot alone goes next, at once.
+        assert_eq!(
+            source.answered(rejected(), &sent(3, true), at, &dropped),
+            None
+        );
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+        assert_eq!(source.ack, 13);
+        assert_eq!(source.leave, protocol::Leave::Events);
+        assert_eq!(source.retry_at, None);
+        assert_eq!(source.hash, None);
+        // The snapshot alone refused: given up until it changes, a light report next, later.
+        assert_eq!(
+            source.answered(rejected(), &sent(0, true), at, &dropped),
+            None
+        );
+        assert_eq!(source.leave, protocol::Leave::Everything);
+        assert_eq!(source.hash, Some(7));
+        assert_eq!(source.retry_at, Some(at + Duration::from_secs(30)));
+        // A light report refused: it waits longer each time.
+        let outcome = protocol::classify_response(400, None, b"", source.failures);
+        assert_eq!(
+            source.answered(outcome, &sent(0, false), at, &dropped),
+            None
+        );
+        assert_eq!(source.leave, protocol::Leave::Everything);
+        assert_eq!(source.retry_at, Some(at + Duration::from_secs(60)));
+        assert_eq!(dropped.load(Ordering::Relaxed), 3);
+        // Through again: events and snapshots as usual.
+        let outcome = protocol::classify_response(200, None, br#"{"ok":true,"ack":13}"#, 2);
+        assert_eq!(
+            source.answered(outcome, &sent(0, false), at, &dropped),
+            None
+        );
+        assert_eq!(source.leave, protocol::Leave::Nothing);
+        assert_eq!((source.failures, source.retry_at), (0, None));
     }
 }

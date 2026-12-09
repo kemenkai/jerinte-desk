@@ -125,7 +125,50 @@ impl EventBuffer {
 pub(super) enum Response {
     Success(u64),
     Unsupported,
+    /// 400: something the request carried is not taken, and it is not to go again as it was;
+    /// with the time to wait should what is left out next be refused too.
+    Rejected(Duration),
     Retry(Duration),
+}
+
+/// How long an API that does not take reports (404, 405, 410, 501) is left alone.
+pub(super) const UNSUPPORTED_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// What a request leaves out after the API refused one as malformed (400): a request with
+/// events gives them up and the next carries the snapshot alone; one without gives up its
+/// snapshot and the next is a light one. A request that goes through brings it back to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Leave {
+    #[default]
+    Nothing,
+    Events,
+    Everything,
+}
+
+impl Leave {
+    /// What the next request leaves out after one with events, or without, was refused; and
+    /// whether to wait first. Giving up the events alone goes on at the usual pace.
+    pub(super) fn after_rejected(had_events: bool) -> (Self, bool) {
+        if had_events {
+            (Leave::Events, false)
+        } else {
+            (Leave::Everything, true)
+        }
+    }
+
+    /// Whether the next request carries the snapshot and how long after the last attempt it may
+    /// go, given what `plan` says for it.
+    pub(super) fn plan(self, planned: (bool, Duration)) -> (bool, Duration) {
+        match self {
+            Leave::Nothing => planned,
+            Leave::Events => (true, Duration::from_secs(5)),
+            Leave::Everything => (false, planned.1),
+        }
+    }
+
+    pub(super) fn carries_events(self) -> bool {
+        self == Leave::Nothing
+    }
 }
 
 pub(super) fn classify_response(
@@ -143,10 +186,14 @@ pub(super) fn classify_response(
             }
         }
     }
-    if matches!(status, 404 | 405 | 410 | 501) || (200..300).contains(&status) {
+    if matches!(status, 404 | 405 | 410 | 501) {
         return Response::Unsupported;
     }
+    // A 2xx that is not the answer the protocol gives (a proxy's page, say) goes on as a failure.
     let backoff = 30_u64 << failures.min(2);
+    if status == 400 {
+        return Response::Rejected(Duration::from_secs(backoff));
+    }
     let retry_after = if status == 429 {
         retry_after.and_then(|value| {
             let value = value.trim();
@@ -461,16 +508,34 @@ mod tests {
             br#"{"ok":false,"ack":1}"#,
             br#"{"ok":true}"#,
             b"<html>unsupported</html>",
+            b"",
         ] {
-            assert_eq!(classify_response(200, None, body, 0), Response::Unsupported);
+            assert_eq!(
+                classify_response(200, None, body, 1),
+                Response::Retry(Duration::from_secs(60))
+            );
         }
-        for status in [201, 204, 299, 404, 405, 410, 501] {
+        // Only a 200 is the answer; another 2xx is retried, never taken as "not supported".
+        for status in [201, 204, 299] {
+            assert_eq!(
+                classify_response(status, None, br#"{"ok":true,"ack":1}"#, 0),
+                Response::Retry(Duration::from_secs(30))
+            );
+        }
+        for status in [404, 405, 410, 501] {
             assert_eq!(
                 classify_response(status, None, br#"{"ok":true,"ack":1}"#, 0),
                 Response::Unsupported
             );
         }
-        for status in [0, 302, 400, 403, 413, 429, 500, 503] {
+        assert_eq!(UNSUPPORTED_FOR, Duration::from_secs(3600));
+        for (failures, after_secs) in [(0, 30), (1, 60), (2, 120), (usize::MAX, 120)] {
+            assert_eq!(
+                classify_response(400, Some("5"), b"", failures),
+                Response::Rejected(Duration::from_secs(after_secs))
+            );
+        }
+        for status in [0, 302, 403, 413, 429, 500, 503] {
             for (failures, after_secs) in [(0, 30), (1, 60), (2, 120), (usize::MAX, 120)] {
                 assert_eq!(
                     classify_response(status, None, b"", failures),
@@ -594,6 +659,26 @@ mod tests {
             plan(false, false, Some(SNAPSHOT_EVERY - secs(1)), false),
             (false, secs(30))
         );
+    }
+
+    #[test]
+    fn a_refused_request_gives_up_its_events_then_its_snapshot() {
+        let secs = Duration::from_secs;
+        let routine = (false, secs(30));
+        // Events refused: given up, and the snapshot alone goes next, at the usual pace.
+        let (leave, wait) = Leave::after_rejected(true);
+        assert_eq!((leave, wait), (Leave::Events, false));
+        assert!(!leave.carries_events());
+        assert_eq!(leave.plan(routine), (true, secs(5)));
+        // The snapshot alone refused too: a light report next, after a wait.
+        let (leave, wait) = Leave::after_rejected(false);
+        assert_eq!((leave, wait), (Leave::Everything, true));
+        assert!(!leave.carries_events());
+        assert_eq!(leave.plan((true, secs(5))), (false, secs(5)));
+        assert_eq!(leave.plan(routine), routine);
+        // Nothing left out: as planned.
+        assert!(Leave::Nothing.carries_events());
+        assert_eq!(Leave::Nothing.plan((true, secs(5))), (true, secs(5)));
     }
 
     #[test]

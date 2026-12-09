@@ -1445,6 +1445,8 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
+            // The status report says whether the app reaches its service.
+            crate::client_status::set_service_up(true);
             let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
             loop {
                 tokio::select! {
@@ -1541,6 +1543,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                 }
             }
         }
+        crate::client_status::set_service_up(false);
         if !reconnect {
             OPTIONS
                 .lock()

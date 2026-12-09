@@ -383,7 +383,16 @@ impl<T: InvokeUiSession> Remote<T> {
                 } else {
                     stream_type
                 };
-                self.status.transport(stream_type, direct);
+                // Taken as `channel_monitor` takes it: the record's lock is not held with the
+                // handler's.
+                let record = self.handler.lc.read().unwrap().channel_record.clone();
+                let relay = record
+                    .lock()
+                    .unwrap()
+                    .relay
+                    .as_ref()
+                    .map(|relay| relay.dial.clone());
+                self.status.transport(stream_type, direct, relay);
                 self.handler
                     .set_connection_type(is_secured, direct, stream_type); // flutter -> connection_ready
                 // 阶段 1 连接路径遥测:记下实际走的传输/服务器/是否直连/建连耗时,供首个 RTT 合并打印。
@@ -2159,11 +2168,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     .union
                 {
                     Some(login_response::Union::Error(err)) => {
-                        if !self.handler.handle_login_error(&err) {
+                        let retry = self.handler.handle_login_error(&err);
+                        self.status.login_error(&err, retry);
+                        if !retry {
                             self.status.failed("login", &err);
                             return false;
                         }
-                        self.status.need_password();
                     }
                     Some(login_response::Union::PeerInfo(pi)) => {
                         let peer_version = pi.version.clone();

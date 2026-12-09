@@ -469,6 +469,7 @@ pub async fn create_relay_connection(
     )
     .await
     {
+        crate::client_status::in_failed("relay", &format!("{err:#}"));
         log::error!(
             "Failed to create relay connection for {} with uuid {}: {}",
             peer_addr,

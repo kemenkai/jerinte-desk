@@ -662,14 +662,22 @@ impl RendezvousMediator {
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {
-                    allow_err!(rz.handle_punch_hole(ph, server).await);
+                    let result = rz.handle_punch_hole(ph, server).await;
+                    if let Err(err) = &result {
+                        crate::client_status::in_failed("punch", &format!("{err:#}"));
+                    }
+                    allow_err!(result);
                 });
             }
             Some(rendezvous_message::Union::RequestRelay(rr)) => {
                 let rz = self.clone();
                 let server = server.clone();
                 tokio::spawn(async move {
-                    allow_err!(rz.handle_request_relay(rr, server).await);
+                    let result = rz.handle_request_relay(rr, server).await;
+                    if let Err(err) = &result {
+                        crate::client_status::in_failed("relay", &format!("{err:#}"));
+                    }
+                    allow_err!(result);
                 });
             }
             Some(rendezvous_message::Union::FetchLocalAddr(fla)) => {

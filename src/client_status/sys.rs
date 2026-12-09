@@ -1,5 +1,6 @@
-//! The machine's load and the kind of network it is on, for the snapshot's `sys`. Sampled on the
-//! reporter's own thread, never while reports are held.
+//! The machine's load and the kind of network it is on, for the snapshot's `sys`, and what the
+//! controlled side may do, for its `perm`. Sampled on the reporter's own thread, never while
+//! reports are held.
 
 use super::quality::round_percent;
 use hbb_common::sysinfo::System;
@@ -21,6 +22,8 @@ pub(super) struct Sampler {
     mem_total_mb: Option<u64>,
     net: Option<&'static str>,
     net_at: Option<Instant>,
+    /// Only while this process serves connections.
+    perm: Option<Value>,
 }
 
 impl Sampler {
@@ -34,14 +37,27 @@ impl Sampler {
             mem_total_mb: None,
             net: None,
             net_at: None,
+            perm: None,
         }
     }
 
-    /// Samples when due; `net_changed` looks at the network type again at once.
-    pub(super) fn refresh(&mut self, now: Instant, api_base: &str, net_changed: bool) {
+    /// Samples when due; `net_changed` looks at the network type again at once, and `host` (this
+    /// process serves connections) reads `perm` at once when it starts. Returns whether anything
+    /// was read.
+    pub(super) fn refresh(
+        &mut self,
+        now: Instant,
+        api_base: &str,
+        net_changed: bool,
+        host: bool,
+    ) -> bool {
         let due = self
             .sampled_at
             .map_or(true, |at| now.duration_since(at) >= SAMPLE_EVERY);
+        let perm_due = due || host != self.perm.is_some();
+        if perm_due {
+            self.perm = host.then(super::perm::sample);
+        }
         if due {
             self.sampled_at = Some(now);
             self.system.refresh_cpu_usage();
@@ -72,6 +88,11 @@ impl Sampler {
             self.net_at = Some(now);
             self.net = net_type(api_base);
         }
+        perm_due || net_due || net_changed
+    }
+
+    pub(super) fn perm(&self) -> Option<Value> {
+        self.perm.clone()
     }
 
     /// `None` before the first sample.
@@ -111,13 +132,17 @@ fn net_type(api_base: &str) -> Option<&'static str> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        interface_net_type(interface.if_type)
+        interface_net_type(interface.if_type, &interface.name)
     }
 }
 
-/// What the OS calls the interface; a tunnel, PPP or anything unnamed is no answer.
+/// What the OS calls the interface. A tunnel (a VPN's or a proxy's TUN; on macOS a `utun`, which
+/// the OS does not type) is `vpn`; PPP or anything unnamed is no answer.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
-fn interface_net_type(kind: default_net::interface::InterfaceType) -> Option<&'static str> {
+fn interface_net_type(
+    kind: default_net::interface::InterfaceType,
+    name: &str,
+) -> Option<&'static str> {
     use default_net::interface::InterfaceType::*;
     match kind {
         Ethernet | Ethernet3Megabit | FastEthernetT | FastEthernetFx | GigabitEthernet => {
@@ -125,13 +150,16 @@ fn interface_net_type(kind: default_net::interface::InterfaceType) -> Option<&'s
         }
         Wireless80211 => Some("wifi"),
         Wwanpp | Wwanpp2 | Wman => Some("cellular"),
+        Tunnel => Some("vpn"),
+        _ if cfg!(target_os = "macos") && name.starts_with("utun") => Some("vpn"),
         _ => None,
     }
 }
 
 /// Linux reports Wi-Fi as Ethernet in the interface's `type`, so sysfs is read instead (`root`
-/// is /sys/class/net). A wired one is a hardware interface of type 1: a bridge, veth or TUN has
-/// no `device`.
+/// is /sys/class/net). A TUN or TAP (a VPN's or a proxy's; `tun_flags`) or an interface with no
+/// link layer (type 65534, as WireGuard's) is `vpn`. A wired one is a hardware interface of
+/// type 1: a bridge, veth or TUN has no `device`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_net_type(root: &std::path::Path, name: &str) -> Option<&'static str> {
     if name.is_empty() || name.contains('/') || name == "." || name == ".." {
@@ -146,6 +174,9 @@ fn linux_net_type(root: &std::path::Path, name: &str) -> Option<&'static str> {
         return Some("cellular");
     }
     let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
+    if kind.trim() == "65534" || dir.join("tun_flags").exists() {
+        return Some("vpn");
+    }
     (kind.trim() == "1" && dir.join("device").exists()).then_some("wired")
 }
 
@@ -159,6 +190,7 @@ fn net_type(_api_base: &str) -> Option<&'static str> {
         "wired" => Some("wired"),
         "wifi" => Some("wifi"),
         "cellular" => Some("cellular"),
+        "vpn" => Some("vpn"),
         _ => None,
     }
 }
@@ -225,13 +257,24 @@ mod tests {
             &[],
         );
         root.interface("tun0", &[("type", "65534\n")], &[]);
+        // A proxy's TUN, named as it likes; a TAP says type 1, as Ethernet does.
+        root.interface(
+            "Mihomo",
+            &[("type", "65534\n"), ("tun_flags", "0x1001\n")],
+            &[],
+        );
+        root.interface("tap0", &[("type", "1\n"), ("tun_flags", "0x1002\n")], &[]);
+        root.interface("wg0", &[("type", "65534\n")], &[]);
         for (name, kind) in [
             ("wlan0", Some("wifi")),
             ("wlp2s0", Some("wifi")),
             ("wwan0", Some("cellular")),
             ("eth0", Some("wired")),
             ("br0", None),
-            ("tun0", None),
+            ("tun0", Some("vpn")),
+            ("Mihomo", Some("vpn")),
+            ("tap0", Some("vpn")),
+            ("wg0", Some("vpn")),
             ("missing0", None),
             ("", None),
             ("..", None),
@@ -241,6 +284,31 @@ mod tests {
         }
     }
 
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "ios")))]
+    #[test]
+    fn tunnels_are_vpn() {
+        use default_net::interface::InterfaceType;
+        assert_eq!(
+            interface_net_type(InterfaceType::Tunnel, "tun1"),
+            Some("vpn")
+        );
+        assert_eq!(
+            interface_net_type(InterfaceType::Ethernet, "en0"),
+            Some("wired")
+        );
+        assert_eq!(
+            interface_net_type(InterfaceType::Wireless80211, "en1"),
+            Some("wifi")
+        );
+        assert_eq!(interface_net_type(InterfaceType::Ppp, "ppp0"), None);
+        // macOS does not type its tunnels.
+        assert_eq!(
+            interface_net_type(InterfaceType::Unknown, "utun4"),
+            cfg!(target_os = "macos").then_some("vpn")
+        );
+        assert_eq!(interface_net_type(InterfaceType::Unknown, "bridge0"), None);
+    }
+
     #[test]
     fn the_first_cpu_reading_is_only_a_baseline() {
         let mut sampler = Sampler::new();
@@ -248,13 +316,20 @@ mod tests {
         let start = Instant::now();
         // An unparsable API base falls back to the default interface; whatever it is, sampling
         // must not fail.
-        sampler.refresh(start, "", false);
+        assert!(sampler.refresh(start, "", false, false));
         let first = sampler.value().unwrap();
         assert_eq!(first["cpu_pct"], Value::Null);
+        assert!(sampler.perm().is_none());
         // Not due yet: nothing is read again.
-        sampler.refresh(start + Duration::from_secs(1), "", false);
+        assert!(!sampler.refresh(start + Duration::from_secs(1), "", false, false));
         assert_eq!(sampler.value().unwrap(), first);
-        sampler.refresh(start + SAMPLE_EVERY, "", false);
+        // Serving connections from now: `perm` is read at once, and dropped when it stops.
+        assert!(sampler.refresh(start + Duration::from_secs(2), "", false, true));
+        assert_eq!(sampler.perm().unwrap().as_object().unwrap().len(), 6);
+        assert!(!sampler.refresh(start + Duration::from_secs(3), "", false, true));
+        assert!(sampler.refresh(start + Duration::from_secs(4), "", false, false));
+        assert!(sampler.perm().is_none());
+        assert!(sampler.refresh(start + SAMPLE_EVERY, "", false, false));
         let second = sampler.value().unwrap();
         if !sampler.system.cpus().is_empty() {
             assert!(second["cpu_pct"].as_u64().map_or(false, |pct| pct <= 100));

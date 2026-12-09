@@ -69,6 +69,21 @@ fn error_code(stage: &str, message: &str) -> &'static str {
     }
 }
 
+/// What a login error the peer sent says, for `out_login_error`: `None` for the prompts (a
+/// password or a code is asked for, or the peer waits for a click), which are no refusal.
+fn login_error_code(message: &str) -> Option<&'static str> {
+    use crate::client::{
+        LOGIN_MSG_2FA_WRONG, LOGIN_MSG_NO_PASSWORD_ACCESS, LOGIN_MSG_PASSWORD_EMPTY,
+        LOGIN_MSG_PASSWORD_WRONG, REQUIRE_2FA,
+    };
+    match message {
+        LOGIN_MSG_PASSWORD_EMPTY | REQUIRE_2FA | LOGIN_MSG_NO_PASSWORD_ACCESS => None,
+        LOGIN_MSG_PASSWORD_WRONG => Some("password"),
+        LOGIN_MSG_2FA_WRONG => Some("2fa"),
+        _ => Some("other"),
+    }
+}
+
 fn transport_name(stream_type: &str) -> &'static str {
     match stream_type {
         "UDP" | "IPv6" => "udp_punch",
@@ -121,6 +136,16 @@ impl State {
         true
     }
 
+    /// A refused login the user is asked to try again after: still before the session, so the
+    /// attempt goes on as one waiting for a password.
+    fn login_refused(&mut self) -> bool {
+        if !matches!(self, Self::Connecting | Self::NeedPassword) {
+            return false;
+        }
+        *self = Self::NeedPassword;
+        true
+    }
+
     fn connected(&mut self) -> bool {
         if !matches!(self, Self::Connecting | Self::NeedPassword) {
             return false;
@@ -146,6 +171,8 @@ struct Watch {
     codec: Option<String>,
     transport: &'static str,
     direct: bool,
+    /// The relay, when the video arrives through one.
+    relay: Option<String>,
     /// `None` until the first measuring window is over (and for a session with no video).
     quality: Option<client_status::Quality>,
     published: Option<Instant>,
@@ -158,6 +185,9 @@ impl Watch {
         fields["codec"] = json!(self.codec);
         fields["transport"] = json!(self.transport);
         fields["direct"] = json!(self.direct);
+        if let Some(relay) = &self.relay {
+            fields["relay"] = json!(relay);
+        }
         Some(fields)
     }
 
@@ -176,6 +206,8 @@ pub(super) struct Attempt {
     transport: &'static str,
     direct: bool,
     connect_ms: u64,
+    /// The relay the connection dialed, whether or not it won.
+    relay_dialed: Option<String>,
     watch: Option<Watch>,
 }
 
@@ -189,22 +221,38 @@ impl Attempt {
             transport: "other",
             direct: false,
             connect_ms: 0,
+            relay_dialed: None,
             watch: None,
         }
     }
 
-    pub(super) fn transport(&mut self, stream_type: &str, direct: bool) {
+    /// The connection is up, on `stream_type`; `relay` is the relay it dialed, as it dialed it.
+    pub(super) fn transport(&mut self, stream_type: &str, direct: bool, relay: Option<String>) {
         self.transport = transport_name(stream_type);
         self.direct = direct;
         self.connect_ms = self.started.elapsed().as_millis() as u64;
+        self.relay_dialed = relay
+            .filter(|relay| !relay.is_empty())
+            .map(|relay| client_status::relay_address(&relay));
+    }
+
+    /// The relay of a connection on `transport`: only a relayed one names it.
+    fn relay(&self, transport: &str) -> Option<String> {
+        (transport == "relay")
+            .then(|| self.relay_dialed.clone())
+            .flatten()
     }
 
     fn last(&self, stage: &str, result: &str, error: Value) {
-        client_status::set_out_last(json!({
+        let mut last = json!({
             "peer": self.peer, "stage": stage, "result": result, "error": error,
             "transport": self.transport, "direct": self.direct,
             "connect_ms": self.connect_ms
-        }));
+        });
+        if let Some(relay) = self.relay(self.transport) {
+            last["relay"] = json!(relay);
+        }
+        client_status::set_out_last(last);
     }
 
     pub(super) fn need_password(&mut self) {
@@ -219,6 +267,25 @@ impl Attempt {
         }
     }
 
+    /// The peer turned the login down with `message` (its words, never a password); `retry` is
+    /// whether the user is asked again. A prompt for a password or a code is not a refusal.
+    pub(super) fn login_error(&mut self, message: &str, retry: bool) {
+        let Some(code) = login_error_code(message) else {
+            if retry {
+                self.need_password();
+            }
+            return;
+        };
+        client_status::out_login_error(&self.peer, code);
+        if retry && self.state.login_refused() {
+            self.last(
+                "login",
+                "failed",
+                client_status::error("login_rejected", message),
+            );
+        }
+    }
+
     pub(super) fn connected(&mut self) {
         if self.state.connected() {
             change_active(true);
@@ -228,6 +295,7 @@ impl Attempt {
                 codec: None,
                 transport: self.transport,
                 direct: self.direct,
+                relay: self.relay(self.transport),
                 quality: None,
                 published: None,
             });
@@ -271,6 +339,9 @@ impl Attempt {
         if (watch.transport, watch.direct) != (transport, direct) {
             watch.transport = transport;
             watch.direct = direct;
+            watch.relay = (transport == "relay")
+                .then(|| self.relay_dialed.clone())
+                .flatten();
             watch.publish(&self.peer);
         }
     }
@@ -435,7 +506,11 @@ mod tests {
         // Not connected: nothing is watched.
         attempt.quality(Some("H264".to_owned()), sample);
         assert!(attempt.watch.is_none());
-        attempt.transport("Relay", false);
+        attempt.transport(
+            "Relay",
+            false,
+            Some("wss://relay.example.com/ws/relay".to_owned()),
+        );
         attempt.connected();
         let published = |attempt: &Attempt| attempt.watch.as_ref().unwrap().published;
         assert_eq!(published(&attempt), None);
@@ -460,8 +535,62 @@ mod tests {
         let watch = attempt.watch.as_ref().unwrap();
         assert_eq!((watch.transport, watch.direct), ("udp_punch", true));
         assert_eq!(watch.fields("123456789").unwrap()["codec"], "VP9");
+        // Off the relay, the entry names none.
+        assert!(watch.fields("123456789").unwrap().get("relay").is_none());
         attempt.end();
         assert!(attempt.watch.is_none());
+    }
+
+    #[test]
+    fn only_a_relayed_connection_names_its_relay() {
+        let mut attempt = Attempt::new("123456789".to_owned());
+        attempt.transport("Relay", false, Some("relay.example.com:21117".to_owned()));
+        assert_eq!(
+            attempt.relay("relay").as_deref(),
+            Some("relay.example.com:21117")
+        );
+        attempt.connected();
+        let watch = attempt.watch.as_ref().unwrap();
+        assert_eq!(watch.relay.as_deref(), Some("relay.example.com:21117"));
+        // A relay was dialed but another path won.
+        let mut attempt = Attempt::new("123456789".to_owned());
+        attempt.transport("UDP", true, Some("relay.example.com:21117".to_owned()));
+        assert_eq!(attempt.relay(attempt.transport), None);
+        attempt.connected();
+        assert_eq!(attempt.watch.as_ref().unwrap().relay, None);
+        // The video moves to the relay later: now it names it.
+        attempt.switched("Relay", false);
+        assert_eq!(
+            attempt.watch.as_ref().unwrap().relay.as_deref(),
+            Some("relay.example.com:21117")
+        );
+    }
+
+    #[test]
+    fn every_refused_login_is_told_and_prompts_are_not_refusals() {
+        use crate::client::{
+            LOGIN_MSG_2FA_WRONG, LOGIN_MSG_NO_PASSWORD_ACCESS, LOGIN_MSG_OFFLINE,
+            LOGIN_MSG_PASSWORD_EMPTY, LOGIN_MSG_PASSWORD_WRONG, REQUIRE_2FA,
+        };
+        for prompt in [
+            LOGIN_MSG_PASSWORD_EMPTY,
+            REQUIRE_2FA,
+            LOGIN_MSG_NO_PASSWORD_ACCESS,
+        ] {
+            assert_eq!(login_error_code(prompt), None, "{prompt}");
+        }
+        assert_eq!(login_error_code(LOGIN_MSG_PASSWORD_WRONG), Some("password"));
+        assert_eq!(login_error_code(LOGIN_MSG_2FA_WRONG), Some("2fa"));
+        assert_eq!(login_error_code(LOGIN_MSG_OFFLINE), Some("other"));
+        // Asked for a password, refused twice, then let in: one connection.
+        let mut state = State::default();
+        assert!(state.need_password());
+        assert!(state.login_refused());
+        assert!(state.login_refused());
+        assert!(state.connected());
+        assert!(!state.login_refused());
+        assert_eq!(state.finish(), Some(true));
+        assert!(!state.login_refused());
     }
 
     #[test]

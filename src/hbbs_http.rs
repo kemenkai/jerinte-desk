@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 pub mod account;
 pub mod downloader;
 mod http_client;
-pub(crate) use http_client::create_status_http_client;
+pub(crate) use http_client::StatusHttpClient;
 pub mod record_upload;
 pub mod sync;
 pub use http_client::{

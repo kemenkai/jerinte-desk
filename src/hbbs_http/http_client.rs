@@ -169,11 +169,51 @@ pub fn create_http_client_async(
     configure_http_client!(builder, tls_type, danger_accept_invalid_cert, AsyncClient)
 }
 
-pub(crate) fn create_status_http_client(url: &str) -> ResultType<SyncClient> {
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
-    let accept_invalid = get_cached_tls_accept_invalid_cert(tls_url).unwrap_or(false);
+/// The status reporter's client, kept for as long as what it is built from stays the same: the
+/// URL, the proxy, the TLS choice cached for the URL and the DNS fallback. Kept, it keeps its
+/// connections (and its runtime thread) instead of starting them for every report.
+#[derive(Default)]
+pub(crate) struct StatusHttpClient(Option<(u64, SyncClient)>);
+
+impl StatusHttpClient {
+    pub(crate) fn get(&mut self, url: &str) -> ResultType<&SyncClient> {
+        let proxy_conf = Config::get_socks();
+        let tls_url = get_url_for_tls(url, &proxy_conf);
+        let tls_type = get_cached_tls_type(tls_url).unwrap_or(TlsType::Rustls);
+        let accept_invalid = get_cached_tls_accept_invalid_cert(tls_url).unwrap_or(false);
+        // Hashed, so that the proxy's credentials are not kept a second time.
+        let key = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            url.hash(&mut hasher);
+            format!("{proxy_conf:?}").hash(&mut hasher);
+            format!("{tls_type:?}").hash(&mut hasher);
+            accept_invalid.hash(&mut hasher);
+            Config::get_option(hbb_common::config::keys::OPTION_DNS_FALLBACK).hash(&mut hasher);
+            hasher.finish()
+        };
+        if !matches!(&self.0, Some((kept, _)) if *kept == key) {
+            self.0 = None;
+            let client = create_status_http_client(proxy_conf, tls_type, accept_invalid)?;
+            self.0 = Some((key, client));
+        }
+        match &self.0 {
+            Some((_, client)) => Ok(client),
+            None => bail!("no status client"),
+        }
+    }
+
+    /// The next request builds a client afresh.
+    pub(crate) fn reset(&mut self) {
+        self.0 = None;
+    }
+}
+
+fn create_status_http_client(
+    proxy_conf: Option<Socks5Server>,
+    tls_type: TlsType,
+    accept_invalid: bool,
+) -> ResultType<SyncClient> {
     let mut builder = SyncClient::builder()
         .no_proxy()
         .timeout(std::time::Duration::from_secs(10))

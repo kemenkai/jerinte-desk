@@ -536,9 +536,20 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
 }
 
 /// The kind of network the active connection rides on, from `MainApplication.rustNetType`:
-/// "wired", "wifi", "cellular", or empty when Android does not say. Any failure is an error,
+/// "vpn", "wired", "wifi", "cellular", or empty when Android does not say. Any failure is an error,
 /// never a panic: the caller reports no answer.
 pub fn call_application_net_type() -> JniResult<String> {
+    call_application_string("rustNetType")
+}
+
+/// What the controlled side may do here, from `MainApplication.rustHostPerms`: a JSON object
+/// of `screen`, `input` and `battery_opt`. Any failure is an error, never a panic.
+pub fn call_application_host_perms() -> JniResult<String> {
+    call_application_string("rustHostPerms")
+}
+
+/// Calls the application's `method`, which takes nothing and returns a string.
+fn call_application_string(method: &str) -> JniResult<String> {
     let context = APPLICATION_CONTEXT
         .read()
         .ok()
@@ -549,7 +560,7 @@ pub fn call_application_net_type() -> JniResult<String> {
     let mut env = jvm.attach_current_thread_as_daemon()?;
     let result = env.with_local_frame(4, |env| -> JniResult<String> {
         let value = env
-            .call_method(&context, "rustNetType", "()Ljava/lang/String;", &[])?
+            .call_method(&context, method, "()Ljava/lang/String;", &[])?
             .l()?;
         let value = JString::from(value);
         let value = env.get_string(&value)?;

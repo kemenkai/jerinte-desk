@@ -1,4 +1,6 @@
+mod coalesce;
 mod inbound;
+mod perm;
 mod protocol;
 mod quality;
 mod reporter;
@@ -11,7 +13,7 @@ use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Mutex, MutexGuard, OnceLock,
     },
     thread::Thread,
@@ -25,6 +27,9 @@ static FOREGROUND: AtomicBool = AtomicBool::new(false);
 static IDENTITY_READY: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
 static RESUMED: AtomicBool = AtomicBool::new(false);
+/// Something the snapshot is made of may have changed: set by every hook, taken by the reporter,
+/// which builds the snapshot again only then (or when its routine is due).
+static DIRTY: AtomicBool = AtomicBool::new(true);
 static INGRESS: OnceLock<Ingress> = OnceLock::new();
 static SENDER: OnceLock<Thread> = OnceLock::new();
 
@@ -38,6 +43,8 @@ struct Ingress {
     /// The video sessions this side controls, by a key of the session's own.
     out_quality: Mutex<BTreeMap<u64, Value>>,
     inbound: Mutex<inbound::Inbound>,
+    /// The events merged per peer and reason (`in_reject`, `out_login_error`, `in_failed`).
+    merged: Mutex<coalesce::Coalescer>,
     /// The way out changed: the network type is looked at again on the next round.
     net_changed: AtomicBool,
     dropped: AtomicU64,
@@ -60,6 +67,7 @@ impl Ingress {
             out_active: AtomicU64::new(0),
             out_quality: Default::default(),
             inbound: Default::default(),
+            merged: Default::default(),
             net_changed: AtomicBool::new(false),
             dropped: AtomicU64::new(dropped),
         }
@@ -108,6 +116,7 @@ pub(crate) fn ensure_started(source: &'static str) {
 }
 
 fn notify() {
+    DIRTY.store(true, Ordering::Release);
     if let Some(sender) = SENDER.get() {
         sender.unpark();
     }
@@ -233,6 +242,9 @@ fn event_fields(kind: &str) -> Option<&'static [&'static str]> {
         "in_start" => &["conn_id", "peer", "kind", "transport", "direct"],
         "in_switch" => &["conn_id", "peer", "transport", "direct"],
         "in_end" => &["conn_id", "peer", "kind", "duration_ms", "reason"],
+        "in_reject" => &["peer", "reason", "count"],
+        "out_login_error" => &["peer", "code", "count"],
+        "in_failed" => &["stage", "error", "count"],
         "conn_quality" => &[
             "peer",
             "codec",
@@ -360,12 +372,35 @@ pub(crate) fn set_out_last(last: Value) {
         if let Some(failure) = last.get("error").filter(|failure| !failure.is_null()) {
             clean["error"] = cleaned_error(failure);
         }
+        // Only a relayed connection names its relay.
+        if let Some(relay) = last.get("relay").and_then(Value::as_str) {
+            clean["relay"] = json!(relay_address(relay));
+        }
         if serde_json::to_vec(&clean).map_or(false, |bytes| bytes.len() <= 2048) {
             let _ = ingress.out_last.force_push(clean);
             notify();
         }
     }
 }
+
+/// A relay as the report names it: `host:port`, whatever form it was dialed in (of a WebSocket
+/// URL only its host and port are kept), bounded as a host name and port are.
+pub(crate) fn relay_address(dialed: &str) -> String {
+    let address = match reqwest::Url::parse(dialed) {
+        Ok(url) if dialed.contains("://") => match (url.host_str(), url.port_or_known_default()) {
+            (Some(host), Some(port)) => format!("{host}:{port}"),
+            (Some(host), None) => host.to_owned(),
+            _ => String::new(),
+        },
+        _ => dialed.to_owned(),
+    };
+    protocol::sanitize_error(&address)
+        .chars()
+        .take(MAX_RELAY_CHARS)
+        .collect()
+}
+
+const MAX_RELAY_CHARS: usize = 128;
 
 /// A peer's ID as the snapshot keeps it: the snapshot's trimming spares `peer`, so it is bounded
 /// here, as the protocol bounds a device ID.
@@ -445,8 +480,104 @@ pub(crate) fn set_out_quality(key: u64, entry: Option<Value>) {
             _ => Value::Null,
         };
     }
+    // Only a relayed session names its relay.
+    if let Some(relay) = entry.get("relay").and_then(Value::as_str) {
+        clean["relay"] = json!(relay_address(relay));
+    }
     lock(&ingress.out_quality).insert(key, clean);
     notify();
+}
+
+/// Why this device turned an incoming connection away, or did not let it in: one of the reasons
+/// the protocol names, anything else being `other`.
+fn reject_reason(reason: &str) -> &'static str {
+    match reason {
+        "password" => "password",
+        "blocked" => "blocked",
+        "too_many" => "too_many",
+        "no_permission" => "no_permission",
+        "denied" => "denied",
+        "closed_before_login" => "closed_before_login",
+        _ => "other",
+    }
+}
+
+/// Takes one occurrence of an event that is merged per key (see `coalesce`).
+fn merged_event(kind: &'static str, peer: &str, on: &'static str, fields: Value) {
+    let Some(ingress) = INGRESS.get() else {
+        return;
+    };
+    let now = now_ms();
+    let fields = lock(&ingress.merged).record(kind, peer, on, fields, now);
+    if let Some(fields) = fields {
+        event(kind, fields);
+    }
+}
+
+/// An incoming connection was turned away, or ended before it logged in; `peer` is empty when
+/// it did not say who it is.
+pub(crate) fn in_reject(peer: &str, reason: &str) {
+    let peer = peer_id(peer);
+    let reason = reject_reason(reason);
+    merged_event(
+        "in_reject",
+        &peer,
+        reason,
+        json!({"peer": peer, "reason": reason}),
+    );
+}
+
+/// The peer this side logs in to turned the login down; `code` is `password`, `2fa` or `other`.
+pub(crate) fn out_login_error(peer: &str, code: &str) {
+    let peer = peer_id(peer);
+    let code = match code {
+        "password" => "password",
+        "2fa" => "2fa",
+        _ => "other",
+    };
+    merged_event(
+        "out_login_error",
+        &peer,
+        code,
+        json!({"peer": peer, "code": code}),
+    );
+}
+
+/// Answering a peer that asked to connect failed: at the `punch` stage (the answer to a punch
+/// request) or at the `relay` one (joining the relay it asked for).
+pub(crate) fn in_failed(stage: &str, message: &str) {
+    let stage = if stage == "relay" { "relay" } else { "punch" };
+    let mut failure = error_from_message(message);
+    if stage == "relay" && failure["code"] == "other" {
+        failure = error("relay_failed", message);
+    }
+    merged_event(
+        "in_failed",
+        "",
+        stage,
+        json!({"stage": stage, "error": failure}),
+    );
+}
+
+/// The merged events whose minute is over go out; the reporter calls this every round.
+fn flush_merged(ingress: &Ingress) {
+    let due = lock(&ingress.merged).due(now_ms());
+    for (kind, fields) in due {
+        event(kind, fields);
+    }
+}
+
+/// Whether the app reaches the service it would hand incoming connections to (desktop only).
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+/// The service as the app sees it: 0 not known, 1 down, 2 up. Kept outside `Ingress` so a state
+/// told before the reports start is not lost.
+pub(super) static SERVICE_UP: AtomicU8 = AtomicU8::new(0);
+
+pub(crate) fn set_service_up(up: bool) {
+    let value = if up { 2 } else { 1 };
+    if SERVICE_UP.swap(value, Ordering::AcqRel) != value {
+        notify();
+    }
 }
 
 #[cfg(test)]
@@ -475,6 +606,9 @@ mod tests {
             "in_switch",
             "in_end",
             "conn_quality",
+            "in_reject",
+            "out_login_error",
+            "in_failed",
         ] {
             let fields = event_fields(kind).unwrap_or_else(|| panic!("{kind} unknown"));
             for reserved in ["type", "seq", "t_ms"] {
@@ -482,5 +616,39 @@ mod tests {
             }
         }
         assert!(event_fields("made_up").is_none());
+    }
+
+    #[test]
+    fn merged_events_carry_their_count() {
+        for kind in ["in_reject", "out_login_error", "in_failed"] {
+            assert!(event_fields(kind).unwrap().contains(&"count"), "{kind}");
+        }
+        assert_eq!(reject_reason("password"), "password");
+        assert_eq!(reject_reason("closed_before_login"), "closed_before_login");
+        assert_eq!(reject_reason("Wrong Password"), "other");
+    }
+
+    #[test]
+    fn a_relay_is_named_by_host_and_port_only() {
+        for (dialed, named) in [
+            ("relay.example.com:21117", "relay.example.com:21117"),
+            ("wss://relay.example.com/ws/relay", "relay.example.com:443"),
+            (
+                "ws://relay.example.com:21119/ws/relay?key=secret",
+                "relay.example.com:21119",
+            ),
+            (
+                "wss://user:pass@relay.example.com:8443/ws/relay",
+                "relay.example.com:8443",
+            ),
+            ("[2001:db8::1]:21117", "[2001:db8::1]:21117"),
+            ("ws://[2001:db8::1]:21119", "[2001:db8::1]:21119"),
+        ] {
+            assert_eq!(relay_address(dialed), named, "{dialed}");
+        }
+        assert_eq!(
+            relay_address(&"a".repeat(400)).chars().count(),
+            MAX_RELAY_CHARS
+        );
     }
 }
