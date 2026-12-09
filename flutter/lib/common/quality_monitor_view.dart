@@ -423,22 +423,34 @@ class QualityMonitorPanel extends StatelessWidget {
     final s = snapshot;
     final header = s == null ? '' : headerText(s, tr);
     final tip = tr(expanded ? 'Collapse' : 'Expand');
-    final button = Tooltip(
-      message: tip,
-      child: InkWell(
-        key: const ValueKey('quality-monitor-toggle'),
-        onTap: onToggle,
-        child: Padding(
-          padding: const EdgeInsets.all(2),
-          child: Icon(expanded ? Icons.expand_less : Icons.expand_more,
-              size: 18, color: Colors.white),
+    // The toggle is drawn on top of the body (see below) so the body can be click-through while
+    // collapsed; this placeholder keeps its slot in the layout.
+    const buttonSize = 22.0;
+    final button = Positioned(
+      top: 8,
+      right: 8,
+      child: MouseRegion(
+        // Local to the monitor: the pointer over the button is not the remote one.
+        cursor: SystemMouseCursors.basic,
+        child: Tooltip(
+          message: tip,
+          child: InkWell(
+            key: const ValueKey('quality-monitor-toggle'),
+            mouseCursor: SystemMouseCursors.basic,
+            onTap: onToggle,
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Icon(expanded ? Icons.expand_less : Icons.expand_more,
+                  size: 18, color: Colors.white),
+            ),
+          ),
         ),
       ),
     );
-    return MouseRegion(
-      // Local to the monitor: the pointer is not the remote one over it.
+    final body = MouseRegion(
+      // Local to the monitor once expanded; collapsed, the remote shows through.
       cursor: SystemMouseCursors.basic,
-      opaque: true,
+      opaque: expanded,
       child: Container(
         constraints: BoxConstraints(maxWidth: maxWidth, maxHeight: maxHeight),
         padding: const EdgeInsets.all(8),
@@ -457,7 +469,7 @@ class QualityMonitorPanel extends StatelessWidget {
                             overflow: TextOverflow.ellipsis,
                             style:
                                 const TextStyle(color: _kText, fontSize: 10))),
-                button,
+                const SizedBox(width: buttonSize, height: buttonSize),
               ]),
               ...metrics,
               const SizedBox(height: 4),
@@ -472,5 +484,11 @@ class QualityMonitorPanel extends StatelessWidget {
         ),
       ),
     );
+    return Stack(children: [
+      // Collapsed (the default), nothing but the toggle takes a pointer, so clicks, hover and the
+      // wheel reach the remote image below; expanded, the channel rows scroll and are local.
+      IgnorePointer(ignoring: !expanded, child: body),
+      button,
+    ]);
   }
 }

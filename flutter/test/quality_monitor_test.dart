@@ -487,6 +487,73 @@ void main() {
       expect(n, 1);
     });
 
+    // The panel sits over a "remote" layer, as in the session pages.
+    Future<void> pumpOver(WidgetTester tester,
+        {required bool expanded,
+        required VoidCallback onToggle,
+        required VoidCallback onRemoteTap}) async {
+      tester.view.physicalSize = const Size(400, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.reset);
+      final max =
+          qualityMonitorMaxSize(const Size(400, 800), expanded: expanded);
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Stack(children: [
+            Positioned.fill(
+              child: GestureDetector(
+                key: const ValueKey('remote'),
+                behavior: HitTestBehavior.opaque,
+                onTap: onRemoteTap,
+              ),
+            ),
+            Align(
+              alignment: Alignment.topRight,
+              child: QualityMonitorPanel(
+                metrics: const [Text('Speed 1MB/s'), Text('FPS 30')],
+                snapshot: parseChannelSnapshot(fullJson()),
+                expanded: expanded,
+                onToggle: onToggle,
+                tr: tr,
+                maxWidth: max.width,
+                maxHeight: max.height,
+              ),
+            ),
+          ]),
+        ),
+      ));
+    }
+
+    testWidgets('collapsed: the body is click-through', (tester) async {
+      var remote = 0, toggle = 0;
+      await pumpOver(tester,
+          expanded: false, onToggle: () => toggle++, onRemoteTap: () => remote++);
+      // The text is under an IgnorePointer: the tap is meant to miss it.
+      await tester.tap(find.text('Speed 1MB/s'), warnIfMissed: false);
+      expect(remote, 1);
+      expect(toggle, 0);
+    });
+
+    testWidgets('collapsed: the button only toggles', (tester) async {
+      var remote = 0, toggle = 0;
+      await pumpOver(tester,
+          expanded: false, onToggle: () => toggle++, onRemoteTap: () => remote++);
+      await tester.tap(find.byKey(const ValueKey('quality-monitor-toggle')));
+      expect(toggle, 1);
+      expect(remote, 0);
+    });
+
+    testWidgets('expanded: the body is not click-through', (tester) async {
+      var remote = 0, toggle = 0;
+      await pumpOver(tester,
+          expanded: true, onToggle: () => toggle++, onRemoteTap: () => remote++);
+      await tester.tap(find.text('Speed 1MB/s'));
+      expect(remote, 0);
+      await tester.tap(find.byKey(const ValueKey('quality-monitor-toggle')));
+      expect(toggle, 1);
+      expect(remote, 0);
+    });
+
     for (final width in [400.0, 1280.0]) {
       for (final expanded in [false, true]) {
         testWidgets('no overflow at $width, expanded=$expanded',
