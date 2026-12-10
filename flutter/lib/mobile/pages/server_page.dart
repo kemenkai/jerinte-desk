@@ -311,7 +311,9 @@ class ScamWarningDialog extends StatefulWidget {
 }
 
 class ScamWarningDialogState extends State<ScamWarningDialog> {
-  int _countdown = bind.isCustomClient() ? 0 : 12;
+  // Upstream lets a renamed client agree at once; this one is handed to people who do not know
+  // it, so it waits the same 12 seconds as RustDesk itself.
+  int _countdown = 12;
   bool show_warning = false;
   late Timer _timer;
   late ServerModel _serverModel;
