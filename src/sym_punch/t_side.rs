@@ -216,9 +216,18 @@ mod tests {
     };
 
     const LO: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    /// Only for tests that open no socket.
     const TID: u64 = 0xabcd_1234;
 
-    /// `n` consecutive loopback ports, retrying over random bases.
+    /// A tid of its own for every test that sprays or answers on loopback. The tests run in
+    /// parallel on one IP, and Windows hands out ephemeral ports in sequence, so one test's port
+    /// block often lies inside another test's spray window: with a shared tid that test's PROBEs
+    /// are a valid hit here (in production that takes a 64-bit tid collision).
+    fn fresh_tid() -> u64 {
+        hbb_common::rand::random()
+    }
+
+    /// `n` consecutive loopback ports, retrying over new bases.
     async fn bind_block(n: u16) -> Vec<UdpSocket> {
         for _ in 0..200 {
             let first = UdpSocket::bind((LO, 0)).await.unwrap();
@@ -263,13 +272,13 @@ mod tests {
         seen
     }
 
-    async fn t_run(class: NatClass, deadline_ms: u64, hints: Vec<Hint>) -> Outcome {
+    async fn t_run(class: NatClass, tid: u64, deadline_ms: u64, hints: Vec<Hint>) -> Outcome {
         let sock = UdpSocket::bind((LO, 0)).await.unwrap();
         let (tx, rx) = mpsc::channel(16);
         for h in hints {
             tx.send(h).await.unwrap();
         }
-        let mut p = Params::new(LO, TID, class);
+        let mut p = Params::new(LO, tid, class);
         p.deadline = Duration::from_millis(deadline_ms);
         let out = run(&sock, &p, rx).await.unwrap();
         drop(tx);
@@ -285,8 +294,9 @@ mod tests {
         let socks = bind_block(4).await;
         let ports: Vec<u16> = socks.iter().map(|s| s.local_addr().unwrap().port()).collect();
         let p = ports[3] + 1; // STUN's P lies just past the probe sockets
-        spawn_peer(socks, TID, TID);
-        let out = t_run(NatClass::EasyInc, 3000, vec![hint(p, 1)]).await;
+        let tid = fresh_tid();
+        spawn_peer(socks, tid, tid);
+        let out = t_run(NatClass::EasyInc, tid, 3000, vec![hint(p, 1)]).await;
         let hit = out.hit.expect("hit");
         assert_eq!(hit.ip(), LO);
         assert!(ports.contains(&hit.port()));
@@ -297,8 +307,9 @@ mod tests {
         let socks = bind_block(4).await;
         let ports: Vec<u16> = socks.iter().map(|s| s.local_addr().unwrap().port()).collect();
         let p = ports[0] - 1;
-        spawn_peer(socks, TID, TID);
-        let out = t_run(NatClass::EasyDec, 3000, vec![hint(p, 1)]).await;
+        let tid = fresh_tid();
+        spawn_peer(socks, tid, tid);
+        let out = t_run(NatClass::EasyDec, tid, 3000, vec![hint(p, 1)]).await;
         assert!(ports.contains(&out.hit.expect("hit").port()));
     }
 
@@ -306,8 +317,9 @@ mod tests {
     async fn wrong_direction_does_not_find() {
         let socks = bind_block(4).await;
         let p = socks[3].local_addr().unwrap().port() + 1;
-        let seen = spawn_peer(socks, TID, TID);
-        let out = t_run(NatClass::EasyDec, 600, vec![hint(p, 1)]).await;
+        let tid = fresh_tid();
+        let seen = spawn_peer(socks, tid, tid);
+        let out = t_run(NatClass::EasyDec, tid, 600, vec![hint(p, 1)]).await;
         assert_eq!(out.hit, None);
         assert_eq!(seen.load(Ordering::SeqCst), 0);
     }
@@ -316,8 +328,9 @@ mod tests {
     async fn wrong_tid_ignored() {
         let socks = bind_block(3).await;
         let p = socks[2].local_addr().unwrap().port() + 1;
-        spawn_peer(socks, TID, TID + 1);
-        let out = t_run(NatClass::EasyInc, 700, vec![hint(p, 1)]).await;
+        let tid = fresh_tid();
+        spawn_peer(socks, tid, tid ^ 1);
+        let out = t_run(NatClass::EasyInc, tid, 700, vec![hint(p, 1)]).await;
         assert_eq!(out.hit, None);
         assert!(out.spray_sent > 0);
     }
@@ -345,7 +358,8 @@ mod tests {
     async fn fifth_hint_and_stale_rounds_ignored() {
         let socks = bind_block(3).await;
         let real = socks[2].local_addr().unwrap().port() + 1;
-        spawn_peer(socks, TID, TID);
+        let tid = fresh_tid();
+        spawn_peer(socks, tid, tid);
         let hints = vec![
             hint(20000, 1),
             hint(real, 1), // same round: stale
@@ -355,7 +369,7 @@ mod tests {
             hint(20300, 4),
             hint(real, 5), // fifth accepted candidate: over the limit
         ];
-        let out = t_run(NatClass::EasyInc, 1200, hints).await;
+        let out = t_run(NatClass::EasyInc, tid, 1200, hints).await;
         assert_eq!(out.hints_accepted, 4);
         assert_eq!(out.hit, None);
     }
@@ -401,29 +415,33 @@ mod tests {
         assert!(SLOT * 16 < PASS_GAP, "passes must not overlap");
     }
 
-    #[tokio::test]
+    fn four_full_hints() -> Vec<Hint> {
+        (1..=4u8).map(|r| Hint { port: 20000 + r as u16 * 100, round: r, window: 40 }).collect()
+    }
+
+    // The cap and rate tests run on tokio's paused clock: a sleep of one SLOT takes a whole
+    // timer tick on Windows (15.6 ms by default), so on the real clock the count reached before
+    // the deadline depends on the platform, not on the code under test.
+    #[tokio::test(start_paused = true)]
     async fn packet_cap_and_rate_enforced() {
         // The clamped windows give at most 4 x 40 x 2 = 320 packets, below the 400 cap.
         assert!(MAX_HINTS * MAX_WINDOW as usize * PASSES <= MAX_SPRAY_PACKETS);
-        let hints = (1..=4u8)
-            .map(|r| Hint { port: 20000 + r as u16 * 100, round: r, window: 40 })
-            .collect();
-        let t0 = std::time::Instant::now();
-        let out = t_run(NatClass::EasyInc, 3500, hints).await;
-        let el = t0.elapsed();
+        let out = t_run(NatClass::EasyInc, fresh_tid(), 3500, four_full_hints()).await;
         assert_eq!(out.hit, None);
         assert_eq!(out.spray_sent, 320);
-        // 320 packets at 2 ms each cannot finish faster than ~0.64 s
-        assert!(el >= Duration::from_millis(620), "too fast: {el:?}");
+        // 300 ms hold at most one packet per SLOT, the first at 0: 150, not the 320 queued.
+        let out = t_run(NatClass::EasyInc, fresh_tid(), 300, four_full_hints()).await;
+        let most = (Duration::from_millis(300).as_micros() / SLOT.as_micros()) as usize;
+        assert!((most - 5..=most).contains(&out.spray_sent), "{} in 300 ms", out.spray_sent);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn lowered_packet_cap_is_enforced() {
         let sock = UdpSocket::bind((LO, 0)).await.unwrap();
         let (tx, rx) = mpsc::channel(4);
         tx.send(Hint { port: 20000, round: 1, window: 40 }).await.unwrap();
         tx.send(Hint { port: 20100, round: 2, window: 40 }).await.unwrap();
-        let mut p = Params::new(LO, TID, NatClass::EasyInc);
+        let mut p = Params::new(LO, fresh_tid(), NatClass::EasyInc);
         p.deadline = Duration::from_millis(1500);
         p.max_packets = 100;
         let out = run(&sock, &p, rx).await.unwrap();
@@ -435,7 +453,7 @@ mod tests {
     async fn deadline_stops_session() {
         let (tx, rx) = mpsc::channel::<Hint>(1);
         let sock = UdpSocket::bind((LO, 0)).await.unwrap();
-        let mut p = Params::new(LO, TID, NatClass::EasyInc);
+        let mut p = Params::new(LO, fresh_tid(), NatClass::EasyInc);
         p.deadline = Duration::from_millis(150);
         let t0 = std::time::Instant::now();
         let out = run(&sock, &p, rx).await.unwrap();
@@ -452,20 +470,25 @@ mod tests {
         let peer = UdpSocket::bind((LO, 0)).await.unwrap();
         let peer_addr = peer.local_addr().unwrap();
         let (_tx, rx) = mpsc::channel::<Hint>(1);
-        let mut p = Params::new(LO, TID, NatClass::EasyInc);
+        let tid = fresh_tid();
+        let mut p = Params::new(LO, tid, NatClass::EasyInc);
         p.deadline = Duration::from_secs(2);
-        peer.send_to(&Packet::Probe { round: 1, tid: TID }.encode(), t_addr).await.unwrap();
+        peer.send_to(&Packet::Probe { round: 1, tid }.encode(), t_addr).await.unwrap();
         let out = run(&sock, &p, rx).await.unwrap();
         assert_eq!(out.hit, Some(peer_addr));
-        let mut b = [0u8; 64];
-        let (n, _) = tokio::time::timeout(Duration::from_secs(1), peer.recv_from(&mut b))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            Packet::decode(&b[..n]),
-            Some(Packet::Ack { round: 1, tid: TID, port: peer_addr.port() })
-        );
+        // A parallel test's spray may land on this port too; only T's answer matters.
+        let ack = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut b = [0u8; 64];
+            loop {
+                let (n, from) = peer.recv_from(&mut b).await.unwrap();
+                if from == t_addr {
+                    return Packet::decode(&b[..n]);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ack, Some(Packet::Ack { round: 1, tid, port: peer_addr.port() }));
     }
 
     #[test]

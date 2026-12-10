@@ -742,7 +742,9 @@ mod tests {
         query: StunQuery,
         s_config: SymPunchConfig,
     ) -> (SymPunchResult, t_side::Outcome, Vec<RoundHint>, SocketAddr) {
-        let tid = 0x5eed_0001;
+        // Each pair gets its own tid: the pairs run in parallel on loopback, and with ports handed
+        // out in sequence (Windows) one pair's spray window can cover another pair's sockets.
+        let tid = hbb_common::rand::random();
         let t_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let t_addr = t_sock.local_addr().unwrap();
         let silent = UdpSocket::bind("127.0.0.1:0").await.unwrap();
