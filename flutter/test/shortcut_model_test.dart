@@ -232,7 +232,8 @@ void main() {
       platformFFI.setBindingForTesting(binding);
       session.ffiModel.pi.platform = kPeerPlatformLinux;
       session.ffiModel.pi.displays
-          .assignAll([for (var i = 0; i < displays; i++) Display()]);
+        ..clear()
+        ..addAll([for (var i = 0; i < displays; i++) Display()]);
       final input = InputModel(WeakReference(session))
         ..keyboardMode = kKeyLegacyMode;
       addTearDown(() {
