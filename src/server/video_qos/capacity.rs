@@ -2033,6 +2033,9 @@ impl VideoQoS {
             self.capacity_measurable() && self.measured_after_topology(elapsed)
         });
         let nominal = self.bitrate();
+        let window_oversend = self.restart_only()
+            && nominal > 0
+            && delivered_kbps.is_some_and(|rate| rate.is_finite() && rate >= nominal as f32 * 1.25);
         let alone = self.displays.len() == 1;
         // What was sent in a second says something of the encoder at its ratio only if it ran at
         // one ratio all through it: the one asked for when the second began (`second_ends`),
@@ -2056,7 +2059,7 @@ impl VideoQoS {
         let window_wait = Duration::from_millis(display.window_wait_ms);
         let ack_kbps = delivered_kbps;
         let window_blocked = display.window_wait_ms >= WINDOW_WAIT_MEANINGFUL_MS;
-        display.window_blocked_period = window_blocked;
+        display.window_blocked_period = window_blocked && !window_oversend;
         display.window_wait_ms = 0;
         let delivered_kbps = delivered_kbps.map(|sample| {
             let smoothed = display
@@ -2099,8 +2102,12 @@ impl VideoQoS {
                 held_up,
                 elapsed,
                 ack_kbps,
-                limited,
-                window_wait,
+                limited && !window_oversend,
+                if window_oversend {
+                    Duration::ZERO
+                } else {
+                    window_wait
+                },
             );
         }
         // An encoder that takes a bitrate only by being created again has no direct cut: the
@@ -2316,37 +2323,93 @@ impl VideoQoS {
     ) {
         let now = self.now();
         let sent = sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32();
-        let clean = self.restart_only()
-            && self.capacity_measurable()
-            && elapsed >= Duration::from_secs(1)
-            && elapsed <= SAMPLE_AGE
-            && self.measured_after_topology(elapsed)
-            && self
-                .restart
-                .last
-                .is_some_and(|last| self.since(last) >= elapsed)
-            && self.bitrate_ratio == self.ratio
-            && self.bitrate() > 0
-            && !self.displays.values().any(|display| display.restart)
-            && !limited
-            && window_wait < FAST_BACK_WAIT
-            && held_up < FAST_BACK_WAIT
-            && sent_frames >= CHANGING_FRAMES
-            && sent >= self.bitrate() as f32 * FAST_BACK_SHARE
-            && delivered_kbps.is_some_and(|rate| {
-                rate.is_finite() && rate >= sent * FAST_BACK_SHARE && rate <= sent / FAST_BACK_SHARE
+        let nominal = self.bitrate();
+        let reason = if !self.restart_only() || !self.capacity_measurable() {
+            Some("topology")
+        } else if elapsed < Duration::from_secs(1) || elapsed > SAMPLE_AGE {
+            Some("elapsed")
+        } else if !self.measured_after_topology(elapsed) {
+            Some("topology")
+        } else if !self
+            .restart
+            .last
+            .is_some_and(|last| self.since(last) >= elapsed)
+            || self.bitrate_ratio != self.ratio
+            || nominal == 0
+            || self.displays.values().any(|display| display.restart)
+        {
+            Some("restarting")
+        } else if limited {
+            Some("window_limited")
+        } else if window_wait >= FAST_BACK_WAIT {
+            Some("window_wait")
+        } else if held_up >= FAST_BACK_WAIT {
+            Some("held_up")
+        } else if sent_frames < CHANGING_FRAMES {
+            Some("frames")
+        } else if sent < nominal as f32 * FAST_BACK_SHARE {
+            Some("sent_share")
+        } else if delivered_kbps.is_none() {
+            Some("ack_missing")
+        } else if !delivered_kbps.is_some_and(|rate| {
+            rate.is_finite() && rate >= sent * FAST_BACK_SHARE && rate <= sent / FAST_BACK_SHARE
+        }) {
+            Some("ack_share")
+        } else {
+            self.users.values().find_map(|user| {
+                if user.delay.rtt_calculator.get_rtt().is_none() {
+                    Some("rtt_unknown")
+                } else {
+                    match user.deliveries.0.back() {
+                        Some(probe) if now.saturating_duration_since(probe.at) >= elapsed => {
+                            Some("probe_stale")
+                        }
+                        Some(probe) if probe.queue_ms >= CLEAN_REPLY_MS => Some("probe_queue"),
+                        Some(_) => None,
+                        None => Some("probe_stale"),
+                    }
+                }
             })
-            && self.users.values().all(|user| {
-                user.delay.rtt_calculator.get_rtt().is_some()
-                    && user.deliveries.0.back().is_some_and(|probe| {
-                        now.saturating_duration_since(probe.at) < elapsed
-                            && probe.queue_ms < CLEAN_REPLY_MS
-                    })
-            });
+        };
+        if let Some(reason) = reason.filter(|_| self.restart.below) {
+            hbb_common::throttled_log!(
+                Duration::from_secs(5),
+                info,
+                "qos: fast recovery waits: {reason} (delivered={delivered_kbps:?} sent={sent:.0} nominal={nominal} kbps frames={sent_frames} limited={limited} window_wait={} ms held_up={} ms elapsed={} ms since_restart={:?} ms ratio={:.2}/{:.2} probe_rtt_age_queue={:?})",
+                window_wait.as_millis(),
+                held_up.as_millis(),
+                elapsed.as_millis(),
+                self.restart.last.map(|last| self.since(last).as_millis()),
+                self.bitrate_ratio,
+                self.ratio,
+                self.users.values().next().map(|user| (
+                    user.delay.rtt_calculator.get_rtt(),
+                    user.deliveries.0.back().map(|probe| (
+                        now.saturating_duration_since(probe.at).as_millis(),
+                        probe.queue_ms,
+                    )),
+                )),
+            );
+        }
+        let clean = reason.is_none();
         let consecutive = self.restart.fast_sample_at.is_some_and(|at| {
             let since = now.saturating_duration_since(at);
             since >= elapsed && since <= elapsed + RECOVER_STEP_SLACK
         });
+        // A clean second that breaks a clean run only by when it came: the reasons above do not
+        // show it, and it is the one left to tell apart.
+        if clean && !consecutive && self.restart.fast_seconds > 0 && self.restart.below {
+            hbb_common::throttled_log!(
+                Duration::from_secs(5),
+                info,
+                "qos: fast recovery waits: gap (since last sample {:?} ms, second {} ms, run {})",
+                self.restart
+                    .fast_sample_at
+                    .map(|at| now.saturating_duration_since(at).as_millis()),
+                elapsed.as_millis(),
+                self.restart.fast_seconds,
+            );
+        }
         self.restart.fast_seconds = if clean {
             if consecutive {
                 self.restart.fast_seconds.saturating_add(1)

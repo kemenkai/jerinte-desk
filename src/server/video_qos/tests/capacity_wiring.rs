@@ -2517,6 +2517,68 @@ fn restart_fast_recovery_needs_three_complete_seconds_at_each_new_rate() {
     }
 }
 
+fn restart_floor_oversend_second(qos: &mut VideoQoS, delivered_kbps: Option<f32>) {
+    for frame in 0..40 {
+        qos.advance_ms(25);
+        qos.record_window_frame(DISPLAY, frame < 10);
+    }
+    qos.user_delivery(
+        1,
+        50_000,
+        Duration::from_secs(1),
+        Duration::from_secs(1),
+        10,
+    );
+    qos.user_network_delay(1, 10);
+    qos.record_window_wait(DISPLAY, Duration::from_millis(350));
+    qos.update_display_rates_with_ack(
+        DISPLAY,
+        50_000,
+        40,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        delivered_kbps,
+    );
+    qos.update_display_data(DISPLAY, 40);
+}
+
+#[test]
+fn restart_floor_oversend_recovers_despite_its_nominal_window() {
+    let mut qos = restart_recovery_at(0.10);
+    qos.store_bitrate_at(0.10, 200);
+    for second in 1..=5 {
+        restart_floor_oversend_second(&mut qos, Some(400.0));
+        assert_eq!(qos.take_restart_request(DISPLAY), second == 5);
+        assert!((qos.ratio() - if second == 5 { 0.30 } else { 0.10 }).abs() < 0.001);
+    }
+}
+
+#[test]
+fn restart_floor_oversend_can_also_take_the_ordinary_step() {
+    let mut qos = restart_recovery_at(0.10);
+    qos.store_bitrate_at(0.10, 200);
+    for second in 1..=30 {
+        restart_floor_oversend_second(&mut qos, Some(250.0));
+        assert_eq!(qos.take_restart_request(DISPLAY), second == 30);
+        assert!((qos.ratio() - if second == 30 { 0.15 } else { 0.10 }).abs() < 0.001);
+    }
+}
+
+#[test]
+fn restart_floor_window_still_blocks_without_fresh_oversend_acks() {
+    for delivered in [Some(100.0), Some(249.0), None] {
+        let mut qos = restart_recovery_at(0.10);
+        qos.store_bitrate_at(0.10, 200);
+        restart_floor_oversend_second(&mut qos, Some(400.0));
+        assert!(!qos.take_restart_request(DISPLAY));
+        for _ in 0..35 {
+            restart_floor_oversend_second(&mut qos, delivered);
+            assert!(!qos.take_restart_request(DISPLAY));
+            assert_eq!(qos.ratio(), 0.10);
+        }
+    }
+}
+
 #[test]
 fn restart_fast_recovery_restarts_its_evidence_run_after_an_unhealthy_second() {
     for start in [0.10, 0.49, 1.03] {
