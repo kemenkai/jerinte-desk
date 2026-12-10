@@ -211,6 +211,13 @@ const FPS_FALLEN_FOR: Duration = Duration::from_secs(30);
 /// ratio is closed in on in two or three steps.
 const OVER_LIMIT: f32 = 1.1;
 const CLOSING_IN_APART: Duration = Duration::from_secs(2);
+/// But not once the path has carried more than the ceiling it was cut for, with the window open,
+/// second after second for this many: the narrowing is gone (a short one, on a path that is kept
+/// rather than left for another, which would have forgotten the ceiling), and the ceiling is
+/// forgotten instead (`restart_over_allowance`). Not on carrying `OVER_LIMIT` over where the
+/// stream settles, which is under the ceiling and which a path still as narrow carries as well;
+/// and not on one second, in which a path only a little wider carries the queue it held.
+const CARRIED_SECONDS: u8 = 2;
 /// The seconds of the video loop that are kept.
 const RATE_SECONDS: usize = 3;
 
@@ -1049,6 +1056,9 @@ pub(super) struct Restart {
     /// Since when the stream may run at fewer frames than the encoder was created for, by more
     /// than `FPS_BAND`, every second looked at.
     fps_fallen_since: Option<Instant>,
+    /// For how many seconds running the ACKs carried more than the ceiling, the window not
+    /// limited (`CARRIED_SECONDS`).
+    carried_seconds: u8,
 }
 
 impl Restart {
@@ -2065,6 +2075,14 @@ impl VideoQoS {
         // An encoder that takes a bitrate only by being created again has no direct cut: the
         // signal is handed to `restart_only_step`, which reads it within `WINDOW_SIGNAL_FRESH`.
         let signal = self.note_window_signal(limited, delivered_kbps);
+        let carried = delivered_kbps
+            .zip(self.capacity.ceiling_kbps)
+            .is_some_and(|(delivered, ceiling)| !limited && delivered > ceiling);
+        self.restart.carried_seconds = if carried {
+            self.restart.carried_seconds.saturating_add(1)
+        } else {
+            0
+        };
         // Once a second, while the window holds frames back: every input of the direct cut, so a
         // field log shows which one held it back. Quiet while nothing is held back.
         if let Some((frames, blocked, waited, checks)) =
@@ -2415,6 +2433,17 @@ impl VideoQoS {
         // Of the encoder that runs at the ratio asked for, not of one about to be replaced.
         let asked = self.displays.values().any(|display| display.restart);
         if nominal == 0 || asked || from != self.ratio || out <= allowed * OVER_LIMIT {
+            return false;
+        }
+        if self.restart.carried_seconds >= CARRIED_SECONDS {
+            // The path carries more than it was cut for, with no queue to hold the window up: the
+            // narrowing is gone. The stream stays where it is, and comes back up as after any
+            // ceiling that is no more; a path that is still narrow is measured afresh.
+            log::info!(
+                "qos: the path carries more than the {:.0} kbps it was cut for, with the window open: that ceiling is forgotten",
+                self.capacity.ceiling_kbps.unwrap_or_default()
+            );
+            self.capacity.forget_ceiling();
             return false;
         }
         // The next one is created for the frame rate the stream may run at now.

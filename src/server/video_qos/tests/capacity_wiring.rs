@@ -2262,3 +2262,182 @@ fn a_frame_rate_that_falls_back_and_forth_does_not_create_the_encoder_again() {
     let created = created_again_for(&mut qos, &[(40, 4), (50, 3), (40, 5), (50, 4)], 120);
     assert!(created.is_empty(), "{created:?}");
 }
+
+/// The path to the viewer of a VAAPI session at 300 % (7.2 Mbps real at 720p, as measured on
+/// 2026-12-10) carries `capacity_kbps` from each moment on: the run, with the in-flight window
+/// and the ACKs as the video loop has them.
+fn vaapi_on_path(
+    capacity_kbps: Vec<(u32, f64)>,
+    seconds: u32,
+    sized_for: Option<f64>,
+) -> sim::WindowReport {
+    let sc = sim::Scenario {
+        name: "vaapi_on_path",
+        seconds,
+        limit: 60,
+        quality: Quality::Custom(6.0),
+        abr: true,
+        content: sim::Content::Video,
+        encoder: sim::EncoderModel::FixedRate,
+        link: sim::Link {
+            capacity_kbps,
+            wobble: 0.0,
+            base_rtt_ms: 10.0,
+            jitter_median_ms: 1.0,
+            jitter_sigma: 0.3,
+            loss_per_s: 0.0,
+            stall_mean_interval_s: 0.0,
+            stall_ms: (0.0, 0.0),
+        },
+        seed: 1,
+        reports: true,
+        send_buffer_kbit: None,
+        source_fps: None,
+        relay_cap_kbps: None,
+        base_kbps: Some(1000.0),
+        loop_wait: None,
+        restart_only: true,
+        encoder_sized_for: sized_for,
+        encoder_buffer_ms: None,
+    };
+    let mut qos = super::smoke::session(60, Quality::Custom(6.0));
+    qos.abr_config = true;
+    qos.new_display("sim".to_owned());
+    qos.set_support_changing_quality("sim", false);
+    qos.set_restartable("sim", true);
+    qos.set_encoder_hardware("sim", true, 60);
+    qos.ratio = 6.0;
+    sim::run_with_window(&sc, qos)
+}
+
+/// The ratios the encoder was created with, and when, from `from_ms` on.
+fn created_with(report: &sim::WindowReport, from_ms: u32) -> Vec<(u32, f32)> {
+    let mut created: Vec<(u32, f32)> = Vec::new();
+    let mut last = None;
+    for &(at, _, _, ratio) in &report.report.trace {
+        if last != Some(ratio) {
+            if at >= from_ms {
+                created.push((at, ratio));
+            }
+            last = Some(ratio);
+        }
+    }
+    created
+}
+
+/// The cuts among `created_with`: each time the encoder was created again lower than it was.
+fn cuts(created: &[(u32, f32)]) -> usize {
+    created
+        .windows(2)
+        .filter(|pair| pair[1].1 < pair[0].1)
+        .count()
+}
+
+/// When the encoder was first created at the viewer's target again, among `created_with`.
+fn back_at_target(created: &[(u32, f32)]) -> Option<u32> {
+    created
+        .iter()
+        .find(|(_, ratio)| *ratio >= 6.0)
+        .map(|(at, _)| *at)
+}
+
+#[test]
+fn an_encoder_cut_for_a_short_narrowing_is_not_cut_again_by_the_ceiling_it_left() {
+    // The encoder puts out twice its nominal bitrate (its frames sized for thirty, at sixty) and
+    // the path is narrowed for three seconds, from 30 s on: cut, then not once more after the
+    // path opens again, where before it was cut again for what it was cut to.
+    let r = vaapi_on_path(
+        vec![(0, 100_000.0), (30_000, 1_500.0), (33_000, 100_000.0)],
+        240,
+        Some(30.0),
+    );
+    let created = created_with(&r, 29_000);
+    assert_eq!(cuts(&created), 0, "{created:?}");
+    assert!(created[0].1 < 1.0, "{created:?}");
+    // And back at the target, by half again every thirty seconds (before: not in four minutes).
+    assert!(
+        back_at_target(&created).is_some_and(|at| at <= 220_000),
+        "{created:?}"
+    );
+    // Narrowed to 3 Mbps: the cut that follows in the first second the window is open again
+    // stays (the path has carried more than its ceiling for a second only), not the next one.
+    let r = vaapi_on_path(
+        vec![(0, 100_000.0), (30_000, 3_000.0), (33_000, 100_000.0)],
+        240,
+        Some(30.0),
+    );
+    let created = created_with(&r, 29_000);
+    assert_eq!(cuts(&created), 1, "{created:?}");
+    assert!(
+        back_at_target(&created).is_some_and(|at| at <= 130_000),
+        "{created:?}"
+    );
+}
+
+#[test]
+fn an_encoder_on_a_path_still_narrow_is_still_cut_to_what_it_carries() {
+    for sized_for in [None, Some(45.0), Some(30.0)] {
+        for kbps in [3_000.0, 5_000.0] {
+            let r = vaapi_on_path(vec![(0, 100_000.0), (30_000, kbps)], 240, sized_for);
+            let created = created_with(&r, 29_000);
+            // Cut, and soon cut again while it puts out more than the path settles at.
+            assert!(
+                created.len() >= 2 && created[1].0 < 45_000 && created[1].1 < created[0].1,
+                "{sized_for:?} {kbps}: {created:?}"
+            );
+            assert!(
+                r.report.queue_p95_ms < 300,
+                "{sized_for:?} {kbps}: queue p95 {} ms",
+                r.report.queue_p95_ms
+            );
+        }
+    }
+    // Opened from 2 to 6 Mbps, still under what the encoder put out: the second second over the
+    // ceiling does not come before the cut that the encoder still needs (one second would).
+    let r = vaapi_on_path(
+        vec![(0, 100_000.0), (30_000, 2_000.0), (33_000, 6_000.0)],
+        240,
+        Some(45.0),
+    );
+    let created = created_with(&r, 29_000);
+    assert!(
+        created.len() >= 2 && created[1].0 < 40_000 && created[1].1 < created[0].1,
+        "{created:?}"
+    );
+}
+
+/// Cut by the window to a path of 3 Mbps and created again, the encoder then putting out half
+/// again what it was brought down to (as VAAPI's H.264 does at a lower bitrate); then seconds
+/// in which the ACKs carry `delivered_kbps`, more than the ceiling, the window held up for
+/// `wait_ms` of each: whether the ceiling is still there, and whether the encoder was asked to be
+/// created again.
+fn over_the_ceiling(wait_ms: u64, delivered_kbps: f32) -> (bool, bool) {
+    let mut qos = restart_only_at_7_2_mbps();
+    qos.advance_ms(30_000);
+    window_second(&mut qos, 500, Some(3_000.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    recreate(&mut qos);
+    let ratio = qos.ratio();
+    qos.store_bitrate_at(ratio, (BASE_KBPS * ratio * 1.5) as u32);
+    assert!(qos.capacity.has_ceiling());
+    for _ in 0..4 {
+        window_second(&mut qos, wait_ms, Some(delivered_kbps));
+        qos.store_bitrate_at(ratio, (BASE_KBPS * ratio * 1.5) as u32);
+        qos.update_display_data(DISPLAY, 60);
+        if qos.take_restart_request(DISPLAY) {
+            return (qos.capacity.has_ceiling(), true);
+        }
+    }
+    (qos.capacity.has_ceiling(), false)
+}
+
+#[test]
+fn a_path_that_carries_more_than_its_ceiling_with_the_window_open_lets_go_of_it() {
+    // The window open: the narrowing is gone, the ceiling with it, and the encoder is not cut
+    // for it once more.
+    assert_eq!(over_the_ceiling(0, 6_000.0), (false, false));
+    // The window held up all the while: the path carries more than it did, but not what is sent;
+    // the ceiling holds, and the encoder is brought under it.
+    assert_eq!(over_the_ceiling(500, 6_000.0), (true, true));
+}
