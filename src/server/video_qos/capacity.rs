@@ -192,6 +192,18 @@ const DEFAULT_ENCODER_FPS: u32 = 30;
 /// An encoder that takes a new bitrate only by being created again, created for a frame rate the
 /// stream's is now this much above or below, is created again for it.
 const FPS_BAND: f32 = 1.25;
+/// But not at every move: the viewer's decoder allows fewer frames when it falls behind and more
+/// when it catches up, back and forth every few seconds (measured with VAAPI: created again
+/// eleven times in two minutes for 36 and 60 in turn, each time with a pause and a key frame).
+/// Above, the encoder puts out more than its bitrate, which is put right once the stream may
+/// have run that much faster for this long of the last `FPS_SPAN`, back and forth or not; below,
+/// it puts out less, which does no harm and is put right for the picture once the stream has
+/// stayed down for `FPS_FALLEN_FOR`. Either way it is created again only for a frame rate within
+/// `FPS_BAND` of the most allowed over the last `FPS_SPAN`, which it is then not created again
+/// for once more when that comes back.
+const FPS_SPAN: Duration = Duration::from_secs(30);
+const FPS_RISEN_FOR: Duration = Duration::from_secs(10);
+const FPS_FALLEN_FOR: Duration = Duration::from_secs(30);
 /// An encoder that takes a new bitrate only by being created again is created once more when it
 /// puts out this much more than it was brought down to, and that no sooner than this after it
 /// was created: its bitrate is known as soon as it is there, and is not proportional to the
@@ -1031,6 +1043,35 @@ pub(super) struct Restart {
     wait_back: Duration,
     /// It was tried higher since it last came down: another cut now is the try's end.
     tried_back: bool,
+    /// The frame rate the viewers allowed when each second of the last `FPS_SPAN` was looked at,
+    /// whatever encoder there was then.
+    fps_seen: VecDeque<(Instant, u32)>,
+    /// Since when the stream may run at fewer frames than the encoder was created for, by more
+    /// than `FPS_BAND`, every second looked at.
+    fps_fallen_since: Option<Instant>,
+}
+
+impl Restart {
+    fn saw_fps(&mut self, now: Instant, fps: u32) {
+        self.fps_seen.push_back((now, fps));
+        while self
+            .fps_seen
+            .front()
+            .is_some_and(|(at, _)| now.saturating_duration_since(*at) > FPS_SPAN)
+        {
+            self.fps_seen.pop_front();
+        }
+    }
+
+    /// How long of the last `FPS_SPAN` the viewers allowed more than `fps` frames a second.
+    fn fps_over_for(&self, fps: f32) -> Duration {
+        self.fps_seen
+            .iter()
+            .zip(self.fps_seen.iter().skip(1))
+            .filter(|((_, seen), _)| *seen as f32 > fps)
+            .map(|((at, _), (next, _))| next.saturating_duration_since(*at))
+            .sum()
+    }
 }
 
 /// Drops what is older than the span the window's blocking is judged over.
@@ -1341,6 +1382,9 @@ impl VideoQoS {
     pub(super) fn encoder_created(&mut self) {
         self.restart.last = Some(self.now());
         self.steady_seconds = 0;
+        // The frame rates allowed of late are kept (`fps_moved`): the next encoder is created for
+        // one within reach of them. How long they stayed under the last one's says nothing of it.
+        self.restart.fps_fallen_since = None;
     }
 
     /// The display's encoder is a hardware one, whose output goes with the frame rate, or a
@@ -1463,6 +1507,40 @@ impl VideoQoS {
             .values()
             .filter_map(encoder_fps)
             .any(|encoder| fps * FPS_BAND < encoder as f32)
+    }
+
+    /// The frame rate allowed now, looked at once a second: whether an encoder that takes a new
+    /// bitrate only by being created again is to be created again for it as one it puts out more
+    /// than its bitrate at, and as one it puts out less at (`FPS_SPAN`).
+    fn fps_moved(&mut self, now: Instant) -> (bool, bool) {
+        let fps = self.highest_fps();
+        self.restart.saw_fps(now, fps);
+        let fallen = self.fps_fallen();
+        let fallen_for = if fallen {
+            let since = *self.restart.fps_fallen_since.get_or_insert(now);
+            now.saturating_duration_since(since)
+        } else {
+            self.restart.fps_fallen_since = None;
+            Duration::ZERO
+        };
+        // Within reach of the most allowed of late: an encoder created for this one is not
+        // created again when that comes back.
+        let most = self.restart.fps_seen.iter().map(|(_, seen)| *seen).max();
+        if most.is_some_and(|most| fps as f32 * FPS_BAND < most as f32) {
+            return (false, false);
+        }
+        let risen_for = self
+            .displays
+            .values()
+            .filter_map(encoder_fps)
+            .min()
+            .map_or(Duration::ZERO, |encoder| {
+                self.restart.fps_over_for(encoder as f32 * FPS_BAND)
+            });
+        (
+            self.fps_risen() && risen_for >= FPS_RISEN_FOR,
+            fallen && fallen_for >= FPS_FALLEN_FOR,
+        )
     }
 
     /// The most the viewer's target and the relay allow.
@@ -2195,6 +2273,8 @@ impl VideoQoS {
             self.ratio = most;
             self.capacity.lowered = false;
         }
+        // Looked at every second, whatever is done in it.
+        let (fps_risen, fps_fallen) = self.fps_moved(now);
         let since_restart = self
             .restart
             .last
@@ -2217,10 +2297,11 @@ impl VideoQoS {
         // than it is taken to, and is created again for the frame rate, also on a congested path
         // that a restart for the path was not worth it for. At fewer it puts out less, which is
         // put right where nothing holds it down: held down or congested, that does no harm, and
-        // the wait to step back up is not started anew for it.
+        // the wait to step back up is not started anew for it. Neither at every move
+        // (`FPS_SPAN`).
         let asked = self.displays.values().any(|display| display.restart);
-        let fallen = !confirmed && !self.restart.below && self.fps_fallen();
-        if apart && !asked && (self.fps_risen() || fallen) {
+        let fallen = !confirmed && !self.restart.below && fps_fallen;
+        if apart && !asked && (fps_risen || fallen) {
             log::info!(
                 "qos: encoder created again for {} fps, ratio {:.2}",
                 self.highest_fps(),
