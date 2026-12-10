@@ -2392,9 +2392,12 @@ impl VideoQoS {
             );
         }
         let clean = reason.is_none();
+        // The video loop measures its second a moment before it is handed here, and starts the
+        // next one a moment after: the two clocks differ by less than a millisecond either way,
+        // so the slack goes both ways. A missed second is a whole one out.
         let consecutive = self.restart.fast_sample_at.is_some_and(|at| {
             let since = now.saturating_duration_since(at);
-            since >= elapsed && since <= elapsed + RECOVER_STEP_SLACK
+            since + RECOVER_STEP_SLACK >= elapsed && since <= elapsed + RECOVER_STEP_SLACK
         });
         // A clean second that breaks a clean run only by when it came: the reasons above do not
         // show it, and it is the one left to tell apart.

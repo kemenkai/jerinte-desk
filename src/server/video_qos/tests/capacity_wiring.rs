@@ -2449,6 +2449,26 @@ fn restart_recovery_second(
     wait_ms: u64,
     frames: usize,
 ) {
+    restart_recovery_second_measured(
+        qos,
+        Duration::from_secs(1),
+        ack_share,
+        queue_ms,
+        wait_ms,
+        frames,
+    );
+}
+
+/// As `restart_recovery_second`, with the video loop's own measure of the second, which may be
+/// a little off the controller's clock.
+fn restart_recovery_second_measured(
+    qos: &mut VideoQoS,
+    elapsed: Duration,
+    ack_share: Option<f32>,
+    queue_ms: Option<u32>,
+    wait_ms: u64,
+    frames: usize,
+) {
     qos.advance_ms(1000);
     let nominal = qos.bitrate() as f32;
     let bytes = (nominal * 125.0) as usize;
@@ -2468,7 +2488,7 @@ fn restart_recovery_second(
         bytes,
         frames,
         Duration::ZERO,
-        Duration::from_secs(1),
+        elapsed,
         ack_share.map(|share| nominal * share),
     );
     qos.update_display_data(DISPLAY, frames);
@@ -2577,6 +2597,47 @@ fn restart_floor_window_still_blocks_without_fresh_oversend_acks() {
             assert_eq!(qos.ratio(), 0.10);
         }
     }
+}
+
+#[test]
+fn restart_fast_recovery_counts_seconds_measured_a_little_longer_than_they_came() {
+    // In the field the video loop's second came out up to a millisecond longer than the time
+    // between two of them on the controller's clock, and half the healthy seconds broke the run.
+    for extra_us in [300, 900, 50_000] {
+        let mut qos = restart_recovery_at(0.49);
+        qos.advance_ms(5_000);
+        for second in 1..=3 {
+            restart_recovery_second_measured(
+                &mut qos,
+                Duration::from_secs(1) + Duration::from_micros(extra_us),
+                Some(1.0),
+                Some(0),
+                0,
+                60,
+            );
+            assert_eq!(qos.take_restart_request(DISPLAY), second == 3, "{extra_us}: {second}");
+        }
+        assert!((qos.ratio() - 1.47).abs() < 0.001);
+    }
+}
+
+#[test]
+fn restart_fast_recovery_still_breaks_its_run_on_a_missed_second() {
+    let mut qos = restart_recovery_at(0.49);
+    qos.advance_ms(5_000);
+    for _ in 0..2 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+    }
+    // One callback lost: the next sample comes two seconds after the last.
+    qos.advance_ms(1000);
+    for _ in 0..2 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), 0.49);
+    }
+    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    assert!(qos.take_restart_request(DISPLAY));
 }
 
 #[test]
