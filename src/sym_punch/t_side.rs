@@ -38,6 +38,12 @@ pub const PASSES: usize = 2;
 pub const PASS_GAP: Duration = Duration::from_millis(100);
 /// One packet per slot, so the rate is 500 packets/s at most.
 pub const SLOT: Duration = Duration::from_millis(2);
+/// Packets that may go back to back when the task wakes late and finds several due. A sleep
+/// ends on the OS timer tick, 15.6 ms on Windows by default (7.8 slots): without catching up the
+/// rate there is one packet per tick, 64/s, and the clamped windows (320 packets) outlast the
+/// session. 16 covers two ticks, so one late wake-up loses no credit either; the average rate
+/// stays one per SLOT, and any 100 ms hold at most 50 + 16 packets.
+pub const MAX_BURST: u32 = 16;
 /// Spray packets per session.
 pub const MAX_SPRAY_PACKETS: usize = 400;
 /// Whole session, counted from the start of `run`.
@@ -134,8 +140,9 @@ pub async fn run(
     let mut pending: Vec<(Instant, SocketAddr)> = Vec::new();
     let mut scheduled = 0usize; // packets sent or pending, against max_packets
     let mut buf = [0u8; PACKET_LEN * 4];
+    let mut pacer = Pacer::new(Instant::now());
     loop {
-        let next_due = pending.first().map(|p| p.0);
+        let next_due = pending.first().map(|p| p.0.max(pacer.ready_at()));
         tokio::select! {
             biased;
             _ = sleep_until(deadline) => return Ok(out),
@@ -174,7 +181,7 @@ pub async fn run(
                             .map(|(off, port)| (now + off, SocketAddr::new(params.peer_ip, port))),
                     );
                     pending.sort_by_key(|p| p.0);
-                    respace(&mut pending, None);
+                    respace(&mut pending);
                 }
             },
             _ = sleep_until(next_due.unwrap_or(deadline)), if next_due.is_some() => {
@@ -186,23 +193,45 @@ pub async fn run(
                     Err(e) => log::trace!("sym t: send: {e}"),
                 }
                 out.spray_sent += 1;
-                // After a stall the rest is overdue: space it from the real send, not from the
-                // schedule, so the rate never goes above one packet per SLOT.
-                respace(&mut pending, Some(Instant::now() + SLOT));
+                // A late wake-up (a coarse timer, a stall) finds the next packets overdue: they
+                // catch up as far as the pacer allows.
+                pacer.sent(Instant::now());
             }
         }
     }
 }
 
-/// Keep `pending` (sorted by due time) at least `SLOT` apart, and, with `floor`, none due before
-/// it. At most `MAX_SPRAY_PACKETS` entries, so a pass over all of them per send is cheap.
-fn respace(pending: &mut [(Instant, SocketAddr)], floor: Option<Instant>) {
-    let mut earliest = floor;
+/// Keep `pending` (sorted by due time) at least `SLOT` apart.
+fn respace(pending: &mut [(Instant, SocketAddr)]) {
+    let mut earliest: Option<Instant> = None;
     for p in pending.iter_mut() {
         if let Some(e) = earliest {
             p.0 = p.0.max(e);
         }
         earliest = Some(p.0 + SLOT);
+    }
+}
+
+/// Rate limit on real send times (GCRA): one packet per `SLOT` on average, and at most
+/// `MAX_BURST` back to back, however late the task wakes.
+struct Pacer {
+    /// The earliest a packet may go.
+    next: Instant,
+}
+
+impl Pacer {
+    fn new(now: Instant) -> Self {
+        Self { next: now }
+    }
+
+    fn ready_at(&self) -> Instant {
+        self.next
+    }
+
+    /// A packet went at `now`. Credit older than `MAX_BURST` slots is dropped.
+    fn sent(&mut self, now: Instant) {
+        let oldest = now.checked_sub(SLOT * (MAX_BURST - 1)).unwrap_or(now);
+        self.next = self.next.max(oldest) + SLOT;
     }
 }
 
@@ -492,28 +521,90 @@ mod tests {
     }
 
     #[test]
-    fn respace_never_bursts_after_a_stall() {
+    fn respace_keeps_the_schedule_slot_apart() {
         let dst = SocketAddr::new(LO, 9);
         let t0 = Instant::now();
-        // a 50 ms stall: 25 packets, due 2 ms apart, are all overdue when the task wakes
-        let mut pending: Vec<(Instant, SocketAddr)> =
-            (0..25).map(|i| (t0 + SLOT * i, dst)).collect();
-        let mut now = t0 + Duration::from_millis(50);
-        let mut sent = Vec::new();
-        while !pending.is_empty() {
-            let at = pending[0].0.max(now);
-            pending.remove(0);
-            sent.push(at);
-            now = at;
-            respace(&mut pending, Some(now + SLOT));
-        }
-        assert_eq!(sent.len(), 25);
-        for w in sent.windows(2) {
-            assert!(w[1] - w[0] >= SLOT, "burst: {:?}", w[1] - w[0]);
-        }
-        // without a stall the schedule is kept: ports stay SLOT apart, nothing moves earlier
+        // ports stay SLOT apart, nothing moves earlier
         let mut p: Vec<(Instant, SocketAddr)> = vec![(t0, dst), (t0, dst), (t0 + SLOT * 5, dst)];
-        respace(&mut p, None);
+        respace(&mut p);
         assert_eq!(p.iter().map(|x| x.0).collect::<Vec<_>>(), vec![t0, t0 + SLOT, t0 + SLOT * 5]);
+    }
+
+    /// Send times of `n` packets, all due from `t0` on, when the timer only fires every `tick`.
+    fn paced(n: usize, tick: Duration) -> Vec<Instant> {
+        let t0 = Instant::now();
+        let mut pacer = Pacer::new(t0);
+        let (mut now, mut sent) = (t0, Vec::new());
+        while sent.len() < n {
+            while sent.len() < n && pacer.ready_at() <= now {
+                sent.push(now);
+                pacer.sent(now);
+            }
+            now += tick;
+        }
+        sent
+    }
+
+    /// Most packets in any window of `len`, and most at one instant.
+    fn peaks(sent: &[Instant], len: Duration) -> (usize, usize) {
+        let window = |i: usize, len| sent[i..].iter().take_while(|&&b| b - sent[i] < len).count();
+        let in_len = (0..sent.len()).map(|i| window(i, len)).max().unwrap_or(0);
+        let at_once =
+            (0..sent.len()).map(|i| window(i, Duration::from_nanos(1))).max().unwrap_or(0);
+        (in_len, at_once)
+    }
+
+    #[test]
+    fn pacer_catches_up_on_a_coarse_timer_without_passing_the_rate() {
+        let burst = MAX_BURST as usize;
+        let per_100ms = (Duration::from_millis(100).as_micros() / SLOT.as_micros()) as usize;
+        // a fine timer: one packet per SLOT, never two at once
+        let fine = paced(320, SLOT);
+        assert_eq!(fine[319] - fine[0], SLOT * 319);
+        assert_eq!(peaks(&fine, Duration::from_millis(100)), (per_100ms, 1));
+        // the Windows default tick: still about 500/s, not one packet per tick
+        let coarse = paced(320, WIN_TICK);
+        assert!(coarse[319] - coarse[0] <= Duration::from_millis(660), "{:?}", coarse[319]);
+        let (in_100ms, at_once) = peaks(&coarse, Duration::from_millis(100));
+        assert!(in_100ms <= per_100ms + burst, "{in_100ms} in 100 ms");
+        assert!(at_once <= burst);
+        // a stall of 50 ms: the backlog goes out MAX_BURST at a time, not all at once
+        let stalled = paced(100, Duration::from_millis(50));
+        assert_eq!(peaks(&stalled, Duration::from_nanos(1)).1, burst);
+        assert!(peaks(&stalled, Duration::from_millis(100)).0 <= per_100ms + burst);
+    }
+
+    /// The default Windows timer tick: tokio's sleeps end on it there.
+    const WIN_TICK: Duration = Duration::from_micros(15_625);
+
+    /// Moves the paused clock by `stall`, then in steps of `step`: a timer fires on a step only,
+    /// like a coarse OS timer. Never idle, so tokio does not auto-advance in between.
+    fn step_clock(stall: Duration, step: Duration) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            tokio::time::advance(stall).await;
+            loop {
+                tokio::time::advance(step).await;
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn coarse_timer_still_sprays_at_the_design_pace() {
+        // 320 packets take 0.64 s at one per SLOT; one per tick would take 5 s.
+        let clock = step_clock(Duration::ZERO, WIN_TICK);
+        let out = t_run(NatClass::EasyInc, fresh_tid(), 800, four_full_hints()).await;
+        clock.abort();
+        assert_eq!(out.spray_sent, 320);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stall_is_followed_by_one_burst_at_most() {
+        // One packet at 0, a 200 ms stall with 100 packets overdue, then a 1 ms timer up to
+        // the deadline at 310 ms: the catch-up is MAX_BURST, the rest goes one per SLOT.
+        let clock = step_clock(Duration::from_millis(200), Duration::from_millis(1));
+        let out = t_run(NatClass::EasyInc, fresh_tid(), 310, four_full_hints()).await;
+        clock.abort();
+        let most = 1 + MAX_BURST as usize + 110 / 2;
+        assert!((most - 3..=most).contains(&out.spray_sent), "{} sent", out.spray_sent);
     }
 }
