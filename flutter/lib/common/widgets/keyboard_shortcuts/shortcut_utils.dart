@@ -50,6 +50,27 @@ Set<String> shortcutModSetFrom(dynamic rawMods) {
 bool shouldSeedDefaultShortcutBindings(Map<String, dynamic> config) =>
     !config.containsKey('bindings');
 
+/// The config an unset `keyboard-shortcuts` value stands for: a user who never
+/// configured shortcuts has them on, with the defaults that enabling seeds.
+/// Mirrors `unset_bindings` in `src/keyboard/shortcuts.rs`.
+Map<String, dynamic> defaultShortcutConfigJson(
+        ShortcutPlatformCapabilities cap) =>
+    {
+      'enabled': true,
+      'pass_through': false,
+      'bindings': filterDefaultBindingsForPlatform(kDefaultShortcutBindings, cap),
+    };
+
+/// Whether a matched shortcut takes its chord from the remote. Display
+/// switching does only while the peer has another display to switch to;
+/// otherwise the chord goes to the remote, where Ctrl+Alt+Left/Right is a
+/// common desktop shortcut (e.g. switching workspaces on Linux). Mirrors
+/// `shortcut_owns_chord` in `src/keyboard/shortcuts.rs`.
+bool shortcutOwnsChord(String actionId, int displays) =>
+    displays >= 2 ||
+    (actionId != kShortcutActionSwitchDisplayNext &&
+        actionId != kShortcutActionSwitchDisplayPrev);
+
 bool isSwitchTabShortcutAction(String? actionId) {
   return actionId == kShortcutActionSwitchTabNext ||
       actionId == kShortcutActionSwitchTabPrev;

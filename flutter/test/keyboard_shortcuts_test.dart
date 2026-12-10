@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_hbb/common/widgets/keyboard_shortcuts/shortcut_actions.dart';
@@ -375,6 +376,71 @@ void main() {
         shouldSeedDefaultShortcutBindings(
             <String, dynamic>{'enabled': false, 'bindings': <dynamic>[]}),
         isFalse);
+  });
+
+  test('an unset config reads as enabled with the seeded defaults', () {
+    Map<String, dynamic>? bindingFor(Map<String, dynamic> json, String id) =>
+        (json['bindings'] as List<Map<String, dynamic>>)
+            .where((b) => b['action'] == id)
+            .firstOrNull;
+
+    final json = defaultShortcutConfigJson(capabilities());
+    expect(json['enabled'], isTrue);
+    expect(json['pass_through'], isFalse);
+    // Same list the first enable would seed, so enabling it is a no-op.
+    expect(json['bindings'],
+        filterDefaultBindingsForPlatform(kDefaultShortcutBindings, capabilities()));
+    expect(shouldSeedDefaultShortcutBindings(json), isFalse);
+    expect(bindingFor(json, kShortcutActionSwitchDisplayNext), {
+      'action': kShortcutActionSwitchDisplayNext,
+      'mods': ['primary', 'alt'],
+      'key': 'arrow_right',
+    });
+    expect(bindingFor(json, kShortcutActionSwitchDisplayPrev), {
+      'action': kShortcutActionSwitchDisplayPrev,
+      'mods': ['primary', 'alt'],
+      'key': 'arrow_left',
+    });
+    final config = ShortcutConfig.fromJson(json);
+    expect(config.enabled, isTrue);
+    expect(config.bindings, json['bindings']);
+
+    // Mobile drops fullscreen / screenshot, as the Rust matcher does.
+    final mobile = defaultShortcutConfigJson(capabilities(
+        includeFullscreenShortcut: false, includeScreenshotShortcut: false));
+    expect(bindingFor(mobile, kShortcutActionToggleFullscreen), isNull);
+    expect(bindingFor(mobile, kShortcutActionScreenshot), isNull);
+    expect(bindingFor(mobile, kShortcutActionSwitchDisplayNext), isNotNull);
+
+    // Apple leaves Ctrl+Alt+Del unbound, as Rust `unset_bindings` does.
+    expect(bindingFor(json, kShortcutActionSendCtrlAltDel), isNotNull);
+    debugDefaultTargetPlatformOverride = TargetPlatform.macOS;
+    try {
+      final apple = defaultShortcutConfigJson(capabilities());
+      expect(bindingFor(apple, kShortcutActionSendCtrlAltDel), isNull);
+      expect(bindingFor(apple, kShortcutActionSwitchDisplayNext), isNotNull);
+    } finally {
+      debugDefaultTargetPlatformOverride = null;
+    }
+  });
+
+  test('display switching owns its chord only with a second display', () {
+    for (final action in [
+      kShortcutActionSwitchDisplayNext,
+      kShortcutActionSwitchDisplayPrev,
+    ]) {
+      expect(shortcutOwnsChord(action, 0), isFalse, reason: action);
+      expect(shortcutOwnsChord(action, 1), isFalse, reason: action);
+      expect(shortcutOwnsChord(action, 2), isTrue, reason: action);
+    }
+    for (final action in [
+      kShortcutActionSwitchDisplayAll,
+      kShortcutActionScreenshot,
+      kShortcutActionSendCtrlAltDel,
+    ]) {
+      expect(shortcutOwnsChord(action, 0), isTrue, reason: action);
+      expect(shortcutOwnsChord(action, 1), isTrue, reason: action);
+    }
   });
 
   test('ShortcutConfig.parse reads the flags and bindings once', () {

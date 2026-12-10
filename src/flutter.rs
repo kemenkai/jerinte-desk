@@ -567,6 +567,12 @@ impl SessionHandler {
 }
 
 impl FlutterHandler {
+    /// Number of displays the peer reported, kept current by
+    /// `set_peer_info` and `set_displays`.
+    pub(crate) fn display_count(&self) -> usize {
+        self.peer_info.read().unwrap().displays.len()
+    }
+
     /// Push an event to all the event queues.
     /// An event is stored as json in the event queues.
     ///

@@ -77,16 +77,10 @@ class KeyboardShortcutsPageBodyState extends State<KeyboardShortcutsPageBody> {
   // ----- Persistence helpers -----
 
   Map<String, dynamic> _readJson() {
-    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
-    if (raw.isEmpty) return {'enabled': false, 'bindings': <dynamic>[]};
-    try {
-      final parsed = jsonDecode(raw) as Map<String, dynamic>;
-      parsed['bindings'] ??= <dynamic>[];
-      parsed['enabled'] ??= false;
-      return parsed;
-    } catch (_) {
-      return {'enabled': false, 'bindings': <dynamic>[]};
-    }
+    final json = ShortcutModel.readConfigJson();
+    json['bindings'] ??= <dynamic>[];
+    json['enabled'] ??= false;
+    return json;
   }
 
   Future<void> _writeJson(Map<String, dynamic> json) async {

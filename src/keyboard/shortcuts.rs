@@ -106,13 +106,16 @@ pub struct Bindings {
 
 pub fn default_bindings() -> Vec<Binding> {
     let prefix = || vec![Modifier::Primary, Modifier::Alt, Modifier::Shift];
+    // Display switching follows the common Ctrl+Alt+Left/Right convention of
+    // other remote desktop clients (Cmd+Option on Apple).
+    let display = || vec![Modifier::Primary, Modifier::Alt];
     // Defaults align with AnyDesk's M/S/I/C/Delete/Arrow/Digit conventions
     // where applicable; "P" for screenshot also matches AnyDesk.
     vec![
         Binding { action: action_id::SEND_CTRL_ALT_DEL.into(),         mods: prefix(), key: "delete".into() },
         Binding { action: action_id::TOGGLE_FULLSCREEN.into(),         mods: prefix(), key: "enter".into() },
-        Binding { action: action_id::SWITCH_DISPLAY_NEXT.into(),       mods: prefix(), key: "arrow_right".into() },
-        Binding { action: action_id::SWITCH_DISPLAY_PREV.into(),       mods: prefix(), key: "arrow_left".into() },
+        Binding { action: action_id::SWITCH_DISPLAY_NEXT.into(),       mods: display(), key: "arrow_right".into() },
+        Binding { action: action_id::SWITCH_DISPLAY_PREV.into(),       mods: display(), key: "arrow_left".into() },
         Binding { action: action_id::SCREENSHOT.into(),                mods: prefix(), key: "p".into() },
         Binding { action: action_id::TOGGLE_SHOW_REMOTE_CURSOR.into(), mods: prefix(), key: "m".into() },
         Binding { action: action_id::TOGGLE_MUTE.into(),               mods: prefix(), key: "s".into() },
@@ -241,11 +244,29 @@ pub fn event_to_key_name(event: &rdev::Event) -> Option<String> {
     })
 }
 
+/// The config an unset `keyboard-shortcuts` value stands for: shortcuts on,
+/// with the default bindings the Flutter side seeds on first enable
+/// (`defaultShortcutConfigJson` in `shortcut_utils.dart`). Apple platforms
+/// leave Ctrl+Alt+Del unbound, as `filterDefaultBindingsForPlatform` does.
+/// The other platform-hidden actions are dropped by `reload_from_raw`.
+fn unset_bindings(platform: &str) -> Bindings {
+    let apple = matches!(platform, "macos" | "ios");
+    Bindings {
+        enabled: true,
+        pass_through: false,
+        bindings: default_bindings()
+            .into_iter()
+            .filter(|b| !(apple && b.action == action_id::SEND_CTRL_ALT_DEL))
+            .collect(),
+    }
+}
+
 /// Read keyboard-shortcut bindings from `LocalConfig` and refresh the cache.
 ///
-/// Empty or invalid JSON falls back to `Bindings::default()` (disabled, no
-/// bindings). Call this once at startup and again whenever the config is
-/// written.
+/// An unset value means the user never configured shortcuts and reads as
+/// enabled with the default bindings. A saved config is used as is; invalid
+/// JSON falls back to `Bindings::default()` (disabled, no bindings). Call this
+/// once at startup and again whenever the config is written.
 pub fn reload_from_config() {
     let raw = hbb_common::config::LocalConfig::get_option(LOCAL_CONFIG_KEY);
     #[cfg(target_os = "linux")]
@@ -257,7 +278,7 @@ pub fn reload_from_config() {
 
 fn reload_from_raw(raw: &str, platform: &str, is_wayland: bool) {
     let mut parsed: Bindings = if raw.is_empty() {
-        Bindings::default()
+        unset_bindings(platform)
     } else {
         match serde_json::from_str(&raw) {
             Ok(parsed) => parsed,
@@ -525,6 +546,8 @@ pub fn try_dispatch(
         EventType::KeyPress(key) if super::TO_RELEASE.lock().unwrap().contains_key(&key) => None,
         _ => match_event(event),
     };
+    let action_id =
+        action_id.filter(|a| shortcut_owns_chord(a, session_display_count(sid)));
     let Some(action_id) = action_id else {
         restore_remote_modifiers(sid, event, keyboard_mode, peer, &send);
         return false;
@@ -551,6 +574,24 @@ pub fn try_dispatch(
     }
     push_shortcut_event(sid, &action_id);
     true
+}
+
+/// Whether a matched shortcut takes its chord from the remote. Display
+/// switching does only while the peer has another display to switch to;
+/// otherwise the chord goes to the remote, where Ctrl+Alt+Left/Right is a
+/// common desktop shortcut (e.g. switching workspaces on Linux).
+#[cfg(any(feature = "flutter", test))]
+fn shortcut_owns_chord(action_id: &str, displays: usize) -> bool {
+    displays >= 2
+        || !matches!(action_id, action_id::SWITCH_DISPLAY_NEXT | action_id::SWITCH_DISPLAY_PREV)
+}
+
+/// Displays of the session's peer; 0 when the session is gone, so display
+/// switching leaves the chord to the remote.
+#[cfg(feature = "flutter")]
+fn session_display_count(session_id: &hbb_common::SessionID) -> usize {
+    crate::flutter::sessions::get_session_by_session_id(session_id)
+        .map_or(0, |session| session.ui_handler.display_count())
 }
 
 #[cfg(feature = "flutter")]
@@ -930,16 +971,87 @@ mod tests {
     #[test]
     fn reload_handles_missing_and_invalid_json() {
         let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        // empty (no value set) → defaults
+        // empty (never configured) → enabled with the default bindings
         reload_from_raw("", "windows", false);
+        let b = current();
+        assert!(b.enabled);
+        assert!(!b.pass_through);
+        assert_eq!(b.bindings, default_bindings());
+
+        // invalid JSON → disabled, no bindings (no panic)
+        reload_from_raw("not json", "windows", false);
+        let b = current();
+        assert!(!b.enabled);
+        assert!(b.bindings.is_empty());
+    }
+
+    #[test]
+    fn unset_config_switches_displays_with_primary_alt_arrows() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for platform in ["windows", "linux", "macos", "android", "ios"] {
+            reload_from_raw("", platform, false);
+            let b = current();
+            assert!(b.enabled, "{platform}");
+            let alt_primary = [Modifier::Primary, Modifier::Alt];
+            assert_eq!(match_normalized("arrow_right", &alt_primary, &b),
+                Some(action_id::SWITCH_DISPLAY_NEXT), "{platform}");
+            assert_eq!(match_normalized("arrow_left", &alt_primary, &b),
+                Some(action_id::SWITCH_DISPLAY_PREV), "{platform}");
+            // The old Shift chord no longer switches displays.
+            let with_shift = [Modifier::Primary, Modifier::Alt, Modifier::Shift];
+            assert_eq!(match_normalized("arrow_right", &with_shift, &b), None, "{platform}");
+            let apple = matches!(platform, "macos" | "ios");
+            assert_eq!(
+                b.bindings.iter().any(|x| x.action == action_id::SEND_CTRL_ALT_DEL),
+                !apple, "{platform}");
+            let mobile = matches!(platform, "android" | "ios");
+            assert_eq!(
+                b.bindings.iter().any(|x| x.action == action_id::SCREENSHOT),
+                !mobile, "{platform}");
+        }
+    }
+
+    #[test]
+    fn display_switch_leaves_its_chord_to_a_single_display_peer() {
+        for action in [action_id::SWITCH_DISPLAY_NEXT, action_id::SWITCH_DISPLAY_PREV] {
+            assert!(!shortcut_owns_chord(action, 0), "{action}");
+            assert!(!shortcut_owns_chord(action, 1), "{action}");
+            assert!(shortcut_owns_chord(action, 2), "{action}");
+            assert!(shortcut_owns_chord(action, 3), "{action}");
+        }
+        for action in [action_id::SWITCH_DISPLAY_ALL, action_id::SCREENSHOT,
+            action_id::SEND_CTRL_ALT_DEL, action_id::TOGGLE_FULLSCREEN] {
+            assert!(shortcut_owns_chord(action, 0), "{action}");
+            assert!(shortcut_owns_chord(action, 1), "{action}");
+        }
+    }
+
+    #[test]
+    fn saved_config_is_used_as_is() {
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Turned off by the user: stays off, its bindings kept for later.
+        reload_from_raw(&serde_json::to_string(&Bindings {
+            enabled: false, pass_through: false, bindings: default_bindings(),
+        }).unwrap(), "windows", false);
+        let b = current();
+        assert!(!b.enabled);
+        assert_eq!(match_normalized("arrow_right", &[Modifier::Primary, Modifier::Alt], &b), None);
+
+        // A config saved without a bindings list is not reseeded.
+        reload_from_raw(r#"{"enabled":false}"#, "windows", false);
         let b = current();
         assert!(!b.enabled);
         assert!(b.bindings.is_empty());
 
-        // invalid JSON → defaults (no panic)
-        reload_from_raw("not json", "windows", false);
+        // Bindings the user changed (including the old Shift default) stay.
+        let custom = Bindings { enabled: true, pass_through: false, bindings: vec![
+            Binding { action: action_id::SWITCH_DISPLAY_NEXT.into(),
+                mods: vec![Modifier::Primary, Modifier::Alt, Modifier::Shift], key: "arrow_right".into() },
+        ] };
+        reload_from_raw(&serde_json::to_string(&custom).unwrap(), "windows", false);
         let b = current();
-        assert!(!b.enabled);
+        assert_eq!(*b, custom);
+        assert_eq!(match_normalized("arrow_right", &[Modifier::Primary, Modifier::Alt], &b), None);
     }
 
     #[test]
@@ -1041,6 +1153,32 @@ mod tests {
             *fired.borrow(),
             vec![action_id::SCREENSHOT.to_owned(), action_id::TOGGLE_CHAT.to_owned()]
         );
+
+        release_chord(chord);
+    }
+
+    /// Display switching leaves its chord to a peer with no second display.
+    #[cfg(feature = "flutter")]
+    #[test]
+    fn display_switch_chord_reaches_a_peer_without_a_second_display() {
+        use base::message_proto::KeyboardMode;
+        use rdev::Key;
+
+        let _guard = CACHE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let chord = enable_defaults_and_hold_chord();
+        // Primary+Alt without Shift is the display switching chord.
+        super::super::event_to_key_events(
+            "windows".into(), &make_release(Key::ShiftLeft), KeyboardMode::Map, None,
+        );
+        let right = make_press(Key::RightArrow);
+        assert_eq!(match_event(&right).as_deref(), Some(action_id::SWITCH_DISPLAY_NEXT));
+        // SID_A has no session, so no displays: the chord goes to the remote.
+        let dispatch = |e: &rdev::Event| {
+            try_dispatch(Some(&SID_A), e, "map", || "windows".into(), |_| {})
+        };
+        assert!(!dispatch(&right));
+        assert!(fired_keys().is_empty());
+        assert!(!dispatch(&make_release(Key::RightArrow)));
 
         release_chord(chord);
     }

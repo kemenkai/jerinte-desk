@@ -103,8 +103,10 @@ final List<Map<String, Object>> kDefaultShortcutBindings = [
   for (final entry in <List<Object>>[
     [kShortcutActionSendCtrlAltDel,         'delete'],
     [kShortcutActionToggleFullscreen,       'enter'],
-    [kShortcutActionSwitchDisplayNext,      'arrow_right'],
-    [kShortcutActionSwitchDisplayPrev,      'arrow_left'],
+    // Display switching follows the common Ctrl+Alt+Left/Right convention of
+    // other remote desktop clients (Cmd+Option on Apple).
+    [kShortcutActionSwitchDisplayNext,      'arrow_right', _kDisplayMods],
+    [kShortcutActionSwitchDisplayPrev,      'arrow_left',  _kDisplayMods],
     [kShortcutActionScreenshot,             'p'],
     [kShortcutActionToggleShowRemoteCursor, 'm'],
     // The tested iPad/Bluetooth keyboard setup did not deliver the complete
@@ -116,7 +118,9 @@ final List<Map<String, Object>> kDefaultShortcutBindings = [
   ])
     {
       'action': entry[0],
-      'mods': const ['primary', 'alt', 'shift'],
+      'mods': entry.length > 2 ? entry[2] : const ['primary', 'alt', 'shift'],
       'key': entry[1],
     },
 ];
+
+const _kDisplayMods = ['primary', 'alt'];

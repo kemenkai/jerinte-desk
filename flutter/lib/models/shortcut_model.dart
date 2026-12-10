@@ -100,7 +100,7 @@ class ShortcutModel {
     }));
   }
 
-  static String _configRaw = '';
+  static String? _configRaw;
   static ShortcutConfig _config = ShortcutConfig.parse('');
   static ShortcutConfig _activeConfig = _config;
 
@@ -112,11 +112,29 @@ class ShortcutModel {
   static ShortcutConfig config({bool active = false}) {
     final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
     if (raw != _configRaw) {
-      _config = ShortcutConfig.parse(raw);
-      _activeConfig = _config.forPlatform(currentPlatformCapabilities());
+      final capabilities = currentPlatformCapabilities();
+      _config = raw.isEmpty
+          ? ShortcutConfig.fromJson(defaultShortcutConfigJson(capabilities))
+          : ShortcutConfig.parse(raw);
+      _activeConfig = _config.forPlatform(capabilities);
       _configRaw = raw;
     }
     return active ? _activeConfig : _config;
+  }
+
+  /// The stored config as a JSON map the caller may edit and write back. An
+  /// unset value (never configured) reads as [defaultShortcutConfigJson];
+  /// invalid JSON reads as an empty map (disabled, not yet seeded).
+  static Map<String, dynamic> readConfigJson() {
+    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
+    if (raw.isEmpty) {
+      return defaultShortcutConfigJson(currentPlatformCapabilities());
+    }
+    try {
+      return jsonDecode(raw) as Map<String, dynamic>;
+    } catch (_) {
+      return {};
+    }
   }
 
   /// Read the bindings JSON from LocalConfig. Returns a copy the caller may
@@ -135,36 +153,21 @@ class ShortcutModel {
   /// suspended). Stored in the same JSON blob so a single reload refreshes
   /// both flags on every active matcher.
   static Future<void> setPassThrough(bool v) async {
-    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
-    Map<String, dynamic> json = {};
-    if (raw.isNotEmpty) {
-      try {
-        json = jsonDecode(raw) as Map<String, dynamic>;
-      } catch (_) {
-        json = {};
-      }
-    }
+    final json = readConfigJson();
     json['pass_through'] = v;
     await bind.mainSetLocalOption(
         key: kShortcutLocalConfigKey, value: jsonEncode(json));
     bind.mainReloadKeyboardShortcuts();
   }
 
-  /// Flip the master `enabled` flag and persist. On the first enable we seed
-  /// the default bindings so common combos work out of the box; otherwise we
-  /// preserve whatever the user already has, an empty list included. Refreshes the matcher cache so
-  /// the change takes effect immediately (Rust on native, JS via the bridge
-  /// on Web).
+  /// Flip the master `enabled` flag and persist. A config that never held a
+  /// bindings list gets the default bindings on enable so common combos work
+  /// out of the box (an unset config already reads as enabled with them);
+  /// otherwise we preserve whatever the user already has, an empty list
+  /// included. Refreshes the matcher cache so the change takes effect
+  /// immediately (Rust on native, JS via the bridge on Web).
   static Future<void> setEnabled(bool v) async {
-    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
-    Map<String, dynamic> json = {};
-    if (raw.isNotEmpty) {
-      try {
-        json = jsonDecode(raw) as Map<String, dynamic>;
-      } catch (_) {
-        json = {};
-      }
-    }
+    final json = readConfigJson();
     json['enabled'] = v;
     if (v && shouldSeedDefaultShortcutBindings(json)) {
       json['bindings'] = filterDefaultBindingsForPlatform(
@@ -237,7 +240,8 @@ class ShortcutModel {
 }
 
 /// One parsed view of the `keyboard-shortcuts` LocalConfig value. Malformed
-/// or missing input parses as disabled with no bindings.
+/// input parses as disabled with no bindings. [ShortcutModel.config] reads an
+/// unset value as [defaultShortcutConfigJson] before it gets here.
 class ShortcutConfig {
   final bool enabled;
   final bool passThrough;
@@ -264,16 +268,18 @@ class ShortcutConfig {
   static ShortcutConfig parse(String raw) {
     if (raw.isEmpty) return const ShortcutConfig._(false, false, []);
     try {
-      final parsed = jsonDecode(raw) as Map<String, dynamic>;
-      return ShortcutConfig._(
-        parsed['enabled'] == true,
-        parsed['pass_through'] == true,
-        List.unmodifiable(shortcutBindingMapsFrom(parsed['bindings'])),
-      );
+      return ShortcutConfig.fromJson(jsonDecode(raw) as Map<String, dynamic>);
     } catch (_) {
       return const ShortcutConfig._(false, false, []);
     }
   }
+
+  factory ShortcutConfig.fromJson(Map<String, dynamic> json) =>
+      ShortcutConfig._(
+        json['enabled'] == true,
+        json['pass_through'] == true,
+        List.unmodifiable(shortcutBindingMapsFrom(json['bindings'])),
+      );
 }
 
 /// Register the default-bound shortcut actions that aren't already wired by
@@ -283,8 +289,8 @@ class ShortcutConfig {
 ///
 /// We register unconditionally — even when shortcuts are master-disabled —
 /// because the matcher (Rust + JS) gates dispatch via the `enabled` flag,
-/// so registered closures are functionally invisible until the user flips
-/// shortcuts on. This keeps the wiring simple (no rebind callbacks across
+/// so registered closures are functionally invisible while shortcuts are
+/// off. This keeps the wiring simple (no rebind callbacks across
 /// sessions) and lets the user toggle shortcuts mid-session without
 /// reconnecting.
 ///

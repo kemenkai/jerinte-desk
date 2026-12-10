@@ -1,52 +1,24 @@
 // flutter/lib/common/widgets/keyboard_shortcuts/display.dart
-import 'dart:convert';
 import 'package:flutter/foundation.dart';
-import '../../../consts.dart';
-import '../../../models/platform_model.dart';
-import 'shortcut_utils.dart';
+import '../../../models/shortcut_model.dart';
 
-/// Read the bindings JSON and produce a human-readable shortcut string for
+/// Read the bindings config and produce a human-readable shortcut string for
 /// `actionId`, formatted for the current OS. Returns null if unbound, or —
 /// when [requireEnabled] is true (the default) — when the master toggle is
 /// off. The configuration page passes `requireEnabled: false` so users still
 /// see what they have bound while the feature is disabled.
 class ShortcutDisplay {
-  // Cache parsed JSON keyed by the raw string — called per visible action on
-  // every menu rebuild, so the jsonDecode is the real cost. Invalidation is
-  // automatic: a write changes the raw and we re-parse.
-  static String? _cachedRaw;
-  static Map<String, dynamic>? _cachedParsed;
-
-  @visibleForTesting
-  static void resetCache() {
-    _cachedRaw = null;
-    _cachedParsed = null;
-  }
-
   static String? formatFor(String actionId, {bool requireEnabled = true}) {
-    final raw = bind.mainGetLocalOption(key: kShortcutLocalConfigKey);
-    if (raw.isEmpty) return null;
-    Map<String, dynamic>? parsed;
-    if (raw == _cachedRaw) {
-      parsed = _cachedParsed;
-    } else {
-      try {
-        parsed = jsonDecode(raw) as Map<String, dynamic>;
-      } catch (_) {
-        parsed = null;
-      }
-      _cachedRaw = raw;
-      _cachedParsed = parsed;
-    }
-    if (parsed == null) return null;
-    if (requireEnabled && parsed['enabled'] != true) return null;
+    // [ShortcutModel.config] parses once per stored value and reads an unset
+    // value as the defaults, so menus show the same combos the matcher fires.
+    final config = ShortcutModel.config();
+    if (requireEnabled && !config.enabled) return null;
     // When pass-through is on, the matcher returns early on every keystroke.
     // Showing the bound combo next to a menu item would lie to the user — they
     // would press it expecting the local action and instead the keys would go
     // to the remote. Treat as unbound for display purposes.
-    if (requireEnabled && parsed['pass_through'] == true) return null;
-    final list = shortcutBindingMapsFrom(parsed['bindings']);
-    final found = list.firstWhere(
+    if (requireEnabled && config.passThrough) return null;
+    final found = config.bindings.firstWhere(
       (b) => b['action'] == actionId,
       orElse: () => {},
     );

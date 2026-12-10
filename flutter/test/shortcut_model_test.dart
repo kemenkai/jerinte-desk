@@ -108,6 +108,41 @@ Future<void> _rawKey(InputModel input,
   input.handleRawKeyEvent(event);
 }
 
+class _DisplaySwitchBinding extends _LegacyBinding {
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      '{"enabled":true,"bindings":[{"action":"switch_display_next",'
+      '"key":"arrow_right","mods":["alt"]}]}';
+}
+
+/// LocalConfig holding only the `keyboard-shortcuts` value.
+class _ConfigBinding extends Fake implements RustdeskImpl {
+  _ConfigBinding(this.raw);
+
+  String raw;
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      key == kShortcutLocalConfigKey ? raw : '';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    expect(key, kShortcutLocalConfigKey);
+    raw = value;
+  }
+
+  @override
+  void mainReloadKeyboardShortcuts({dynamic hint}) {}
+
+  @override
+  bool mainCurrentIsWayland({dynamic hint}) => false;
+
+  @override
+  String mainGetDefaultKeyboardShortcuts({dynamic hint}) =>
+      jsonEncode(kDefaultShortcutBindings);
+}
+
 class _Session extends Fake implements FFI {
   @override
   bool closed = false;
@@ -188,6 +223,103 @@ void main() {
       });
     }
   }
+
+  for (final displays in [1, 2]) {
+    test('Display switching with $displays display(s) '
+        '${displays < 2 ? 'leaves the chord to the remote' : 'takes the chord'}',
+        () async {
+      final binding = _DisplaySwitchBinding();
+      platformFFI.setBindingForTesting(binding);
+      session.ffiModel.pi.platform = kPeerPlatformLinux;
+      session.ffiModel.pi.displays
+          .assignAll([for (var i = 0; i < displays; i++) Display()]);
+      final input = InputModel(WeakReference(session))
+        ..keyboardMode = kKeyLegacyMode;
+      addTearDown(() {
+        session.closed = true;
+        input.resetModifiers();
+        input.disposeRelativeMouseMode();
+        RawKeyboard.instance.clearKeysPressed();
+        LocalFlutterShortcutDispatcher.resetFiredKeys();
+        session.ffiModel.dispose();
+      });
+      var switched = 0;
+      model.register(kShortcutActionSwitchDisplayNext, () => switched++);
+
+      await _rawKey(input, scan: 64, key: 0xffe9); // Alt
+      await _rawKey(input, scan: 114, key: 0xff53); // Right
+      await pumpEventQueue();
+      await _rawKey(input, scan: 114, key: 0xff53, down: false);
+      await _rawKey(input, scan: 64, key: 0xffe9, down: false, alt: false);
+      await pumpEventQueue();
+
+      final rightDown =
+          binding.keys.where((key) => key.$1 == 'VK_RIGHT' && key.$2);
+      if (displays < 2) {
+        expect(switched, 0);
+        expect(rightDown, isNotEmpty, reason: 'Right must reach the remote');
+      } else {
+        expect(switched, 1);
+        expect(rightDown, isEmpty, reason: 'Right must not reach the remote');
+      }
+    });
+  }
+
+  test('an unset config is on with the defaults; a saved one is kept',
+      () async {
+    const next = {
+      'action': kShortcutActionSwitchDisplayNext,
+      'mods': ['primary', 'alt'],
+      'key': 'arrow_right',
+    };
+    final binding = _ConfigBinding('');
+    platformFFI.setBindingForTesting(binding);
+
+    expect(ShortcutModel.isEnabled(), isTrue);
+    expect(ShortcutModel.isPassThrough(), isFalse);
+    expect(ShortcutModel.readBindings(), contains(equals(next)));
+    expect(ShortcutModel.config(active: true).bindings, contains(equals(next)));
+    expect(ShortcutModel.readConfigJson()['enabled'], isTrue);
+
+    // Turning it off stores the choice and keeps the bindings for later.
+    await ShortcutModel.setEnabled(false);
+    expect(ShortcutModel.isEnabled(), isFalse);
+    expect(ShortcutModel.readBindings(), contains(equals(next)));
+    await ShortcutModel.setEnabled(true);
+    expect(ShortcutModel.isEnabled(), isTrue);
+    expect(ShortcutModel.readBindings(), contains(equals(next)));
+
+    // Pass-through on an unset config keeps shortcuts enabled.
+    binding.raw = '';
+    await ShortcutModel.setPassThrough(true);
+    expect(ShortcutModel.isEnabled(), isTrue);
+    expect(ShortcutModel.isPassThrough(), isTrue);
+
+    // A saved config, off or customised, is used as is.
+    for (final saved in [
+      {'enabled': false},
+      {
+        'enabled': true,
+        'bindings': [
+          {
+            'action': kShortcutActionSwitchDisplayNext,
+            'mods': ['primary', 'alt', 'shift'],
+            'key': 'arrow_right',
+          },
+        ],
+      },
+    ]) {
+      binding.raw = jsonEncode(saved);
+      expect(ShortcutModel.isEnabled(), saved['enabled']);
+      expect(ShortcutModel.readBindings(), isNot(contains(equals(next))));
+      expect(ShortcutModel.readConfigJson(), saved);
+    }
+
+    // Invalid JSON stays off, as before.
+    binding.raw = 'not json';
+    expect(ShortcutModel.isEnabled(), isFalse);
+    expect(ShortcutModel.readBindings(), isEmpty);
+  });
 
   test('fresh Chat shortcut sends through its outgoing session', () async {
     final binding = _ChatBinding();

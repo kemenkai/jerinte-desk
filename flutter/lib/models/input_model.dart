@@ -1231,7 +1231,8 @@ class InputModel {
           key == keyName &&
           bindingMods.isNotEmpty &&
           listEquals(bindingMods, mods)) {
-        return action;
+        final displays = parent.target?.ffiModel.pi.displays.length ?? 0;
+        return shortcutOwnsChord(action, displays) ? action : null;
       }
     }
     return null;
