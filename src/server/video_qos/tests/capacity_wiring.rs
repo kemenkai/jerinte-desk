@@ -2354,9 +2354,9 @@ fn an_encoder_cut_for_a_short_narrowing_is_not_cut_again_by_the_ceiling_it_left(
     let created = created_with(&r, 29_000);
     assert_eq!(cuts(&created), 0, "{created:?}");
     assert!(created[0].1 < 1.0, "{created:?}");
-    // And back at the target, by half again every thirty seconds (before: not in four minutes).
+    // Fresh evidence permits bounded steps back within 35 seconds of the narrowing ending.
     assert!(
-        back_at_target(&created).is_some_and(|at| at <= 220_000),
+        back_at_target(&created).is_some_and(|at| at <= 68_000),
         "{created:?}"
     );
     // Narrowed to 3 Mbps: the cut that follows in the first second the window is open again
@@ -2369,7 +2369,7 @@ fn an_encoder_cut_for_a_short_narrowing_is_not_cut_again_by_the_ceiling_it_left(
     let created = created_with(&r, 29_000);
     assert_eq!(cuts(&created), 1, "{created:?}");
     assert!(
-        back_at_target(&created).is_some_and(|at| at <= 130_000),
+        back_at_target(&created).is_some_and(|at| at <= 68_000),
         "{created:?}"
     );
 }
@@ -2440,4 +2440,245 @@ fn a_path_that_carries_more_than_its_ceiling_with_the_window_open_lets_go_of_it(
     // The window held up all the while: the path carries more than it did, but not what is sent;
     // the ceiling holds, and the encoder is brought under it.
     assert_eq!(over_the_ceiling(500, 6_000.0), (true, true));
+}
+
+fn restart_recovery_second(
+    qos: &mut VideoQoS,
+    ack_share: Option<f32>,
+    queue_ms: Option<u32>,
+    wait_ms: u64,
+    frames: usize,
+) {
+    qos.advance_ms(1000);
+    let nominal = qos.bitrate() as f32;
+    let bytes = (nominal * 125.0) as usize;
+    if let Some(queue_ms) = queue_ms {
+        qos.user_delivery(
+            1,
+            bytes as u64,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            10 + queue_ms,
+        );
+        qos.user_network_delay(1, 10 + queue_ms);
+    }
+    qos.record_window_wait(DISPLAY, Duration::from_millis(wait_ms));
+    qos.update_display_rates_with_ack(
+        DISPLAY,
+        bytes,
+        frames,
+        Duration::ZERO,
+        Duration::from_secs(1),
+        ack_share.map(|share| nominal * share),
+    );
+    qos.update_display_data(DISPLAY, frames);
+}
+
+fn restart_recovery_at(ratio: f32) -> VideoQoS {
+    let mut qos = restart_only_at_7_2_mbps();
+    qos.user_image_quality(1, 300 << 8);
+    qos.ratio = 6.0;
+    sync(&mut qos);
+    qos.advance_ms(30_000);
+    qos.user_network_delay(1, 10);
+    window_second(&mut qos, 600, Some(3_000.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    // The hardware's creation result is supplied just as in the nonlinear-output tests.
+    qos.ratio = ratio;
+    recreate(&mut qos);
+    qos.path_changed(1);
+    qos
+}
+
+#[test]
+fn restart_fast_recovery_needs_three_complete_seconds_at_each_new_rate() {
+    for start in [0.10, 0.49, 1.03] {
+        let mut qos = restart_recovery_at(start);
+        let began = qos.now();
+        let mut created = began;
+        while qos.ratio() < 6.0 {
+            let before = qos.ratio();
+            for second in 1..=5 {
+                restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+                let asked = qos.take_restart_request(DISPLAY);
+                assert_eq!(asked, second == 5, "{start}: second {second}");
+                if asked {
+                    assert!(qos.now().duration_since(created) >= Duration::from_secs(5));
+                    assert!((qos.ratio() - (before * 3.0).min(6.0)).abs() < 0.001);
+                    created = qos.now();
+                    recreate(&mut qos);
+                } else {
+                    assert_eq!(qos.ratio(), before);
+                }
+            }
+        }
+        assert!(qos.now().duration_since(began) <= Duration::from_secs(20));
+    }
+}
+
+#[test]
+fn restart_fast_recovery_restarts_its_evidence_run_after_an_unhealthy_second() {
+    for start in [0.10, 0.49, 1.03] {
+        for (ack, queue, wait, frames) in [
+            (None, Some(0), 0, 60),
+            (Some(1.0), Some(50), 0, 60),
+            (Some(1.0), Some(0), 100, 60),
+            (Some(1.0), None, 0, 60),
+            (Some(1.0), Some(0), 0, 1),
+            (Some(3.0), Some(0), 0, 60),
+        ] {
+            let mut qos = restart_recovery_at(start);
+            qos.advance_ms(5_000);
+            for _ in 0..2 {
+                restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+                assert!(!qos.take_restart_request(DISPLAY));
+            }
+            restart_recovery_second(&mut qos, ack, queue, wait, frames);
+            assert!(!qos.take_restart_request(DISPLAY));
+            for _ in 0..2 {
+                restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+                assert!(!qos.take_restart_request(DISPLAY));
+                assert_eq!(qos.ratio(), start);
+            }
+            restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+            assert!(qos.take_restart_request(DISPLAY));
+            assert!(qos.ratio() <= start * 3.0);
+        }
+    }
+}
+
+#[test]
+fn restart_fast_recovery_does_not_count_seconds_the_window_limited_with_short_waits() {
+    // Frames held up by the window without one long wait: limited all the same, and no evidence
+    // that the path keeps up.
+    let mut qos = restart_recovery_at(0.49);
+    qos.advance_ms(5_000);
+    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    assert!(!qos.take_restart_request(DISPLAY));
+    for _ in 0..2 {
+        qos.advance_ms(500);
+        for _ in 0..60 {
+            qos.record_window_frame(DISPLAY, true);
+        }
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), 0.49);
+    }
+    for _ in 0..2 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), 0.49);
+    }
+    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+}
+
+#[test]
+fn failed_fast_recovery_including_a_try_at_target_keeps_the_growing_wait() {
+    for start in [0.49, 2.1] {
+        let mut qos = restart_recovery_at(start);
+        for _ in 0..5 {
+            restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        }
+        assert!(qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), (start * 3.0).min(6.0));
+        recreate(&mut qos);
+        for wait in [60, 120] {
+            qos.advance_ms(5_000);
+            let high = qos.ratio();
+            window_second(&mut qos, 600, Some(300.0));
+            qos.update_display_data(DISPLAY, 60);
+            assert!(qos.take_restart_request(DISPLAY));
+            assert!(qos.ratio() < high);
+            recreate(&mut qos);
+            qos.path_changed(1);
+            let low = qos.ratio();
+            for second in 1..wait {
+                restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+                assert!(
+                    !qos.take_restart_request(DISPLAY),
+                    "{start}: {second} of {wait}"
+                );
+                assert_eq!(qos.ratio(), low);
+            }
+            restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+            assert!(
+                qos.take_restart_request(DISPLAY),
+                "ordinary try after {wait} s"
+            );
+            assert!((qos.ratio() - low * 1.5).abs() < 0.001);
+            recreate(&mut qos);
+        }
+    }
+}
+
+#[test]
+fn forgetting_the_ceiling_does_not_skip_a_failed_fast_recoverys_wait() {
+    let mut qos = restart_recovery_at(0.49);
+    for _ in 0..5 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    }
+    assert!(qos.take_restart_request(DISPLAY));
+    recreate(&mut qos);
+    qos.advance_ms(5_000);
+    window_second(&mut qos, 600, Some(300.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    recreate(&mut qos);
+    let low = qos.ratio();
+    let nominal = qos.bitrate();
+    let since_cut = qos.now();
+    // The encoder carries more than the old ceiling without raising the requested ratio.
+    qos.store_bitrate_at(low, nominal * 2);
+    for _ in 0..2 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+    }
+    assert!(!qos.capacity.has_ceiling());
+    qos.store_bitrate_at(low, nominal);
+    while qos.now().duration_since(since_cut) < Duration::from_secs(59) {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+        assert_eq!(qos.ratio(), low);
+    }
+    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    assert!((qos.ratio() - low * 1.5).abs() < 0.001);
+    recreate(&mut qos);
+    for _ in 1..60 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert!(!qos.take_restart_request(DISPLAY));
+    }
+    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+    assert!(qos.take_restart_request(DISPLAY));
+    assert!((qos.ratio() - low * 1.5 * 1.5).abs() < 0.001);
+    recreate(&mut qos);
+    for second in 1..=5 {
+        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
+        assert_eq!(qos.take_restart_request(DISPLAY), second == 5);
+    }
+    assert!((qos.ratio() - low * 1.5 * 1.5 * 3.0).abs() < 0.001);
+}
+
+#[test]
+fn a_single_ack_peak_on_a_permanently_narrow_path_does_not_restart_fast_recovery() {
+    for peak in [false, true] {
+        let mut path = vec![(0, 100_000.0), (30_000, 1_500.0)];
+        if peak {
+            path.extend([(50_000, 100_000.0), (51_000, 1_500.0)]);
+        }
+        let report = vaapi_on_path(path, 240, Some(30.0));
+        let created = created_with(&report, 29_000);
+        assert!(back_at_target(&created).is_none(), "{created:?}");
+        assert!(report.report.queue_p95_ms < 300);
+        let raises: Vec<_> = created
+            .windows(2)
+            .filter(|pair| pair[1].1 > pair[0].1)
+            .collect();
+        assert!(!raises.is_empty(), "{created:?}");
+        for pair in raises.windows(2) {
+            assert!(pair[1][1].0 - pair[0][1].0 >= 60_000, "{created:?}");
+        }
+    }
 }

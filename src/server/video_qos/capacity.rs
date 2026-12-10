@@ -233,6 +233,14 @@ const RESTARTS_APART: Duration = Duration::from_secs(5);
 const FIRST_WAIT_BACK: Duration = Duration::from_secs(30);
 const LONGEST_WAIT_BACK: Duration = Duration::from_secs(120);
 const STEP_BACK: f32 = 1.5;
+/// A clean low rate does not prove that the target fits. Three complete seconds permit only
+/// one bounded try, and a failed try leaves the ordinary, growing wait in charge.
+const FAST_BACK_SECONDS: u8 = 3;
+const FAST_BACK_STEP: f32 = 3.0;
+const FAST_BACK_WAIT: Duration = Duration::from_millis(100);
+/// ACK compression must not turn a single burst into evidence that the path kept up. Hardware
+/// may send more than nominal, so the comparison above nominal is against actual output.
+const FAST_BACK_SHARE: f32 = 0.8;
 /// Where the relay's limit and not the viewer's target says where such an encoder runs, it is
 /// created again only when it is this far from there: the ratio the limit comes to is worked out
 /// from where the encoder is, and moves a little each time it is.
@@ -1050,6 +1058,12 @@ pub(super) struct Restart {
     wait_back: Duration,
     /// It was tried higher since it last came down: another cut now is the try's end.
     tried_back: bool,
+    fast_seconds: u8,
+    fast_sample_at: Option<Instant>,
+    /// A fast try remains attributable even when it asked for the target itself.
+    fast_trial: bool,
+    /// Low-rate health cannot reopen a fast recovery that already overran the path.
+    fast_failed: bool,
     /// The frame rate the viewers allowed when each second of the last `FPS_SPAN` was looked at,
     /// whatever encoder there was then.
     fps_seen: VecDeque<(Instant, u32)>,
@@ -1307,6 +1321,8 @@ impl VideoQoS {
             .for_each(|display| display.restart = true);
         // Counted from the asking: the loop that answers may take its time.
         self.restart.last = Some(now);
+        self.restart.fast_seconds = 0;
+        self.restart.fast_sample_at = None;
     }
 
     /// The ratio to create an encoder with. Where the stream is, but for the climb from the
@@ -1391,6 +1407,8 @@ impl VideoQoS {
     /// for another bitrate it is the same encoder.
     pub(super) fn encoder_created(&mut self) {
         self.restart.last = Some(self.now());
+        self.restart.fast_seconds = 0;
+        self.restart.fast_sample_at = None;
         self.steady_seconds = 0;
         // The frame rates allowed of late are kept (`fps_moved`): the next encoder is created for
         // one within reach of them. How long they stayed under the last one's says nothing of it.
@@ -2035,6 +2053,8 @@ impl VideoQoS {
         let Some(display) = self.displays.get_mut(video_service_name) else {
             return;
         };
+        let window_wait = Duration::from_millis(display.window_wait_ms);
+        let ack_kbps = delivered_kbps;
         let window_blocked = display.window_wait_ms >= WINDOW_WAIT_MEANINGFUL_MS;
         display.window_blocked_period = window_blocked;
         display.window_wait_ms = 0;
@@ -2072,6 +2092,17 @@ impl VideoQoS {
             let checks = display.window_limited_checks;
             (limited, Some((display.window_frames.len(), blocked, waited, checks)))
         });
+        if self.restart_only() {
+            self.note_restart_recovery_second(
+                sent_bytes,
+                sent_frames,
+                held_up,
+                elapsed,
+                ack_kbps,
+                limited,
+                window_wait,
+            );
+        }
         // An encoder that takes a bitrate only by being created again has no direct cut: the
         // signal is handed to `restart_only_step`, which reads it within `WINDOW_SIGNAL_FRESH`.
         let signal = self.note_window_signal(limited, delivered_kbps);
@@ -2271,6 +2302,63 @@ impl VideoQoS {
                 .all(|display| !display.support_changing_quality && display.restartable)
     }
 
+    /// Only whole seconds from the current encoder count. A missing callback or a restart
+    /// breaks the run, so old samples cannot authorize another step at a new bitrate.
+    fn note_restart_recovery_second(
+        &mut self,
+        sent_bytes: usize,
+        sent_frames: usize,
+        held_up: Duration,
+        elapsed: Duration,
+        delivered_kbps: Option<f32>,
+        limited: bool,
+        window_wait: Duration,
+    ) {
+        let now = self.now();
+        let sent = sent_bytes as f32 * 8.0 / 1000.0 / elapsed.as_secs_f32();
+        let clean = self.restart_only()
+            && self.capacity_measurable()
+            && elapsed >= Duration::from_secs(1)
+            && elapsed <= SAMPLE_AGE
+            && self.measured_after_topology(elapsed)
+            && self
+                .restart
+                .last
+                .is_some_and(|last| self.since(last) >= elapsed)
+            && self.bitrate_ratio == self.ratio
+            && self.bitrate() > 0
+            && !self.displays.values().any(|display| display.restart)
+            && !limited
+            && window_wait < FAST_BACK_WAIT
+            && held_up < FAST_BACK_WAIT
+            && sent_frames >= CHANGING_FRAMES
+            && sent >= self.bitrate() as f32 * FAST_BACK_SHARE
+            && delivered_kbps.is_some_and(|rate| {
+                rate.is_finite() && rate >= sent * FAST_BACK_SHARE && rate <= sent / FAST_BACK_SHARE
+            })
+            && self.users.values().all(|user| {
+                user.delay.rtt_calculator.get_rtt().is_some()
+                    && user.deliveries.0.back().is_some_and(|probe| {
+                        now.saturating_duration_since(probe.at) < elapsed
+                            && probe.queue_ms < CLEAN_REPLY_MS
+                    })
+            });
+        let consecutive = self.restart.fast_sample_at.is_some_and(|at| {
+            let since = now.saturating_duration_since(at);
+            since >= elapsed && since <= elapsed + RECOVER_STEP_SLACK
+        });
+        self.restart.fast_seconds = if clean {
+            if consecutive {
+                self.restart.fast_seconds.saturating_add(1)
+            } else {
+                1
+            }
+        } else {
+            0
+        };
+        self.restart.fast_sample_at = Some(now);
+    }
+
     /// One second of bitrate control by restart.
     ///
     /// Down: when congestion is confirmed and the deliveries say what the path carries, straight
@@ -2308,6 +2396,11 @@ impl VideoQoS {
                 .any(|user| user.delay.needs_bitrate_reduction())
             || self.confirmed_by_deliveries();
         let evidence = window.map(|rate| self.window_evidence(rate, self.bitrate()));
+        if confirmed && self.restart.fast_trial && !self.restart.fast_failed {
+            log::info!("qos: fast encoder recovery failed on confirmed congestion; ordinary backoff resumes");
+            self.restart.fast_failed = true;
+            self.restart.fast_seconds = 0;
+        }
         if confirmed && apart && self.restart_down(most, now, evidence) {
             return;
         }
@@ -2330,6 +2423,15 @@ impl VideoQoS {
         }
         if confirmed {
             return;
+        }
+        let fast_ready = self.restart.fast_seconds >= FAST_BACK_SECONDS
+            && self
+                .restart
+                .fast_sample_at
+                .is_some_and(|at| now.saturating_duration_since(at) <= WINDOW_SIGNAL_FRESH);
+        if self.restart.fast_trial && !self.restart.fast_failed && self.ratio >= most && fast_ready
+        {
+            self.restart.fast_trial = false;
         }
         if !self.restart.below {
             // The viewer moved a custom quality, which the video loop does not create the
@@ -2379,7 +2481,7 @@ impl VideoQoS {
         if self.displays.values().any(|display| display.window_blocked_period) {
             return;
         }
-        if self.capacity.raised && apart && good {
+        if self.capacity.raised && apart && good && !self.restart.fast_failed {
             // The queue of the cut left faster than the path was taken to carry
             // (`Capacity::passed`): the encoder is created again for what it is known to carry
             // now, without the wait, which is for a path that is not known to carry more.
@@ -2404,6 +2506,25 @@ impl VideoQoS {
                 return;
             }
         }
+        if apart && fast_ready && !self.restart.fast_failed && encoded >= CHANGING_FRAMES {
+            let from = self.ratio;
+            let to = (from * FAST_BACK_STEP).min(most);
+            log::info!(
+                "qos: encoder created again on the way back (fast), ratio {from:.2} -> {to:.2}"
+            );
+            self.restart.fast_trial = true;
+            self.ratio = to;
+            self.capacity.forget_ceiling();
+            if to >= most {
+                self.restart.below = false;
+                self.restart.tried_back = false;
+                self.capacity.lowered = false;
+            } else {
+                self.capacity.note_change(from, to, most, false);
+            }
+            self.request_restart(now);
+            return;
+        }
         if !waited || !good || encoded < CHANGING_FRAMES {
             return;
         }
@@ -2415,6 +2536,7 @@ impl VideoQoS {
             // The try before this one held: the path carries more than it did, and the next
             // wait is the first again.
             self.restart.wait_back = FIRST_WAIT_BACK;
+            self.restart.fast_failed = false;
         }
         self.restart_to(to, most, now);
     }
@@ -2497,7 +2619,11 @@ impl VideoQoS {
         self.capacity.note_change(from, to, most, true);
         // The wait before the next try grows when a try ended in this cut, not when the cut
         // before it did not go far enough.
-        self.restart.wait_back = if !self.restart.below || self.restart.wait_back.is_zero() {
+        self.restart.wait_back = if std::mem::take(&mut self.restart.fast_trial) {
+            self.restart.fast_failed = true;
+            self.restart.tried_back = false;
+            (self.restart.wait_back.max(FIRST_WAIT_BACK) * 2).min(LONGEST_WAIT_BACK)
+        } else if !self.restart.below || self.restart.wait_back.is_zero() {
             FIRST_WAIT_BACK
         } else if std::mem::take(&mut self.restart.tried_back) {
             (self.restart.wait_back * 2).min(LONGEST_WAIT_BACK)
@@ -2524,6 +2650,7 @@ impl VideoQoS {
             self.restart.below = false;
             self.restart.tried_back = false;
             self.capacity.lowered = false;
+            self.restart.fast_failed = false;
         } else {
             self.capacity.note_change(from, to, most, false);
         }
