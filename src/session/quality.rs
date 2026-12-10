@@ -6,10 +6,16 @@
 //! queue shows it in its RTT. What they measure is therefore not the bare network RTT, and a
 //! probe that goes unanswered is a timeout of the probe, not a lost packet and not a dead path
 //! (death stays the actor's liveness rule, which counts bytes arriving).
+//!
+//! A queue on the current path is not by itself a reason to leave it. Where every path goes
+//! through the same narrow link, the path that carries the session queues and an idle standby
+//! does not, though moving the session there moves the queue with it. So a candidate that
+//! queues itself is no way out, and a current path whose queue has gone is judged by what it
+//! takes now, not by averages that still remember the queue.
 
 use std::{collections::VecDeque, time::Duration};
 
-use hbb_common::tokio::time::Instant;
+use hbb_common::{log, tokio::time::Instant};
 
 use super::path::PathId;
 
@@ -41,6 +47,8 @@ pub struct ProbeTracker {
     /// The last finished probes, true for answered.
     results: VecDeque<bool>,
     rtts: VecDeque<Duration>,
+    /// The last answer's RTT.
+    last_rtt: Option<Duration>,
     ewma_ms: Option<f64>,
     /// Answers taken (matched ones only).
     samples: u64,
@@ -55,6 +63,7 @@ impl ProbeTracker {
             outstanding: VecDeque::new(),
             results: VecDeque::new(),
             rtts: VecDeque::new(),
+            last_rtt: None,
             ewma_ms: None,
             samples: 0,
             last_pong: None,
@@ -84,6 +93,7 @@ impl ProbeTracker {
         let rtt = now.saturating_duration_since(at);
         push_capped(&mut self.results, true, RESULT_WINDOW);
         push_capped(&mut self.rtts, rtt, BASELINE_WINDOW);
+        self.last_rtt = Some(rtt);
         self.ewma_ms = Some(match self.ewma_ms {
             None => ms(rtt),
             Some(e) => e + (ms(rtt) - e) / EWMA_DIV,
@@ -120,6 +130,23 @@ impl ProbeTracker {
     /// How much the averaged RTT is above the baseline: the queue, as far as one number says.
     pub fn queueing(&self) -> Option<Duration> {
         Some(self.rtt()?.saturating_sub(self.baseline()?))
+    }
+
+    /// What the path takes now: the last answer's RTT, or the age of the oldest unanswered probe
+    /// when that is longer (a path that stopped answering is not taken at its last answer).
+    /// `None` before the first answer.
+    pub fn rtt_now(&self, now: Instant) -> Option<Duration> {
+        let last = self.last_rtt?;
+        Some(last.max(self.oldest_age(now).unwrap_or_default()))
+    }
+
+    /// How far `rtt_now` is above the baseline: the queue the path has now. Unlike `queueing`,
+    /// which averages, this follows a queue as it comes and as it goes. The baseline is the least
+    /// RTT of the last samples, as for `queueing`: what the path takes with an empty queue,
+    /// measured on that path (a relay's longer way round is not a queue), and following a path
+    /// whose route changed once its old samples are out of the window.
+    pub fn queue_now(&self, now: Instant) -> Option<Duration> {
+        Some(self.rtt_now(now)?.saturating_sub(self.baseline()?))
     }
 
     /// Share of the last finished probes that timed out (0 with none finished).
@@ -174,11 +201,28 @@ pub struct Candidate {
     /// Answers the path's probes have got.
     pub samples: u64,
     pub last_pong: Option<Instant>,
+    /// `ProbeTracker::rtt_now`, ms.
+    pub rtt_now: Option<f64>,
+    /// `ProbeTracker::queue_now`, ms.
+    pub queue_now: Option<f64>,
 }
 
 impl Candidate {
     pub fn of(t: &ProbeTracker, direct: bool, now: Instant) -> Self {
-        Self { id: t.id, direct, score: t.score(now), samples: t.samples(), last_pong: t.last_pong() }
+        Self {
+            id: t.id,
+            direct,
+            score: t.score(now),
+            samples: t.samples(),
+            last_pong: t.last_pong(),
+            rtt_now: t.rtt_now(now).map(ms),
+            queue_now: t.queue_now(now).map(ms),
+        }
+    }
+
+    /// Queues itself (`queue_now` at `queue_ms` or more).
+    fn queues(&self, queue_ms: f64) -> bool {
+        self.queue_now.map_or(false, |q| q >= queue_ms)
     }
 }
 
@@ -199,6 +243,11 @@ pub struct SelectorConfig {
     pub fresh: Duration,
     /// Scores this close (ms) are a tie, which a direct path wins.
     pub tie_ms: f64,
+    /// A path whose `queue_now` is this much (ms) or more queues. A candidate that queues is no
+    /// way out of the current path's queue (the queue it shows is likely the same narrow link,
+    /// which a switch only moves the session's load onto); a current path that queues less has
+    /// recovered and is judged by its `rtt_now`.
+    pub queue_ms: f64,
 }
 
 impl Default for SelectorConfig {
@@ -211,6 +260,7 @@ impl Default for SelectorConfig {
             min_samples: 3,
             fresh: Duration::from_secs(3),
             tie_ms: 20.0,
+            queue_ms: 100.0,
         }
     }
 }
@@ -228,9 +278,14 @@ pub enum Decision {
     Switch(PathId),
 }
 
+/// How often a pending candidate or a held one is logged at most (a switch always is).
+const NOTE_EVERY: Duration = Duration::from_secs(5);
+
 /// Chooses the path to send on, with hysteresis: a candidate has to be clearly better, for a
 /// while, with fresh samples, and not soon after the last change; a path that died is replaced
-/// at once. It is told the current path on every call and notices a change by itself.
+/// at once. A candidate that queues itself is not better, and a current path that no longer
+/// queues is taken at what it takes now. It is told the current path on every call and notices
+/// a change by itself.
 #[derive(Debug)]
 pub struct PathSelector {
     cfg: SelectorConfig,
@@ -239,11 +294,19 @@ pub struct PathSelector {
     changed_at: Option<Instant>,
     /// The candidate that has been clearly better, and since when.
     pending: Option<(PathId, Instant)>,
+    /// When a pending or held candidate was last logged.
+    noted: Option<Instant>,
 }
 
 impl PathSelector {
     pub fn new(cfg: SelectorConfig) -> Self {
-        Self { cfg, current: None, changed_at: None, pending: None }
+        Self {
+            cfg,
+            current: None,
+            changed_at: None,
+            pending: None,
+            noted: None,
+        }
     }
 
     pub fn cfg(&self) -> &SelectorConfig {
@@ -266,7 +329,16 @@ impl PathSelector {
             self.pending = None;
             return self.best(now, paths, false).map_or(Decision::Stay, Decision::Switch);
         };
-        let better = cur.score.and_then(|cs| {
+        let queue_ms = self.cfg.queue_ms;
+        let mut held = false;
+        let better = cur.score.and_then(|score| {
+            // Its queue gone, the current path is taken at what it takes now: the average and
+            // the timeout penalty still remember the queue, and a switch on them would follow the
+            // past. A path that is only slower than another still loses to it.
+            let cs = match (cur.queue_now, cur.rtt_now) {
+                (Some(q), Some(r)) if q <= queue_ms => score.min(r),
+                _ => score,
+            };
             let need = self.cfg.gain_needed(cs);
             let others: Vec<Candidate> = paths
                 .iter()
@@ -279,18 +351,31 @@ impl PathSelector {
                             s <= cs - need || (p.direct && !cur.direct && s <= cs + self.cfg.tie_ms)
                         })
                 })
+                // Either way not while it queues itself: its own queue says the narrow link is
+                // likely the one the current path is on too, and the tie is no exception (a
+                // direct path that queues is not "as good" as anything; it can wait until the
+                // queue is gone).
+                .filter(|p| {
+                    let queues = p.queues(queue_ms);
+                    held |= queues;
+                    !queues
+                })
                 .copied()
                 .collect();
             self.best(now, &others, true)
         });
         let Some(to) = better else {
             self.pending = None;
+            if held {
+                self.note(now, "a better path queues too, held", cur.id, paths);
+            }
             return Decision::Stay;
         };
         let since = match self.pending {
             Some((id, since)) if id == to => since,
             _ => {
                 self.pending = Some((to, now));
+                self.note(now, &format!("path {} pending", to.0), cur.id, paths);
                 now
             }
         };
@@ -300,10 +385,27 @@ impl PathSelector {
             .map_or(true, |at| now.saturating_duration_since(at) >= self.cfg.dwell);
         if sustained && settled {
             self.pending = None;
+            log::info!(
+                "[CONN-MP] selector: switch to path {}; {}",
+                to.0,
+                describe(cur.id, paths)
+            );
             Decision::Switch(to)
         } else {
             Decision::Stay
         }
+    }
+
+    /// Logs `what` with every path's numbers, once per `NOTE_EVERY` at most.
+    fn note(&mut self, now: Instant, what: &str, current: PathId, paths: &[Candidate]) {
+        if self
+            .noted
+            .map_or(false, |at| now.saturating_duration_since(at) < NOTE_EVERY)
+        {
+            return;
+        }
+        self.noted = Some(now);
+        log::info!("[CONN-MP] selector: {what}; {}", describe(current, paths));
     }
 
     /// The best of `paths`; `measured` demands samples that are enough and fresh. Without
@@ -324,6 +426,25 @@ impl PathSelector {
             })
             .map(|p| p.id)
     }
+}
+
+/// Each path's numbers, ms, the current one marked: "path 1* score 2512 rtt 2500 queue 2490".
+fn describe(current: PathId, paths: &[Candidate]) -> String {
+    let n = |v: Option<f64>| v.map_or("-".to_owned(), |v| format!("{v:.0}"));
+    paths
+        .iter()
+        .map(|p| {
+            format!(
+                "path {}{} score {} rtt {} queue {}",
+                p.id.0,
+                if p.id == current { "*" } else { "" },
+                n(p.score),
+                n(p.rtt_now),
+                n(p.queue_now)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn push_capped<T>(q: &mut VecDeque<T>, v: T, cap: usize) {
@@ -433,7 +554,24 @@ mod tests {
     }
 
     fn cand(id: u32, direct: bool, score: f64, now: Instant) -> Candidate {
-        Candidate { id: PathId(id), direct, score: Some(score), samples: 5, last_pong: Some(now) }
+        Candidate {
+            id: PathId(id),
+            direct,
+            score: Some(score),
+            samples: 5,
+            last_pong: Some(now),
+            rtt_now: None,
+            queue_now: None,
+        }
+    }
+
+    /// A candidate whose last answer took `rtt` ms, `queue` of them above its baseline.
+    fn cq(id: u32, direct: bool, score: f64, rtt: f64, queue: f64, now: Instant) -> Candidate {
+        Candidate {
+            rtt_now: Some(rtt),
+            queue_now: Some(queue),
+            ..cand(id, direct, score, now)
+        }
     }
 
     const R: PathId = PathId(1);
@@ -479,7 +617,15 @@ mod tests {
         let now = Instant::now();
         assert_eq!(sel.decide(now, Some(R), &two(100.0, 100.0)), Decision::Stay);
         step(500).await;
-        let only_d = [Candidate { id: D, direct: true, score: None, samples: 0, last_pong: None }];
+        let only_d = [Candidate {
+            id: D,
+            direct: true,
+            score: None,
+            samples: 0,
+            last_pong: None,
+            rtt_now: None,
+            queue_now: None,
+        }];
         assert_eq!(sel.decide(Instant::now(), Some(R), &only_d), Decision::Switch(D), "R is gone: death bypasses dwell");
         // And with nothing at all there is nothing to switch to.
         assert_eq!(sel.decide(Instant::now(), Some(D), &[]), Decision::Stay);
@@ -562,5 +708,179 @@ mod tests {
         // Clearly better wins over the preference.
         let left = [cand(1, false, 100.0, now), cand(3, true, 200.0, now)];
         assert_eq!(sel.decide(now, Some(PathId(2)), &left), Decision::Switch(PathId(1)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_queue_now_follows_the_queue_as_it_comes_and_goes() {
+        let mut t = ProbeTracker::new(P);
+        assert_eq!(t.queue_now(Instant::now()), None, "nothing known yet");
+        for _ in 0..3 {
+            let s = t.sent(Instant::now()).unwrap();
+            advance(Duration::from_millis(20)).await;
+            answer(&mut t, s, Instant::now()).unwrap();
+        }
+        assert_eq!(t.queue_now(Instant::now()), Some(Duration::ZERO));
+        // One answer behind a queue: the whole of it at once (the average moves by an eighth).
+        let s = t.sent(Instant::now()).unwrap();
+        advance(Duration::from_millis(520)).await;
+        answer(&mut t, s, Instant::now()).unwrap();
+        assert_eq!(
+            t.queue_now(Instant::now()),
+            Some(Duration::from_millis(500))
+        );
+        assert!(
+            t.queueing().unwrap() < Duration::from_millis(100),
+            "{:?}",
+            t.queueing()
+        );
+        // A probe that is not answered: its age is what the path takes now.
+        t.sent(Instant::now()).unwrap();
+        advance(Duration::from_secs(2)).await;
+        assert_eq!(t.rtt_now(Instant::now()), Some(Duration::from_secs(2)));
+        assert_eq!(
+            t.queue_now(Instant::now()),
+            Some(Duration::from_millis(1980))
+        );
+        // The queue gone, the next answer says so at once, the late one answered with it.
+        let s = t.sent(Instant::now()).unwrap();
+        advance(Duration::from_millis(30)).await;
+        answer(&mut t, s - 1, Instant::now()).unwrap();
+        answer(&mut t, s, Instant::now()).unwrap();
+        assert_eq!(t.queue_now(Instant::now()), Some(Duration::from_millis(10)));
+        assert!(
+            t.score(Instant::now()).unwrap() > 200.0,
+            "the score still remembers the queue"
+        );
+    }
+
+    /// Calls `decide` every 500 ms for `ms` with the paths `at` gives; every answer must be Stay.
+    async fn stays(
+        sel: &mut PathSelector,
+        current: PathId,
+        ms: u64,
+        at: impl Fn(Instant) -> Vec<Candidate>,
+    ) {
+        for i in 0..ms / 500 {
+            let now = Instant::now();
+            assert_eq!(
+                sel.decide(now, Some(current), &at(now)),
+                Decision::Stay,
+                "at {} ms",
+                i * 500
+            );
+            advance(Duration::from_millis(500)).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_selector_stays_when_the_candidate_queues_too() {
+        // On the direct path, behind a queue of 2.5 s; the idle relay's probes meet a queue of
+        // 460 ms: the same narrow link, most likely. Clearly better by score, and never taken.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        let dip = |now| {
+            vec![
+                cq(1, false, 470.0, 470.0, 460.0, now),
+                cq(2, true, 2500.0, 2500.0, 2490.0, now),
+            ]
+        };
+        stays(&mut sel, D, 10_000, dip).await;
+        // The relay's queue gone while the direct path's stays: now it is a way out.
+        let alone = |now| {
+            vec![
+                cq(1, false, 470.0, 10.0, 0.0, now),
+                cq(2, true, 2500.0, 2500.0, 2490.0, now),
+            ]
+        };
+        stays(&mut sel, D, 3000, alone).await;
+        assert_eq!(
+            sel.decide(Instant::now(), Some(D), &alone(Instant::now())),
+            Decision::Switch(R)
+        );
+
+        // On the relay, both queueing: a direct path that is as good (the tie) or clearly better
+        // by score is not taken while it queues itself.
+        for d in [810.0, 300.0] {
+            let mut sel = PathSelector::new(SelectorConfig::default());
+            stays(&mut sel, R, 10_000, |now| {
+                vec![
+                    cq(1, false, 800.0, 800.0, 790.0, now),
+                    cq(2, true, d, d, 290.0, now),
+                ]
+            })
+            .await;
+        }
+        // Under 100 ms is no queue: the tie still takes the direct path.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        let tie = |now| {
+            vec![
+                cq(1, false, 300.0, 300.0, 0.0, now),
+                cq(2, true, 310.0, 310.0, 90.0, now),
+            ]
+        };
+        stays(&mut sel, R, 3000, tie).await;
+        assert_eq!(
+            sel.decide(Instant::now(), Some(R), &tie(Instant::now())),
+            Decision::Switch(D)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_selector_drops_pending_when_current_answers_clean() {
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        let congested = |now| {
+            vec![
+                cq(1, false, 50.0, 50.0, 0.0, now),
+                cq(2, true, 1500.0, 1500.0, 1490.0, now),
+            ]
+        };
+        // The direct path congested, the relay clean: the relay is pending.
+        stays(&mut sel, D, 2000, congested).await;
+        // The direct path answers at its baseline again; its score still remembers the queue
+        // (1200 against 50) but it is taken at the 10 ms it takes now: the pending ends, and no
+        // switch comes of the past, however long.
+        let clean = |now| {
+            vec![
+                cq(1, false, 50.0, 50.0, 0.0, now),
+                cq(2, true, 1200.0, 10.0, 0.0, now),
+            ]
+        };
+        stays(&mut sel, D, 10_000, clean).await;
+        // Congested again: the sustain starts over from now, it was not kept.
+        stays(&mut sel, D, 3000, congested).await;
+        assert_eq!(
+            sel.decide(Instant::now(), Some(D), &congested(Instant::now())),
+            Decision::Switch(R)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mp2_selector_still_leaves_a_path_congested_alone() {
+        // The direct path queues, the relay does not: after the sustain, the relay.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        let alone = |now| {
+            vec![
+                cq(1, false, 50.0, 50.0, 2.0, now),
+                cq(2, true, 1500.0, 1500.0, 1490.0, now),
+            ]
+        };
+        stays(&mut sel, D, 3000, alone).await;
+        assert_eq!(
+            sel.decide(Instant::now(), Some(D), &alone(Instant::now())),
+            Decision::Switch(R)
+        );
+        // A relay that does not queue, only takes longer, still loses to a direct path that is
+        // clearly quicker: being taken at what it takes now is no shield for a slower path.
+        let mut sel = PathSelector::new(SelectorConfig::default());
+        let slower = |now| {
+            vec![
+                cq(1, false, 130.0, 120.0, 0.0, now),
+                cq(2, true, 10.0, 10.0, 0.0, now),
+            ]
+        };
+        stays(&mut sel, R, 3000, slower).await;
+        assert_eq!(
+            sel.decide(Instant::now(), Some(R), &slower(Instant::now())),
+            Decision::Switch(D)
+        );
     }
 }

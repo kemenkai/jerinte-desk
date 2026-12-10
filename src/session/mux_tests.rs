@@ -1718,6 +1718,56 @@ async fn mp2_trickling_congested_path_cannot_block_takeover() {
     .await
 }
 
+#[tokio::test(start_paused = true)]
+async fn mp2_shared_bottleneck_dip_does_not_switch() {
+    bounded(async {
+        let mut f = Flow::default();
+        let (mut d, dc, _ds) = on_direct_and_settled(&mut f).await;
+        drain_events(&mut d.ec);
+        drain_events(&mut d.es);
+        // Eight seconds (longer than the sustain, and long enough for the direct path's queue to
+        // pass four times the relay's) of one narrow link on the way to the client, under both
+        // paths: the direct path carries the session and builds a queue of seconds (bytes still
+        // coming, so it is not dead); the idle relay carries only probes, and they meet the link's
+        // queue of 460 ms.
+        let rc = d.relay_logs.0.clone();
+        set_delay(&[&dc], 300);
+        set_delay(&[&rc], 460);
+        let stay = |d: &Duo, when: &str| {
+            assert_eq!(
+                (out_in(&d.c), out_in(&d.s)),
+                ((2, 2), (2, 2)),
+                "{when}: the session left the direct path"
+            );
+        };
+        for _ in 0..80 {
+            f.run(&mut d, 100).await;
+            stay(&d, "in the dip");
+        }
+        // The link widens again: the direct path's queue drains, and the averages that remember
+        // it are no reason to move either.
+        set_delay(&[&dc, &rc], 0);
+        for _ in 0..250 {
+            f.run(&mut d, 100).await;
+            stay(&d, "after the dip");
+        }
+        for e in [&mut d.ec, &mut d.es] {
+            let evs = drain_events(e);
+            assert!(
+                evs.iter().all(|e| !matches!(
+                    e,
+                    MuxEvent::OutSwitched { .. }
+                        | MuxEvent::InSwitched { .. }
+                        | MuxEvent::FellBack { .. }
+                )),
+                "{evs:?}"
+            );
+        }
+        f.assert_whole(&mut d).await;
+    })
+    .await
+}
+
 /// A further path on both ends of a duo.
 fn add_path_pair(d: &Duo, id: u32, kind: PathKind) -> (Arc<Log>, Arc<Log>) {
     let ((ca, la), (sa, lb)) = pair();
