@@ -1200,7 +1200,8 @@ fn an_encoder_that_cannot_change_is_created_again_for_a_higher_frame_rate_once()
     while !qos.take_restart_request(DISPLAY) {
         second_out(&mut qos, 10, 1.0, 2.0);
         seconds += 1;
-        assert!(seconds < 10);
+        // Once the stream may have run at sixty for ten seconds (`FPS_RISEN_FOR`).
+        assert!(seconds <= 12);
     }
     // Created again for sixty, at the same ratio: it puts out its bitrate again, the relay's
     // limit, and is not created once more for the limit.
@@ -1227,13 +1228,13 @@ fn an_encoder_that_cannot_change_follows_a_frame_rate_that_moves_far_and_not_nea
         assert!(!qos.take_restart_request(DISPLAY), "{fps} fps");
     }
     // It allows thirty: the encoder created for sixty puts out half its bitrate, and is created
-    // again for thirty.
+    // again for thirty once that has lasted half a minute (`FPS_FALLEN_FOR`).
     qos.user_custom_fps(1, 30);
     let mut seconds = 0;
     while !qos.take_restart_request(DISPLAY) {
         second_out_of(&mut qos, 10, 1.0, 0.5, 30);
         seconds += 1;
-        assert!(seconds < 10);
+        assert!(seconds <= 32);
     }
     recreate(&mut qos);
     for _ in 0..30 {
@@ -2042,4 +2043,222 @@ fn vaapi_recreation_keeps_the_ceiling_and_topology_keeps_its_creation_cooldown()
     qos.update_display_data(DISPLAY, 60);
     assert!(qos.take_restart_request(DISPLAY), "new creation's 5 s cooldown");
     assert!(qos.ratio() < lower);
+}
+
+/// The frame rate the viewer allows, second by second: `(fps, seconds)` in turn, over and over.
+fn fps_schedule(phases: &[(u32, u32)], at_s: u32) -> u32 {
+    let cycle: u32 = phases.iter().map(|(_, seconds)| seconds).sum();
+    let mut at = at_s % cycle;
+    for (fps, seconds) in phases {
+        if at < *seconds {
+            return *fps;
+        }
+        at -= seconds;
+    }
+    unreachable!()
+}
+
+/// Two minutes of the simulation with an encoder that takes a new bitrate only by being created
+/// again, created for `start_fps`, on a path that carries all of it, while the viewer's decoder
+/// allows the frame rates of `phases`: how often the encoder was created again.
+fn restarts_while_the_frame_rate_moves(start_fps: u32, phases: &[(u32, u32)]) -> u32 {
+    let sc = sim::Scenario {
+        name: "frame_rate_moves",
+        seconds: 120,
+        limit: 60,
+        quality: Quality::Custom(6.0),
+        abr: true,
+        content: sim::Content::Video,
+        encoder: sim::EncoderModel::FixedRate,
+        link: sim::Link {
+            capacity_kbps: vec![(0, 100_000.0)],
+            wobble: 0.0,
+            base_rtt_ms: 10.0,
+            jitter_median_ms: 1.0,
+            jitter_sigma: 0.3,
+            loss_per_s: 0.0,
+            stall_mean_interval_s: 0.0,
+            stall_ms: (0.0, 0.0),
+        },
+        seed: 1,
+        reports: true,
+        send_buffer_kbit: None,
+        source_fps: None,
+        relay_cap_kbps: None,
+        base_kbps: Some(2073.0),
+        loop_wait: None,
+        restart_only: true,
+        encoder_sized_for: None,
+        encoder_buffer_ms: None,
+    };
+    let mut qos = super::smoke::session(60, Quality::Custom(6.0));
+    qos.abr_config = true;
+    qos.user_auto_adjust_fps(1, start_fps);
+    qos.new_display("sim".to_owned());
+    qos.set_support_changing_quality("sim", false);
+    qos.set_restartable("sim", true);
+    qos.set_encoder_hardware("sim", true, start_fps);
+    qos.ratio = 6.0;
+    let report = sim::run_with_window_events(&sc, qos, &mut |now, qos| {
+        if now % 1000 == 0 {
+            qos.user_auto_adjust_fps(1, fps_schedule(phases, now / 1000));
+        }
+    });
+    report.report.restarts
+}
+
+/// 36 and 60 frames a second in turn, three to five seconds each.
+const SIXTY_AND_THIRTY_SIX: [(u32, u32); 6] =
+    [(60, 3), (36, 4), (60, 5), (36, 3), (60, 4), (36, 5)];
+/// What a viewer's decoder allowed on a VAAPI session that was created again 21 times in three
+/// and a half minutes for it (2026-12-07), a few seconds each.
+const AS_MEASURED: [(u32, u32); 21] = [
+    (42, 5),
+    (30, 10),
+    (52, 10),
+    (45, 5),
+    (30, 6),
+    (42, 8),
+    (28, 7),
+    (43, 12),
+    (28, 15),
+    (60, 5),
+    (36, 5),
+    (27, 14),
+    (41, 22),
+    (60, 5),
+    (46, 5),
+    (33, 16),
+    (45, 5),
+    (31, 5),
+    (48, 5),
+    (36, 5),
+    (28, 5),
+];
+
+#[test]
+fn a_frame_rate_that_goes_back_and_forth_does_not_create_the_encoder_again_and_again() {
+    for (name, restarts) in [
+        (60, &SIXTY_AND_THIRTY_SIX[..], "36/60 from 60"),
+        (36, &SIXTY_AND_THIRTY_SIX[..], "36/60 from 36"),
+        (60, &AS_MEASURED[..], "as measured from 60"),
+        (30, &AS_MEASURED[..], "as measured from 30"),
+    ]
+    .map(|(start_fps, phases, name)| {
+        let restarts = restarts_while_the_frame_rate_moves(start_fps, phases);
+        println!("{name}: created again {restarts} times in two minutes");
+        (name, restarts)
+    }) {
+        assert!(restarts <= 2, "{name}: created again {restarts} times");
+    }
+}
+
+#[test]
+fn an_encoder_created_for_too_few_frames_is_created_again_while_the_frame_rate_goes_back_and_forth()
+{
+    // Created for 36 while the viewer allows 60 half the time: it puts out more than its
+    // bitrate then, and is created again, for 60.
+    let restarts = restarts_while_the_frame_rate_moves(36, &SIXTY_AND_THIRTY_SIX);
+    assert!(restarts >= 1);
+}
+
+#[test]
+fn a_frame_rate_that_rose_and_stayed_is_created_again_for_in_ten_seconds() {
+    let mut qos = restart_only_session();
+    qos.user_custom_fps(1, 36);
+    recreate(&mut qos);
+    for _ in 0..40 {
+        second_out_of(&mut qos, 10, 1.0, 1.0, 36);
+    }
+    assert!(!qos.take_restart_request(DISPLAY));
+    // Sixty from now on: an encoder created for 36 puts out 60 / 36 of its bitrate.
+    qos.user_custom_fps(1, 60);
+    let mut seconds = 0;
+    while !qos.take_restart_request(DISPLAY) {
+        second_out(&mut qos, 10, 1.0, 60.0 / 36.0);
+        seconds += 1;
+        assert!(seconds <= 12, "not created again for sixty");
+    }
+    assert!(seconds >= 9, "created again after {seconds} s");
+    recreate(&mut qos);
+    assert_eq!(qos.asked_fps(), 60);
+}
+
+#[test]
+fn a_frame_rate_that_fell_and_stayed_is_created_again_for_in_half_a_minute() {
+    let mut qos = restart_only_session();
+    for _ in 0..10 {
+        second_at(&mut qos, 10, 1.0);
+    }
+    assert!(!qos.take_restart_request(DISPLAY));
+    // 36 from now on: an encoder created for 60 puts out 36 / 60 of its bitrate, which does no
+    // harm; it is created again for the picture, once the frame rate has stayed down.
+    qos.user_custom_fps(1, 36);
+    let mut seconds = 0;
+    while !qos.take_restart_request(DISPLAY) {
+        second_out_of(&mut qos, 10, 1.0, 36.0 / 60.0, 36);
+        seconds += 1;
+        assert!(seconds <= 32, "not created again for 36");
+    }
+    assert!(seconds >= 29, "created again after {seconds} s");
+}
+
+#[test]
+fn a_frame_rate_up_for_a_moment_does_not_create_the_encoder_again() {
+    let mut qos = restart_only_session();
+    qos.user_custom_fps(1, 36);
+    recreate(&mut qos);
+    for _ in 0..40 {
+        second_out_of(&mut qos, 10, 1.0, 1.0, 36);
+    }
+    qos.user_custom_fps(1, 60);
+    for _ in 0..4 {
+        second_out(&mut qos, 10, 1.0, 60.0 / 36.0);
+    }
+    qos.user_custom_fps(1, 36);
+    for _ in 0..60 {
+        second_out_of(&mut qos, 10, 1.0, 1.0, 36);
+    }
+    assert!(!qos.take_restart_request(DISPLAY));
+}
+
+/// `seconds` of the viewer allowing the frame rates of `phases` in turn, the encoder created
+/// again whenever it is asked to be: the frame rates it was created again for.
+fn created_again_for(qos: &mut VideoQoS, phases: &[(u32, u32)], seconds: u32) -> Vec<u32> {
+    let mut created = Vec::new();
+    for at in 0..seconds {
+        let fps = fps_schedule(phases, at);
+        qos.user_custom_fps(1, fps);
+        // An encoder created for another frame rate puts out its bitrate in that proportion.
+        let encoder = qos.displays[DISPLAY].fps;
+        second_out_of(qos, 10, 1.0, fps as f32 / encoder as f32, fps as usize);
+        if qos.take_restart_request(DISPLAY) {
+            recreate(qos);
+            created.push(qos.asked_fps());
+        }
+    }
+    created
+}
+
+#[test]
+fn an_encoder_is_created_again_for_the_most_allowed_of_late_and_not_for_each_step_up() {
+    let mut qos = restart_only_session();
+    qos.user_custom_fps(1, 30);
+    recreate(&mut qos);
+    assert!(created_again_for(&mut qos, &[(30, 1)], 40).is_empty());
+    // 40 and 60 in turn, both more than an encoder created for 30 is fit for: created again
+    // once, for 60, and not first for 40 and then for 60.
+    let created = created_again_for(&mut qos, &[(40, 4), (60, 3), (40, 5), (60, 4)], 120);
+    assert_eq!(created, [60]);
+}
+
+#[test]
+fn a_frame_rate_that_falls_back_and_forth_does_not_create_the_encoder_again() {
+    let mut qos = restart_only_session();
+    // 50 of the 60 the encoder was created for: within reach.
+    assert!(created_again_for(&mut qos, &[(50, 1)], 40).is_empty());
+    // 40 and 50 in turn: the encoder puts out less than its bitrate at 40, which does no harm,
+    // and never for half a minute on end.
+    let created = created_again_for(&mut qos, &[(40, 4), (50, 3), (40, 5), (50, 4)], 120);
+    assert!(created.is_empty(), "{created:?}");
 }
