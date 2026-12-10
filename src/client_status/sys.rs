@@ -329,6 +329,8 @@ mod tests {
         assert!(!sampler.refresh(start + Duration::from_secs(3), "", false, true));
         assert!(sampler.refresh(start + Duration::from_secs(4), "", false, false));
         assert!(sampler.perm().is_none());
+        // The CPU usage is a difference over real time: two readings a moment apart give 0/0.
+        std::thread::sleep(Duration::from_millis(300));
         assert!(sampler.refresh(start + SAMPLE_EVERY, "", false, false));
         let second = sampler.value().unwrap();
         if !sampler.system.cpus().is_empty() {
