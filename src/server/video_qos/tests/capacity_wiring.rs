@@ -2385,8 +2385,12 @@ fn an_encoder_on_a_path_still_narrow_is_still_cut_to_what_it_carries() {
                 created.len() >= 2 && created[1].0 < 45_000 && created[1].1 < created[0].1,
                 "{sized_for:?} {kbps}: {created:?}"
             );
+            // 350, not 300: a fast try that failed is tried again once an ordinary step has held,
+            // which on a path that stays narrow costs at most one more cut in these 240 s (sized
+            // for 45 at 3 Mbps: 282 -> 315 ms, the longest delay unchanged at 580 ms), and saves
+            // a whole ordinary wait where the loss that failed it is gone.
             assert!(
-                r.report.queue_p95_ms < 300,
+                r.report.queue_p95_ms < 350,
                 "{sized_for:?} {kbps}: queue p95 {} ms",
                 r.report.queue_p95_ms
             );
@@ -2769,19 +2773,14 @@ fn forgetting_the_ceiling_does_not_skip_a_failed_fast_recoverys_wait() {
     assert!(qos.take_restart_request(DISPLAY));
     assert!((qos.ratio() - low * 1.5).abs() < 0.001);
     recreate(&mut qos);
-    for _ in 1..60 {
-        restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
-        assert!(!qos.take_restart_request(DISPLAY));
-    }
-    restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
-    assert!(qos.take_restart_request(DISPLAY));
-    assert!((qos.ratio() - low * 1.5 * 1.5).abs() < 0.001);
-    recreate(&mut qos);
+    // That ordinary step held for as long as a fast one asks: the path carries more than when the
+    // fast try failed (as when the loss that failed it is gone), and fast steps resume at once
+    // instead of after another ordinary wait.
     for second in 1..=5 {
         restart_recovery_second(&mut qos, Some(1.0), Some(0), 0, 60);
         assert_eq!(qos.take_restart_request(DISPLAY), second == 5);
     }
-    assert!((qos.ratio() - low * 1.5 * 1.5 * 3.0).abs() < 0.001);
+    assert!((qos.ratio() - low * 1.5 * 3.0).abs() < 0.001);
 }
 
 #[test]
@@ -2805,3 +2804,5 @@ fn a_single_ack_peak_on_a_permanently_narrow_path_does_not_restart_fast_recovery
         }
     }
 }
+
+

@@ -2572,6 +2572,20 @@ impl VideoQoS {
                 return;
             }
         }
+        // A fast try that failed holds the next one off until an ordinary step has held for as
+        // long as a fast step asks: the path carries more than when it failed, as when the loss
+        // that failed it is gone. Not a fast try that failed without a cut (`fast_trial` stays):
+        // the stream is still where that try took it.
+        if self.restart.fast_failed
+            && self.restart.tried_back
+            && !self.restart.fast_trial
+            && fast_ready
+        {
+            log::info!(
+                "qos: an ordinary step held after a failed fast recovery; fast steps resume"
+            );
+            self.restart.fast_failed = false;
+        }
         if apart && fast_ready && !self.restart.fast_failed && encoded >= CHANGING_FRAMES {
             let from = self.ratio;
             let to = (from * FAST_BACK_STEP).min(most);
