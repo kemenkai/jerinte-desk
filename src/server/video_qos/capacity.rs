@@ -2721,6 +2721,9 @@ impl VideoQoS {
         let from = self.ratio;
         log::info!("qos: encoder created again on the way back, ratio {from:.2} -> {to:.2}");
         self.ratio = to;
+        // A try of its own: a fast try before it that failed without a cut is over, the stream
+        // no longer where it took it, and a cut after this one is not that try's.
+        self.restart.fast_trial = false;
         // A try for more than the path carried when the encoder was brought down: what it
         // carried then is no longer what the encoder is held to. If the path carries no more,
         // the next cut says what it does.

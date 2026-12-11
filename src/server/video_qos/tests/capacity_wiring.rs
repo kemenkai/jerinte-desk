@@ -2783,6 +2783,59 @@ fn forgetting_the_ceiling_does_not_skip_a_failed_fast_recoverys_wait() {
     assert!((qos.ratio() - low * 1.5 * 3.0).abs() < 0.001);
 }
 
+/// Five healthy seconds, at the last of which a fast step is taken, to three times the ratio.
+/// Returns the instant of the step.
+fn restart_fast_step(qos: &mut VideoQoS) -> Instant {
+    let before = qos.ratio();
+    for second in 1..=5 {
+        restart_recovery_second(qos, Some(1.0), Some(0), 0, 60);
+        assert_eq!(qos.take_restart_request(DISPLAY), second == 5, "second {second}");
+    }
+    assert!((qos.ratio() - before * 3.0).abs() < 0.001);
+    let at = qos.now();
+    recreate(qos);
+    at
+}
+
+/// The fast step just taken meets congestion before the encoder may be created again (in the
+/// field, 2 s after it): it fails without a cut, and the stream stays where it took it.
+fn restart_fast_step_fails_without_a_cut(qos: &mut VideoQoS) {
+    let tried = qos.ratio();
+    window_second(qos, 600, Some(100.0));
+    qos.update_display_data(DISPLAY, 60);
+    assert!(!qos.take_restart_request(DISPLAY));
+    assert_eq!(qos.ratio(), tried);
+}
+
+/// Healthy seconds until an ordinary step, which is to come `wait` after `since`.
+fn restart_ordinary_step_after(qos: &mut VideoQoS, since: Instant, wait: Duration) {
+    let before = qos.ratio();
+    while !qos.take_restart_request(DISPLAY) {
+        assert!(qos.now().duration_since(since) < wait + Duration::from_secs(2));
+        restart_recovery_second(qos, Some(1.0), Some(0), 0, 60);
+    }
+    assert!(qos.now().duration_since(since) >= wait);
+    assert!((qos.ratio() - before * 1.5).abs() < 0.001);
+    recreate(qos);
+}
+
+#[test]
+fn an_ordinary_step_ends_a_fast_try_that_failed_without_a_cut() {
+    let wait = Duration::from_secs(30);
+    let mut qos = restart_recovery_at(0.10);
+    let tried = restart_fast_step(&mut qos);
+    restart_fast_step_fails_without_a_cut(&mut qos);
+    // No cut, no longer wait: the first ordinary step comes the first wait after the try.
+    restart_ordinary_step_after(&mut qos, tried, wait);
+    // That step held for as long as a fast one asks: the stream is no longer where the failed
+    // try took it, and fast steps resume. In the field they waited for one more ordinary step.
+    let tried = restart_fast_step(&mut qos);
+    // One more that fails without a cut holds them off again, though the ordinary step before
+    // it held: the stream is where this try took it.
+    restart_fast_step_fails_without_a_cut(&mut qos);
+    restart_ordinary_step_after(&mut qos, tried, wait);
+}
+
 #[test]
 fn a_single_ack_peak_on_a_permanently_narrow_path_does_not_restart_fast_recovery() {
     for peak in [false, true] {
