@@ -106,14 +106,17 @@ pub trait EncoderApi {
 /// ask for frames far larger than the encoder's buffers were made for.
 const MOST_BITRATE_SCALE: u32 = 2;
 
-/// Fork: the most bitrate an encoder takes while it runs. Intel's (QSV) takes none above the one
-/// it was created at: its reset fails with MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, the frame is lost,
-/// and ffmpeg keeps the refused parameters as the ones in use, so that every later change fails
-/// as well and the bitrate stays where it was. Seen on an i3-4170 whenever a lower frame rate
-/// sized its bitrate up (`FpsSizing`); a bitrate brought down took. It is created again for more
-/// instead.
+/// Fork: the most bitrate an encoder takes while it runs. Intel's (QSV through ffmpeg) took none
+/// above the one it was created at on an i3-4170: its reset failed with
+/// MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, the frame was lost, and ffmpeg took the refused bitrate for
+/// the one in use, so the encoder kept the old one until the next change. Each failure came when
+/// a lower frame rate sized its bitrate up (`FpsSizing`); the bitrate brought down took.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunningCeiling(Option<u32>);
+
+/// Fork: an encoder held to what it was created at is created again for a bitrate this many
+/// times that: not for every step on the way back up.
+const RECREATE_ABOVE: f32 = 1.5;
 
 impl RunningCeiling {
     /// Created at `created_kbps`; `capped` for an encoder that takes no more while it runs.
@@ -125,9 +128,15 @@ impl RunningCeiling {
         self.0
     }
 
-    /// Whether `kbps` is more than the encoder takes, and asks for it to be created again.
+    /// Whether `kbps` is more than the encoder takes.
     pub fn exceeded_by(&self, kbps: u32) -> bool {
         self.0.is_some_and(|most| kbps > most)
+    }
+
+    /// Whether `kbps` is enough more than it takes for it to be created again.
+    pub fn worth_recreating(&self, kbps: u32) -> bool {
+        self.0
+            .is_some_and(|most| kbps as f32 > most as f32 * RECREATE_ABOVE)
     }
 
     /// `kbps`, as far as the encoder takes it.
@@ -143,6 +152,9 @@ impl RunningCeiling {
 pub struct FpsSizing {
     created: u32,
     sized: u32,
+    /// The fewest frames it is sized for: a bitrate set this many times lower is as far as it is
+    /// scaled up.
+    fewest: u32,
 }
 
 impl FpsSizing {
@@ -150,6 +162,16 @@ impl FpsSizing {
         Self {
             created: created_fps,
             sized: created_fps,
+            fewest: created_fps.div_ceil(MOST_BITRATE_SCALE),
+        }
+    }
+
+    /// As `new`, for an encoder never set to more than it was created at (`RunningCeiling`): it
+    /// is not sized for fewer frames than that, and puts out less at fewer.
+    pub fn up_to_created(created_fps: u32) -> Self {
+        Self {
+            fewest: created_fps,
+            ..Self::new(created_fps)
         }
     }
 
@@ -167,9 +189,33 @@ impl FpsSizing {
         let sized = if fps == 0 {
             self.sized
         } else {
-            fps.max(self.created.div_ceil(MOST_BITRATE_SCALE))
+            fps.max(self.fewest)
         };
         Self { sized, ..*self }
+    }
+
+    /// Sized for as many more frames as keep `bitrate` within what an encoder held to `ceiling`
+    /// is set to.
+    pub fn within(&self, bitrate: u32, ceiling: RunningCeiling) -> Self {
+        let Some(most) = ceiling.kbps() else {
+            return *self;
+        };
+        if self.bitrate(bitrate) <= most {
+            return *self;
+        }
+        let needed = (bitrate as u64 * self.created as u64).div_ceil(most as u64);
+        Self {
+            sized: needed.min(u32::MAX as u64) as u32,
+            ..*self
+        }
+    }
+
+    /// What it puts out at the frame rate it is sized for, set to `kbps`: `bitrate` turned round.
+    pub fn nominal(&self, kbps: u32) -> u32 {
+        if self.created == 0 || self.sized == 0 {
+            return kbps;
+        }
+        (kbps as u64 * self.sized as u64 / self.created as u64).min(u32::MAX as u64) as u32
     }
 
     /// The bitrate to set it to, for it to put out `bitrate` at the frame rate it is sized for.
@@ -1257,14 +1303,17 @@ pub fn test_av1() {
 
 #[cfg(test)]
 mod running_ceiling_tests {
-    use super::RunningCeiling;
+    use super::{FpsSizing, RunningCeiling};
 
     #[test]
     fn an_encoder_that_takes_any_bitrate_is_not_capped() {
         let ceiling = RunningCeiling::new(7200, false);
         assert_eq!(ceiling.kbps(), None);
         assert!(!ceiling.exceeded_by(20_000));
+        assert!(!ceiling.worth_recreating(20_000));
         assert_eq!(ceiling.cap(20_000), 20_000);
+        let sizing = FpsSizing::new(60).resized(40);
+        assert_eq!(sizing.within(7200, ceiling), sizing);
     }
 
     #[test]
@@ -1278,7 +1327,41 @@ mod running_ceiling_tests {
     }
 
     #[test]
+    fn a_capped_encoder_is_created_again_only_well_above_it() {
+        let ceiling = RunningCeiling::new(4000, true);
+        assert!(!ceiling.worth_recreating(4200));
+        assert!(!ceiling.worth_recreating(6000));
+        assert!(ceiling.worth_recreating(6001));
+    }
+
+    #[test]
     fn an_encoder_created_without_a_bitrate_is_not_capped() {
         assert_eq!(RunningCeiling::new(0, true).kbps(), None);
+    }
+
+    #[test]
+    fn an_encoder_held_to_what_it_was_created_at_is_not_sized_for_fewer_frames() {
+        // In the field the viewer asked 120 -> 92 frames: sized for 92, it was set to 1.3 times
+        // its bitrate, which it refused.
+        let sizing = FpsSizing::up_to_created(120).resized(92);
+        assert_eq!(sizing.sized(), 120);
+        assert_eq!(sizing.bitrate(7200), 7200);
+        assert_eq!(FpsSizing::up_to_created(60).resized(120).sized(), 120);
+        assert_eq!(FpsSizing::new(120).resized(92).sized(), 92);
+    }
+
+    #[test]
+    fn sizing_within_a_ceiling_takes_more_frames_for_less_bitrate() {
+        let ceiling = RunningCeiling::new(6000, true);
+        let sizing = FpsSizing::up_to_created(60);
+        assert_eq!(sizing.within(6000, ceiling), sizing);
+        // 9000 kbps at 60 frames is more than it takes: at 90 it puts out 9000 for 6000 set.
+        let within = sizing.within(9000, ceiling);
+        assert_eq!(within.sized(), 90);
+        assert_eq!(within.bitrate(9000), 6000);
+        assert_eq!(within.nominal(6000), 9000);
+        // Already sized for more frames than that takes.
+        let more = sizing.resized(120);
+        assert_eq!(more.within(9000, ceiling), more);
     }
 }

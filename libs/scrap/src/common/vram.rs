@@ -92,17 +92,21 @@ impl EncoderApi for VRamEncoder {
                         gop,
                     },
                 };
+                // Fork: Intel's, through ffmpeg (QSV), takes no more than it was created at.
+                let intel = config.feature.driver == Driver::FFMPEG
+                    && config.feature.vendor == Driver::MFX;
                 match Encoder::new(ctx.clone()) {
                     Ok(encoder) => Ok(VRamEncoder {
                         encoder,
                         ctx,
                         format: config.feature.data_format,
                         bitrate,
-                        sizing: FpsSizing::new(fps),
-                        ceiling: RunningCeiling::new(
-                            bitrate,
-                            config.feature.vendor == Driver::MFX,
-                        ),
+                        sizing: if intel {
+                            FpsSizing::up_to_created(fps)
+                        } else {
+                            FpsSizing::new(fps)
+                        },
+                        ceiling: RunningCeiling::new(bitrate, intel),
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -189,23 +193,31 @@ impl EncoderApi for VRamEncoder {
             ratio,
         );
         if bitrate > 0 {
-            if self.ceiling.exceeded_by(bitrate) {
-                bail!(ENCODER_NEEDS_RECREATING);
-            }
-            let kbps = self.ceiling.cap(self.sizing.bitrate(bitrate));
-            self.log_capped(kbps, bitrate);
+            // Held to what it was created at, it is set to that and puts out less, by as much;
+            // asked for well more, it is to be created again for it.
+            let asked = self.sizing.bitrate(bitrate);
+            let kbps = self.ceiling.cap(asked);
+            self.log_set(kbps, self.sizing);
             if self.encoder.set_bitrate(kbps as _).is_ok() {
-                self.bitrate = bitrate;
+                self.bitrate = if kbps < asked {
+                    self.sizing.nominal(kbps)
+                } else {
+                    bitrate
+                };
+            }
+            if self.ceiling.worth_recreating(asked) {
+                bail!(ENCODER_NEEDS_RECREATING);
             }
         }
         Ok(())
     }
 
     fn set_fps(&mut self, fps: u32) -> ResultType<u32> {
-        let sizing = self.sizing.resized(fps);
+        // Held to what it was created at, it is sized for as many more frames as keep it there.
+        let sizing = self.sizing.resized(fps).within(self.bitrate, self.ceiling);
         if sizing != self.sizing {
-            let bitrate = self.ceiling.cap(sizing.bitrate(self.bitrate));
-            self.log_capped(bitrate, self.bitrate);
+            let bitrate = sizing.bitrate(self.bitrate);
+            self.log_set(bitrate, sizing);
             if let Err(code) = self.encoder.set_bitrate(bitrate as _) {
                 bail!(
                     "failed to set bitrate {bitrate} kbps for {} fps: {code}",
@@ -239,13 +251,18 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
-    /// Fork: what an encoder that takes no more than it was created at is set to, to be seen
-    /// beside its errors.
-    fn log_capped(&self, kbps: u32, asked_kbps: u32) {
+    /// Fork: what an encoder held to what it was created at is asked to be set to, to be seen
+    /// beside its errors (the driver takes it with the next frame, or not). A viewer may change
+    /// its frame rate every second.
+    fn log_set(&self, kbps: u32, sizing: FpsSizing) {
         if let Some(most) = self.ceiling.kbps() {
-            log::info!(
-                "vram: bitrate {kbps} kbps for {asked_kbps} at {} fps, created at {most} kbps",
-                self.sizing.sized()
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(2),
+                info,
+                "vram: asked {kbps} kbps for {} kbps at {} fps, created at {most} kbps for {} fps",
+                sizing.nominal(kbps),
+                sizing.sized(),
+                sizing.created()
             );
         }
     }

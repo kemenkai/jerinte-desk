@@ -953,6 +953,7 @@ fn run(vs: VideoService) -> ResultType<()> {
             &mut asked_fps,
             &mut paced,
             client_record,
+            client_record || recorder.lock().unwrap().is_some(),
             &mut send_counter,
             &mut second_instant,
             &mut held_up,
@@ -1786,6 +1787,7 @@ fn check_qos(
     asked_fps: &mut u32,
     paced: &mut bool,
     client_record: bool,
+    recording: bool,
     send_counter: &mut usize,
     second_instant: &mut Instant,
     held_up: &mut Duration,
@@ -1802,15 +1804,21 @@ fn check_qos(
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
-            if let Err(e) = encoder.set_quality(*ratio) {
-                // Fork: more than the encoder takes while it runs, which it is created for.
-                if e.to_string() == scrap::codec::ENCODER_NEEDS_RECREATING {
-                    log::info!("switch for ratio {:.2}, more than the encoder takes", *ratio);
-                    bail!("SWITCH");
-                }
-                log::debug!("{e:?}");
-            }
+            let result = encoder.set_quality(*ratio);
             video_qos.store_bitrate(encoder.bitrate());
+            if let Err(e) = result {
+                // Fork: well more than the encoder takes while it runs, which it is created
+                // for; not while recording, which that would cut in two: it stays at the most
+                // it takes.
+                if e.to_string() == scrap::codec::ENCODER_NEEDS_RECREATING {
+                    if !recording {
+                        log::info!("switch for ratio {:.2}, more than the encoder takes", *ratio);
+                        bail!("SWITCH");
+                    }
+                } else {
+                    log::debug!("{e:?}");
+                }
+            }
         } else {
             // Now only vaapi doesn't support changing quality
             // Where the controller creates such an encoder again itself, it says when
