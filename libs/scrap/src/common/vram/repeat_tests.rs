@@ -178,6 +178,7 @@ fn hardware_repeats_own_pixels_and_reset_on_recreation() {
                             ctx,
                             bitrate: 1000,
                             sizing: crate::codec::FpsSizing::new(30),
+                            ceiling: crate::codec::RunningCeiling::new(1000, false),
                         };
                         assert!(encoder.encode_to_message(EncodeInput::Repeat, 0).is_err());
                         assert!(encoder

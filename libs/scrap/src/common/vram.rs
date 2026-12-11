@@ -5,7 +5,10 @@ use std::{
 };
 
 use crate::{
-    codec::{enable_vram_option, EncoderApi, EncoderCfg, FpsSizing},
+    codec::{
+        enable_vram_option, EncoderApi, EncoderCfg, FpsSizing, RunningCeiling,
+        ENCODER_NEEDS_RECREATING,
+    },
     hwcodec::HwCodecConfig,
     AdapterDevice, CodecFormat, EncodeInput, EncodeYuvFormat, Pixfmt,
 };
@@ -57,6 +60,8 @@ pub struct VRamEncoder {
     /// Fork: the frame rate its rate control was created for (`ctx.d.framerate`), and the one it
     /// is sized for now (`set_fps`).
     sizing: FpsSizing,
+    /// Fork: the most it takes while it runs: Intel's no more than it was created at.
+    ceiling: RunningCeiling,
 }
 
 impl EncoderApi for VRamEncoder {
@@ -94,6 +99,10 @@ impl EncoderApi for VRamEncoder {
                         format: config.feature.data_format,
                         bitrate,
                         sizing: FpsSizing::new(fps),
+                        ceiling: RunningCeiling::new(
+                            bitrate,
+                            config.feature.vendor == Driver::MFX,
+                        ),
                     }),
                     Err(_) => Err(anyhow!(format!("Failed to create encoder"))),
                 }
@@ -180,11 +189,12 @@ impl EncoderApi for VRamEncoder {
             ratio,
         );
         if bitrate > 0 {
-            if self
-                .encoder
-                .set_bitrate(self.sizing.bitrate(bitrate) as _)
-                .is_ok()
-            {
+            if self.ceiling.exceeded_by(bitrate) {
+                bail!(ENCODER_NEEDS_RECREATING);
+            }
+            let kbps = self.ceiling.cap(self.sizing.bitrate(bitrate));
+            self.log_capped(kbps, bitrate);
+            if self.encoder.set_bitrate(kbps as _).is_ok() {
                 self.bitrate = bitrate;
             }
         }
@@ -194,7 +204,8 @@ impl EncoderApi for VRamEncoder {
     fn set_fps(&mut self, fps: u32) -> ResultType<u32> {
         let sizing = self.sizing.resized(fps);
         if sizing != self.sizing {
-            let bitrate = sizing.bitrate(self.bitrate);
+            let bitrate = self.ceiling.cap(sizing.bitrate(self.bitrate));
+            self.log_capped(bitrate, self.bitrate);
             if let Err(code) = self.encoder.set_bitrate(bitrate as _) {
                 bail!(
                     "failed to set bitrate {bitrate} kbps for {} fps: {code}",
@@ -228,6 +239,17 @@ impl EncoderApi for VRamEncoder {
 }
 
 impl VRamEncoder {
+    /// Fork: what an encoder that takes no more than it was created at is set to, to be seen
+    /// beside its errors.
+    fn log_capped(&self, kbps: u32, asked_kbps: u32) {
+        if let Some(most) = self.ceiling.kbps() {
+            log::info!(
+                "vram: bitrate {kbps} kbps for {asked_kbps} at {} fps, created at {most} kbps",
+                self.sizing.sized()
+            );
+        }
+    }
+
     pub fn try_get(device: &AdapterDevice, format: CodecFormat) -> Option<FeatureContext> {
         let v: Vec<_> = Self::available(format)
             .drain(..)

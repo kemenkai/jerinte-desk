@@ -1802,7 +1802,14 @@ fn check_qos(
     if *ratio != video_qos.ratio() {
         *ratio = video_qos.ratio();
         if encoder.support_changing_quality() {
-            allow_err!(encoder.set_quality(*ratio));
+            if let Err(e) = encoder.set_quality(*ratio) {
+                // Fork: more than the encoder takes while it runs, which it is created for.
+                if e.to_string() == scrap::codec::ENCODER_NEEDS_RECREATING {
+                    log::info!("switch for ratio {:.2}, more than the encoder takes", *ratio);
+                    bail!("SWITCH");
+                }
+                log::debug!("{e:?}");
+            }
             video_qos.store_bitrate(encoder.bitrate());
         } else {
             // Now only vaapi doesn't support changing quality

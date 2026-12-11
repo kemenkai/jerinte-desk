@@ -46,6 +46,9 @@ lazy_static::lazy_static! {
 }
 
 pub const ENCODE_NEED_SWITCH: &'static str = "ENCODE_NEED_SWITCH";
+/// Fork: the quality asked for is more than the encoder takes while it runs
+/// (`RunningCeiling`): it is to be created again for it. Not a failure of the hardware.
+pub const ENCODER_NEEDS_RECREATING: &'static str = "ENCODER_NEEDS_RECREATING";
 
 #[derive(Debug, Clone)]
 pub enum EncoderCfg {
@@ -102,6 +105,36 @@ pub trait EncoderApi {
 /// than its bitrate. That covers a change between sixty and thirty frames; a larger factor would
 /// ask for frames far larger than the encoder's buffers were made for.
 const MOST_BITRATE_SCALE: u32 = 2;
+
+/// Fork: the most bitrate an encoder takes while it runs. Intel's (QSV) takes none above the one
+/// it was created at: its reset fails with MFX_ERR_INCOMPATIBLE_VIDEO_PARAM, the frame is lost,
+/// and ffmpeg keeps the refused parameters as the ones in use, so that every later change fails
+/// as well and the bitrate stays where it was. Seen on an i3-4170 whenever a lower frame rate
+/// sized its bitrate up (`FpsSizing`); a bitrate brought down took. It is created again for more
+/// instead.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunningCeiling(Option<u32>);
+
+impl RunningCeiling {
+    /// Created at `created_kbps`; `capped` for an encoder that takes no more while it runs.
+    pub fn new(created_kbps: u32, capped: bool) -> Self {
+        Self((capped && created_kbps > 0).then_some(created_kbps))
+    }
+
+    pub fn kbps(&self) -> Option<u32> {
+        self.0
+    }
+
+    /// Whether `kbps` is more than the encoder takes, and asks for it to be created again.
+    pub fn exceeded_by(&self, kbps: u32) -> bool {
+        self.0.is_some_and(|most| kbps > most)
+    }
+
+    /// `kbps`, as far as the encoder takes it.
+    pub fn cap(&self, kbps: u32) -> u32 {
+        self.0.map_or(kbps, |most| kbps.min(most))
+    }
+}
 
 /// Fork: the frame rate an encoder whose rate control is sized by its frame rate was created for,
 /// and the one it is sized for now, by the bitrate it is set to: every frame gets the share of
@@ -1220,4 +1253,32 @@ pub fn test_av1() {
             );
         });
     });
+}
+
+#[cfg(test)]
+mod running_ceiling_tests {
+    use super::RunningCeiling;
+
+    #[test]
+    fn an_encoder_that_takes_any_bitrate_is_not_capped() {
+        let ceiling = RunningCeiling::new(7200, false);
+        assert_eq!(ceiling.kbps(), None);
+        assert!(!ceiling.exceeded_by(20_000));
+        assert_eq!(ceiling.cap(20_000), 20_000);
+    }
+
+    #[test]
+    fn a_capped_encoder_takes_up_to_what_it_was_created_at() {
+        let ceiling = RunningCeiling::new(7200, true);
+        assert_eq!(ceiling.kbps(), Some(7200));
+        assert!(!ceiling.exceeded_by(7200));
+        assert!(ceiling.exceeded_by(7201));
+        assert_eq!(ceiling.cap(5000), 5000);
+        assert_eq!(ceiling.cap(9936), 7200);
+    }
+
+    #[test]
+    fn an_encoder_created_without_a_bitrate_is_not_capped() {
+        assert_eq!(RunningCeiling::new(0, true).kbps(), None);
+    }
 }
