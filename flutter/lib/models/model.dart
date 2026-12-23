@@ -2317,6 +2317,9 @@ class CanvasModel with ChangeNotifier {
   Timer? _timerMobileRestoreCanvasOffset;
   Offset? _offsetBeforeMobileSoftKeyboard;
   double? _scaleBeforeMobileSoftKeyboard;
+  // Fork: the scale of a picture fitted while a soft keyboard still covered part of the screen, as
+  // the one the password was typed with does on its way out. See `refitAfterSoftKeyboard`.
+  double? _scaleFittedAboveKeyboard;
 
   // `isMobileCanvasChanged` is used to avoid canvas reset when changing the input method
   // after showing the soft keyboard.
@@ -2486,6 +2489,10 @@ class CanvasModel with ChangeNotifier {
         _scale /= _devicePixelRatio;
       }
     }
+    _scaleFittedAboveKeyboard =
+        isMobile && MediaQueryData.fromView(ui.window).viewInsets.bottom > 0
+            ? _scale
+            : null;
     _resetCanvasOffset(displayWidth, displayHeight);
     final overflow = _x < 0 || y < 0;
     if (_imageOverflow.value != overflow) {
@@ -2841,6 +2848,7 @@ class CanvasModel with ChangeNotifier {
     _timerMobileRestoreCanvasOffset?.cancel();
     _offsetBeforeMobileSoftKeyboard = null;
     _scaleBeforeMobileSoftKeyboard = null;
+    _scaleFittedAboveKeyboard = null;
   }
 
   updateScrollPercent() {
@@ -2867,6 +2875,21 @@ class CanvasModel with ChangeNotifier {
       _resetCanvasOffset(getDisplayWidth(), getDisplayHeight());
       notifyListeners();
     });
+  }
+
+  /// Fork: fits the picture to the whole screen once the keyboard it was fitted above is gone.
+  /// A picture zoomed since is left alone, and so is one that
+  /// `restoreMobileOffsetAfterSoftKeyboard` puts back.
+  void refitAfterSoftKeyboard() {
+    final fitted = _scaleFittedAboveKeyboard;
+    if (fitted == null ||
+        MediaQueryData.fromView(ui.window).viewInsets.bottom > 0) {
+      return;
+    }
+    _scaleFittedAboveKeyboard = null;
+    if (_scale == fitted && _offsetBeforeMobileSoftKeyboard == null) {
+      updateViewStyle();
+    }
   }
 
   void saveMobileOffsetBeforeSoftKeyboard() {
