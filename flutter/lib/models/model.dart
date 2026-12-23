@@ -4575,7 +4575,8 @@ class FFI {
     canvasModel.clear();
     inputModel.resetModifiers();
     // Dispose relative mouse mode resources to ensure cursor is restored
-    inputModel.disposeRelativeMouseMode();
+    // Mobile has one FFI for all sessions.
+    inputModel.disposeRelativeMouseMode(reused: isMobile);
     inputModel.disposeSideButtonTracking();
     if (closeSession) {
       await bind.sessionClose(sessionId: sessionId);
