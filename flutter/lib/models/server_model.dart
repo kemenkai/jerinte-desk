@@ -195,8 +195,9 @@ class ServerModel with ChangeNotifier {
     if (isIOS) {
       bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
     } else if (isAndroid) {
-      // The service page that also asks may not be built for a while.
-      checkService();
+      // The service page that also asks may not be built for a while. Not `checkService`: the
+      // global FFI it uses is still being made.
+      parent.target?.invokeMethod("check_service");
     }
   }
 
