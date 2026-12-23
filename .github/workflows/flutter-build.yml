@@ -3054,7 +3054,7 @@ jobs:
           fi
 
       - name: Publish debian package
-        if: env.UPLOAD_ARTIFACT == 'true'
+        if: (env.UPLOAD_ARTIFACT == 'true') && inputs.variant == ''
         uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
         with:
           prerelease: true
@@ -3063,7 +3063,7 @@ jobs:
             ${{ env.DEB }}
 
       - name: Upload deb
-        if: always() && env.DEB != ''
+        if: (always() && env.DEB != '') && inputs.variant == ''
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ${{ env.DEB }}
