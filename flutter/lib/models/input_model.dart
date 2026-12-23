@@ -1612,7 +1612,7 @@ class InputModel {
 
   /// With [reused] the next session gets this model too, so the mode is only left: neither the
   /// observer nor [_relativeMouse] could be set up again.
-  void disposeRelativeMouseMode({required bool reused}) {
+  void disposeRelativeMouseMode({bool reused = false}) {
     if (reused) {
       _relativeMouse.setRelativeMouseMode(false);
     } else {
