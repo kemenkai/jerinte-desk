@@ -234,6 +234,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  @override
+  void didChangeMetrics() {
+    gFFI.canvasModel.refitAfterSoftKeyboard();
+  }
+
   // For client side
   // When switching from other app to this app, try to sync clipboard.
   void trySyncClipboard() {
