@@ -153,15 +153,7 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
         val keys = heldKeys.values.toList()
         heldKeys.clear()
         for (down in keys) {
-            // The down of a modifier says that it is held. Flutter would take that from its up as
-            // well and press it again. Without the locks it would toggle them.
-            val locks = down.metaState and LOCKS
-            activity.dispatchKeyEvent(
-                KeyEvent(
-                    down.downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, down.keyCode, 0,
-                    locks, down.deviceId, down.scanCode, down.flags, down.source
-                )
-            )
+            activity.dispatchKeyEvent(upWithoutModifiers(down, SystemClock.uptimeMillis()))
         }
     }
 
@@ -188,6 +180,16 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
         private var current: InputCapture? = null
 
         fun onSystemKey(event: KeyEvent): Boolean = current?.onSystemKey(event) ?: false
+
+        /**
+         * The up of [event]'s key, made because the window loses the keyboard with the key held.
+         * Such an up has the modifiers of the down, a modifier's own among them, and Flutter would
+         * press that one again. Without the locks it would toggle them.
+         */
+        fun upWithoutModifiers(event: KeyEvent, eventTime: Long) = KeyEvent(
+            event.downTime, eventTime, KeyEvent.ACTION_UP, event.keyCode, 0,
+            event.metaState and LOCKS, event.deviceId, event.scanCode, event.flags, event.source
+        )
     }
 }
 
