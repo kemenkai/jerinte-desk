@@ -37,6 +37,8 @@ struct StateCursor {
     hcursor: u64,
     cursor_data: Arc<Message>,
     cached_cursor_data: HashMap<u64, Arc<Message>>,
+    #[cfg(windows)]
+    reports: super::relative_cursor::Reports,
 }
 
 impl super::service::Reset for StateCursor {
@@ -50,23 +52,19 @@ impl super::service::Reset for StateCursor {
 
 struct StatePos {
     cursor_pos: (i32, i32),
-    #[cfg(windows)]
-    reports: super::relative_cursor::Reports,
 }
 
 impl Default for StatePos {
     fn default() -> Self {
         Self {
             cursor_pos: (INVALID_CURSOR_POS, INVALID_CURSOR_POS),
-            #[cfg(windows)]
-            reports: Default::default(),
         }
     }
 }
 
 impl super::service::Reset for StatePos {
     fn reset(&mut self) {
-        *self = Default::default();
+        self.cursor_pos = (INVALID_CURSOR_POS, INVALID_CURSOR_POS);
     }
 }
 
@@ -359,8 +357,11 @@ fn update_last_cursor_pos(x: i32, y: i32) {
 
 /// Only Windows says whether the pointer shows: `get_cursor()` returning nothing means "unchanged" on
 /// macOS, and a Linux peer takes no relative moves.
+///
+/// Sent by the cursor service: every connection that may move the mouse subscribes to it, to the
+/// position service only one that wants to see the peer's user move it.
 #[cfg(windows)]
-fn report_relative_cursor(sp: &EmptyExtraFieldService, state: &mut StatePos) {
+fn report_relative_cursor(sp: &MouseCursorService, state: &mut StateCursor) {
     let wanted = super::relative_cursor::wanted_by();
     // Unknown, as on the secure desktop, is not hidden: nothing is reported then.
     let shown = if wanted.is_empty() {
@@ -394,9 +395,6 @@ fn report_relative_cursor(sp: &EmptyExtraFieldService, state: &mut StatePos) {
 }
 
 fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
-    #[cfg(windows)]
-    report_relative_cursor(&sp, state);
-
     let (_, (x, y)) = *LATEST_SYS_CURSOR_POS.lock().unwrap();
     if x == INVALID_CURSOR_POS || y == INVALID_CURSOR_POS {
         return Ok(());
@@ -436,6 +434,9 @@ fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
 }
 
 fn run_cursor(sp: MouseCursorService, state: &mut StateCursor) -> ResultType<()> {
+    #[cfg(windows)]
+    report_relative_cursor(&sp, state);
+
     if let Some(hcursor) = crate::get_cursor()? {
         if hcursor != state.hcursor {
             let msg;
