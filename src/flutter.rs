@@ -278,6 +278,40 @@ struct RgbaData {
     // We must check the `rgba_valid` before reading [rgba].
     data: Vec<u8>,
     valid: bool,
+    // Fork: the newest picture that came while flutter was still busy with [data]. It may be the
+    // last one before the screen stops changing, so it is kept and not given up.
+    next: Vec<u8>,
+    has_next: bool,
+}
+
+impl RgbaData {
+    /// Takes a new picture over; `raw` gets a used buffer back for the next one.
+    /// Returns whether flutter is to be told: it is not while it has not taken the last one.
+    fn offer(&mut self, raw: &mut Vec<u8>) -> bool {
+        if self.valid {
+            std::mem::swap(raw, &mut self.next);
+            self.has_next = true;
+            return false;
+        }
+        std::mem::swap(raw, &mut self.data);
+        self.valid = true;
+        true
+    }
+
+    /// Flutter is done with [data]. Returns whether it is to be told of another picture.
+    fn taken(&mut self) -> bool {
+        self.valid = std::mem::take(&mut self.has_next);
+        if self.valid {
+            std::mem::swap(&mut self.data, &mut self.next);
+        }
+        self.valid
+    }
+
+    /// Nothing is on its way to flutter any more.
+    fn reset(&mut self) {
+        self.valid = false;
+        self.has_next = false;
+    }
 }
 
 pub type FlutterRgbaRendererPluginOnRgba = unsafe extern "C" fn(
@@ -1167,8 +1201,14 @@ impl InvokeUiSession for FlutterHandler {
 
     #[inline]
     fn next_rgba(&self, _display: usize) {
-        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&_display) {
-            rgba_data.valid = false;
+        let more = self
+            .display_rgbas
+            .write()
+            .unwrap()
+            .get_mut(&_display)
+            .map_or(false, |rgba_data| rgba_data.taken());
+        if more {
+            self.announce_rgba(_display);
         }
     }
 
@@ -1259,25 +1299,28 @@ impl InvokeUiSession for FlutterHandler {
 impl FlutterHandler {
     #[inline]
     fn on_rgba_soft_render(&self, display: usize, rgba: &mut scrap::ImageRgb) {
-        // If the current rgba is not fetched by flutter, i.e., is valid.
-        // We give up sending a new event to flutter.
-        let mut rgba_write_lock = self.display_rgbas.write().unwrap();
-        if let Some(rgba_data) = rgba_write_lock.get_mut(&display) {
-            if rgba_data.valid {
-                return;
-            } else {
-                rgba_data.valid = true;
-            }
-            // Return the rgba buffer to the video handler for reusing allocated rgba buffer.
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-        } else {
-            let mut rgba_data = RgbaData::default();
-            std::mem::swap::<Vec<u8>>(&mut rgba.raw, &mut rgba_data.data);
-            rgba_data.valid = true;
-            rgba_write_lock.insert(display, rgba_data);
+        let announce = self
+            .display_rgbas
+            .write()
+            .unwrap()
+            .entry(display)
+            .or_default()
+            .offer(&mut rgba.raw);
+        if announce {
+            self.announce_rgba(display);
         }
-        drop(rgba_write_lock);
+    }
 
+    /// Drops what is on its way to flutter. Unlike `next_rgba` it sends nothing, so it may be
+    /// called with `session_handlers` locked.
+    fn reset_rgba(&self, display: usize) {
+        if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
+            rgba_data.reset();
+        }
+    }
+
+    /// Tells flutter that there is a picture to fetch.
+    fn announce_rgba(&self, display: usize) {
         let mut is_sent = false;
         let is_multi_sessions = self.is_multi_ui_session();
         for h in self.session_handlers.read().unwrap().values() {
@@ -1304,9 +1347,7 @@ impl FlutterHandler {
         // 1. "display 1" will not send the event.
         // 2. "displays 0&1" will not send the event. Because it uses texutre render for now.
         if !is_sent {
-            if let Some(rgba_data) = self.display_rgbas.write().unwrap().get_mut(&display) {
-                rgba_data.valid = false;
-            }
+            self.reset_rgba(display);
         }
     }
 
@@ -2315,7 +2356,7 @@ pub mod sessions {
                     // The switch display message will contain `SupportedResolutions`, which is useful when changing resolutions.
                     s.switch_display(value[0]);
                     // Reset the valid flag of the display.
-                    s.next_rgba(value[0] as usize);
+                    s.ui_handler.reset_rgba(value[0] as usize);
 
                     if !is_desktop {
                         s.capture_displays(vec![], vec![], value);
@@ -2404,7 +2445,7 @@ pub mod sessions {
             // If the session is a single display session, it may be a software rgba rendered display.
             // If this is the second time the display is opened, the old valid flag may be true.
             if displays.len() == 1 {
-                s.ui_handler.next_rgba(displays[0] as usize);
+                s.ui_handler.reset_rgba(displays[0] as usize);
             }
             true
         } else {
@@ -2572,5 +2613,51 @@ pub(super) mod async_tasks {
             super::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
+    }
+}
+
+#[cfg(test)]
+mod rgba_data_tests {
+    use super::RgbaData;
+
+    fn offer(d: &mut RgbaData, picture: u8) -> bool {
+        d.offer(&mut vec![picture])
+    }
+
+    #[test]
+    fn a_picture_that_comes_while_flutter_is_busy_is_shown_after() {
+        let mut d = RgbaData::default();
+        assert!(offer(&mut d, 1));
+        assert!(!offer(&mut d, 2));
+        assert_eq!(d.data, [1], "flutter still reads it");
+        assert!(d.taken());
+        assert!(d.valid);
+        assert_eq!(d.data, [2]);
+        assert!(!d.taken(), "shown once only");
+        assert!(!d.valid);
+        assert!(offer(&mut d, 3));
+        assert_eq!(d.data, [3]);
+    }
+
+    #[test]
+    fn only_the_newest_waiting_picture_is_kept() {
+        let mut d = RgbaData::default();
+        offer(&mut d, 1);
+        offer(&mut d, 2);
+        offer(&mut d, 3);
+        assert!(d.taken());
+        assert_eq!(d.data, [3]);
+        assert!(!d.taken());
+    }
+
+    #[test]
+    fn a_reset_drops_the_waiting_picture_too() {
+        let mut d = RgbaData::default();
+        offer(&mut d, 1);
+        offer(&mut d, 2);
+        d.reset();
+        assert!(offer(&mut d, 3), "nothing is waited for any more");
+        assert_eq!(d.data, [3]);
+        assert!(!d.taken());
     }
 }
