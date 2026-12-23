@@ -65,3 +65,4 @@ flutter/web/
 
 # Written by res/custom/apply.sh for a custom build, with where our servers are: never commit it.
 res/custom-client.json
+flutter/*.sh

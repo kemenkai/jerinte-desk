@@ -15,12 +15,29 @@ use base::config::keys;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+/// The first wait after a heartbeat failed.
 const TIME_HEARTBEAT: Duration = Duration::from_secs(15);
 const UPLOAD_SYSINFO_TIMEOUT: Duration = Duration::from_secs(120);
 const TIME_CONN: Duration = Duration::from_secs(3);
 /// The longest wait before asking the API again after it failed: a heartbeat waits 15, 30, then
 /// 60 s, sessions on or not; a sysinfo whose ID the server does not know yet 3, 6 ... 60 s.
 const RETRY_MAX: Duration = Duration::from_secs(60);
+
+#[cfg(any(not(target_os = "ios"), test))]
+fn idle_heartbeat_interval() -> Duration {
+    const MIN_SECS: u64 = 15;
+    const MAX_SECS: u64 = 300;
+    let value = Config::get_option(keys::OPTION_API_IDLE_HEARTBEAT_INTERVAL_SECONDS);
+    let seconds = value.trim().parse::<u64>().unwrap_or(MIN_SECS);
+    Duration::from_secs(seconds.clamp(MIN_SECS, MAX_SECS))
+}
+
+#[cfg(any(not(target_os = "ios"), test))]
+fn idle_heartbeat_due(url: &str, last_sent: Option<&(String, Instant)>) -> bool {
+    last_sent.map_or(true, |(last_url, at)| {
+        last_url != url || at.elapsed() >= idle_heartbeat_interval()
+    })
+}
 
 #[cfg(not(any(target_os = "ios")))]
 lazy_static::lazy_static! {
@@ -102,7 +119,7 @@ async fn start_hbbs_sync_async() {
         Instant::now() + TIME_CONN,
         TIME_CONN,
     ));
-    let mut last_sent: Option<Instant> = None;
+    let mut last_sent: Option<(String, Instant)> = None;
     let mut heartbeat_failures = 0;
     let mut info_uploaded = InfoUploaded::default();
     let mut sysinfo_ver = "".to_owned();
@@ -243,14 +260,15 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                 }
-                // Every tick while sessions are on, else every 15 s; after a failure, backing off
-                // whatever sessions are on.
-                let due = match heartbeat_failures {
-                    0 if conns.is_empty() => TIME_HEARTBEAT,
-                    0 => Duration::ZERO,
-                    failures => heartbeat_retry_after(failures),
+                // Every tick while sessions are on, else every idle interval; after a failure,
+                // backing off whatever sessions are on. Another API is asked at once.
+                let wait = match heartbeat_failures {
+                    0 => conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref()),
+                    failures => last_sent.as_ref().map_or(false, |(last_url, at)| {
+                        *last_url == url && at.elapsed() < heartbeat_retry_after(failures)
+                    }),
                 };
-                if last_sent.map(|x| x.elapsed() < due).unwrap_or(false) {
+                if wait {
                     continue;
                 }
                 let mut v = Value::default();
@@ -264,7 +282,7 @@ async fn start_hbbs_sync_async() {
                 v["modified_at"] = json!(modified_at);
                 let response = crate::post_request(url.clone(), v.to_string(), "").await;
                 // Timed from its end: a failing request can take longer than the wait after it.
-                last_sent = Some(Instant::now());
+                last_sent = Some((url.clone(), Instant::now()));
                 match &response {
                     // The API answers JSON; anything else, a proxy's error page say, is a failure.
                     Ok(s) if serde_json::from_str::<Value>(s).is_ok() => {
@@ -296,7 +314,13 @@ async fn start_hbbs_sync_async() {
                         }
                         if let Some(strategy) = rsp.remove("strategy") {
                             if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
-                                if let Err(error) = handle_config_options(strategy.config_options).await {
+                                #[cfg(all(target_os = "linux", feature = "drm"))]
+                                let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
+                                let result = handle_config_options(strategy.config_options).await;
+                                // Also after a rejected update: the options outside authentication are applied.
+                                #[cfg(all(target_os = "linux", feature = "drm"))]
+                                crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
+                                if let Err(error) = result {
                                     hbb_common::throttled_log!(API_LOG_INTERVAL, error, "Strategy update rejected: {error}");
                                     continue;
                                 }
@@ -566,6 +590,39 @@ mod retry_tests {
     fn a_failing_heartbeat_backs_off_to_a_minute() {
         let secs: Vec<u64> = (1..=5).map(|n| heartbeat_retry_after(n).as_secs()).collect();
         assert_eq!(secs, [15, 30, 60, 60, 60]);
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_tests {
+    use super::{
+        config::OVERWRITE_SETTINGS, idle_heartbeat_due, idle_heartbeat_interval, keys, Instant,
+    };
+
+    #[tokio::test(start_paused = true)]
+    async fn switching_api_bypasses_the_idle_interval() {
+        let url = "https://a.example/api/heartbeat";
+        let last_sent = (url.to_owned(), Instant::now());
+        tokio::time::advance(super::TIME_CONN).await;
+        assert!(!idle_heartbeat_due(url, Some(&last_sent)));
+        assert!(idle_heartbeat_due(
+            "https://b.example/api/heartbeat",
+            Some(&last_sent)
+        ));
+    }
+
+    #[test]
+    fn configured_idle_heartbeat_interval() {
+        let key = keys::OPTION_API_IDLE_HEARTBEAT_INTERVAL_SECONDS;
+        let actual = ["", "invalid", "10", "60", "600"].map(|value| {
+            OVERWRITE_SETTINGS
+                .write()
+                .unwrap()
+                .insert(key.into(), value.into());
+            idle_heartbeat_interval().as_secs()
+        });
+        OVERWRITE_SETTINGS.write().unwrap().remove(key);
+        assert_eq!(actual, [15, 15, 15, 60, 300]);
     }
 }
 

@@ -938,6 +938,18 @@ impl SessionIo {
         }
     }
 
+    /// Whether it is one WebRTC stream.
+    #[inline]
+    pub fn is_webrtc(&self) -> bool {
+        matches!(self, SessionIo::Single(s) if s.is_webrtc())
+    }
+
+    /// Whether `linger` waits at all: over WebRTC, which a further path may be too.
+    #[inline]
+    pub fn lingers(&self) -> bool {
+        self.is_webrtc() || !self.is_single()
+    }
+
     #[inline]
     pub async fn linger(&mut self, within: Duration) {
         match self {

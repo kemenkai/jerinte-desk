@@ -532,7 +532,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Open in new window", "Ava uues aknas"),
         ("Show displays as individual windows", "Kuva kuvarid eraldi akendena"),
         ("Use all my displays for the remote session", "Kasuta kõiki minu kuvarid kaugseansi jaoks"),
-        ("selinux_tip", "SELinux on su seadmes lubatud, mis võib RustDeskil takistada juhitud poolel toimimist."),
         ("Change view", "Muuda vaadet"),
         ("Big tiles", "Suured plaadid"),
         ("Small tiles", "Väikesed plaadid"),
@@ -891,5 +890,14 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Skipped: the peer was asked moments ago", ""),
         ("option-set-by-org-tip", ""),
         ("key-capture-service-tip", ""),
+        ("username-login-disabled-oidc-unavailable", "Kasutajanime ja parooliga sisselogimine on keelatud ja ühtegi OIDC sisselogimisviisi pole saadaval."),
+        ("Use DRM screen capture", "Kasuta DRM-ekraanihõivet"),
+        ("drm-capture-tip", "Hõivab ekraani RustDeski teenuse kaudu otse graafikakaardilt, ilma Waylandi ekraani jagamise päringuta, ka sisselogimisekraanil. Ei pruugi töötada igas seadmes; kui ühendused küsivad endiselt ekraani jagamist, lülita see välja või kasuta X11. Muutmine katkestab praegused seansid."),
+        ("wayland-drm-tip", "Järelvalveta juurdepääsuks Waylandis proovi DRM-ekraanihõivet või kasuta X11, kui see ei tööta."),
+        ("login-wayland-drm-tip", "Waylandi sisselogimisekraanile juurdepääsuks proovi DRM-ekraanihõivet või lülita see X11 peale."),
+        ("Keyboard mode", "Klaviatuurirežiim"),
+        ("Enable Unicode input", "Luba Unicode'i sisestus"),
+        ("unicode-input-tip", "Püüa kinni selliste tööriistade nagu KeePassXC Auto-Type saadetud Unicode'i tekst. Nõuab sisendallikat 1."),
+        ("Remote terminal access requires an active desktop session", "Kaugjuurdepääs terminalile nõuab aktiivset töölauaseanssi"),
     ].iter().cloned().collect();
 }

@@ -137,7 +137,7 @@ class ServerModel with ChangeNotifier {
     _serverId = IDTextEditingController(text: _emptyIdShow);
 
     /*
-    // initital _hideCm at startup
+    // initial _hideCm at startup
     final verificationMethod =
         bind.mainGetOptionSync(key: kOptionVerificationMethod);
     final approveMode = bind.mainGetOptionSync(key: kOptionApproveMode);
@@ -191,13 +191,12 @@ class ServerModel with ChangeNotifier {
       });
     }
 
-    // Initial keyboard status is off on mobile
-    if (isMobile) {
-      bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N').then((_) {
-        // Ask for the service states once this reset is in, so the answer is not overwritten by
-        // it; the service page that also asks may not be built for a while.
-        if (isAndroid) checkService();
-      });
+    // Initial keyboard status is off on iOS; Android syncs it from InputService natively.
+    if (isIOS) {
+      bind.mainSetOption(key: kOptionEnableKeyboard, value: 'N');
+    } else if (isAndroid) {
+      // The service page that also asks may not be built for a while.
+      checkService();
     }
   }
 

@@ -39,6 +39,8 @@ use crate::{
 
 type Message = RendezvousMessage;
 
+const FAST_RETRY_TIMEOUT: u64 = 3_000;
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -2279,7 +2281,7 @@ where
             Ok(stream) => return Some(stream),
             // Not logged one by one, but the count says which gateway it was: RST fails a
             // punch at once and fits a dozen into the window, a silent drop holds the one
-            // punch for the whole of it. `connect_tcp_local` keeps no errno anyway.
+            // punch for the whole of it.
             Err(_) => round += 1,
         }
     }

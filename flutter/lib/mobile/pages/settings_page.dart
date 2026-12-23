@@ -1078,7 +1078,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                     : (context) async {
                         await launchUrl(Uri.parse(url));
                       },
-                title: Text(translate("Version: ") + version),
+                title: Text('${translate('Version')}: $version'),
                 value: bind.isCustomClient()
                     ? null
                     : Padding(
