@@ -18,6 +18,7 @@ import '../../common.dart';
 import '../../common/widgets/overlay.dart';
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/remote_input.dart';
+import '../../models/android_input_capture.dart';
 import '../../models/input_model.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
@@ -736,12 +737,36 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (!inputModel.relativeMouseMode.value) return;
     setState(() => _showBar = false);
     showToast(translate('rel-mouse-exit-{Ctrl+Alt}-tip'));
+    _offerKeyCaptureService();
+  }
+
+  /// Once: the capture works without the service, only the system's own keys stay here.
+  Future<void> _offerKeyCaptureService() async {
+    const asked = 'key-capture-service-asked';
+    if (bind.mainGetLocalOption(key: asked) == 'Y') return;
+    if (await AndroidInputCapture.keyServiceEnabled() || !mounted) return;
+    await bind.mainSetLocalOption(key: asked, value: 'Y');
+    // The dialog needs a pointer; the button takes the mouse over again.
+    inputModel.setRelativeMouseMode(false);
+    gFFI.dialogManager.show((setState, close, context) {
+      return CustomAlertDialog(
+        content: Text(translate('key-capture-service-tip')),
+        actions: [
+          dialogButton('Cancel', onPressed: close, isOutline: true),
+          dialogButton('Settings', onPressed: () {
+            close();
+            AndroidPermissionManager.startAction(kActionAccessibilitySettings);
+          }),
+        ],
+      );
+    });
   }
 
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
-      !gFFI.inputModel.relativeMouseMode.value;
+      (!gFFI.inputModel.relativeMouseMode.value ||
+          gFFI.cursorModel.shownInRelativeMode.value);
 
   Widget getBodyForMobile() {
     return Container(
@@ -790,8 +815,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           ];
           paints.add(Obx(() {
             // Read first: an Obx that reads nothing observable throws.
-            final relative = inputModel.relativeMouseMode.value;
-            return !relative && showCursorPaint
+            inputModel.relativeMouseMode.value;
+            return showCursorPaint
                 ? CursorPaint(widget.id)
                 : const Offstage();
           }));

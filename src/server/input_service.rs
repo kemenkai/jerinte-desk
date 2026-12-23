@@ -50,19 +50,23 @@ impl super::service::Reset for StateCursor {
 
 struct StatePos {
     cursor_pos: (i32, i32),
+    #[cfg(windows)]
+    reports: super::relative_cursor::Reports,
 }
 
 impl Default for StatePos {
     fn default() -> Self {
         Self {
             cursor_pos: (INVALID_CURSOR_POS, INVALID_CURSOR_POS),
+            #[cfg(windows)]
+            reports: Default::default(),
         }
     }
 }
 
 impl super::service::Reset for StatePos {
     fn reset(&mut self) {
-        self.cursor_pos = (INVALID_CURSOR_POS, INVALID_CURSOR_POS);
+        *self = Default::default();
     }
 }
 
@@ -353,7 +357,46 @@ fn update_last_cursor_pos(x: i32, y: i32) {
     }
 }
 
+/// Only Windows says whether the pointer shows: `get_cursor()` returning nothing means "unchanged" on
+/// macOS, and a Linux peer takes no relative moves.
+#[cfg(windows)]
+fn report_relative_cursor(sp: &EmptyExtraFieldService, state: &mut StatePos) {
+    let wanted = super::relative_cursor::wanted_by();
+    // Unknown, as on the secure desktop, is not hidden: nothing is reported then.
+    let shown = if wanted.is_empty() {
+        None
+    } else {
+        match crate::get_cursor() {
+            Ok(None) => None,
+            Ok(Some(_)) => match crate::get_cursor_pos() {
+                Some(pos) => Some(pos),
+                None => return,
+            },
+            Err(_) => return,
+        }
+    };
+    for conn in state.reports.due(&wanted, shown) {
+        let (x, y) = shown.unwrap_or_default();
+        let visibility = if shown.is_some() {
+            CursorVisibility::CursorShown
+        } else {
+            CursorVisibility::CursorHidden
+        };
+        let mut msg_out = Message::new();
+        msg_out.set_cursor_position(CursorPosition {
+            x,
+            y,
+            visibility: visibility.into(),
+            ..Default::default()
+        });
+        sp.send_to(msg_out, conn);
+    }
+}
+
 fn run_pos(sp: EmptyExtraFieldService, state: &mut StatePos) -> ResultType<()> {
+    #[cfg(windows)]
+    report_relative_cursor(&sp, state);
+
     let (_, (x, y)) = *LATEST_SYS_CURSOR_POS.lock().unwrap();
     if x == INVALID_CURSOR_POS || y == INVALID_CURSOR_POS {
         return Ok(());
@@ -613,6 +656,7 @@ fn set_relative_mouse_active(conn: i32, active: bool) {
         lock.insert(conn);
     } else {
         lock.remove(&conn);
+        super::relative_cursor::set_wanted(conn, false);
     }
 }
 
@@ -1553,6 +1597,7 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         // as the server simply applies the delta to the current cursor position.
         MOUSE_TYPE_MOVE_RELATIVE => {
             set_relative_mouse_active(conn, true);
+            super::relative_cursor::set_wanted(conn, evt.report_cursor);
             // Clamp delta to prevent extreme/malicious values from reaching OS APIs.
             // This matches the Flutter client's kMaxRelativeMouseDelta constant.
             const MAX_RELATIVE_MOUSE_DELTA: i32 = 10000;

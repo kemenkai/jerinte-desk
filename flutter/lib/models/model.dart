@@ -3180,6 +3180,9 @@ class CursorModel with ChangeNotifier {
   Rect? _windowRect;
   List<RemoteWindowCoords> _remoteWindowCoords = [];
   bool gotMouseControl = true;
+  // Whether the peer shows its pointer while the mouse is moved by distances. A peer that does not
+  // report it leaves this false.
+  final shownInRelativeMode = false.obs;
   DateTime _lastPeerMouse = DateTime.now()
       .subtract(Duration(milliseconds: 3000 * kMouseControlTimeoutMSec));
   String peerId = '';
@@ -3877,6 +3880,16 @@ class CursorModel with ChangeNotifier {
 
   /// Update the cursor position.
   updateCursorPosition(Map<String, dynamic> evt, String id) async {
+    // A report of where relative moves took the pointer, not of the peer's user moving it.
+    final visibility = evt['visibility'] ?? '0';
+    if (visibility != '0') {
+      shownInRelativeMode.value = visibility == '1';
+      if (!shownInRelativeMode.value) return;
+      _x = double.parse(evt['x']);
+      _y = double.parse(evt['y']);
+      notifyListeners();
+      return;
+    }
     if (!isConnIn2Secs()) {
       gotMouseControl = false;
       _lastPeerMouse = DateTime.now();
@@ -3916,6 +3929,7 @@ class CursorModel with ChangeNotifier {
   clear() {
     _x = -10000;
     _x = -10000;
+    shownInRelativeMode.value = false;
     _image = null;
     _firstUpdateMouseTime = null;
     gotMouseControl = true;

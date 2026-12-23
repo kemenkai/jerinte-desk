@@ -956,5 +956,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Skipped after recent failures", "近期失败，暂不尝试"),
         ("Skipped: the peer was asked moments ago", "刚请求过对方，稍后再试"),
         ("option-set-by-org-tip", "此项由公司统一设置，不能在这里修改"),
+        ("key-capture-service-tip", "要把 Alt+Tab、Win 等按键发给对方电脑，请在系统的无障碍设置里打开“键盘接管”。"),
     ].iter().cloned().collect();
 }

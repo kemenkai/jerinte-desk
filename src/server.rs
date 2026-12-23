@@ -61,6 +61,9 @@ pub mod rdp_input;
 pub mod dbus;
 #[cfg(not(target_os = "android"))]
 pub mod input_service;
+// Only a Windows peer reports so far.
+#[cfg_attr(not(windows), allow(dead_code))]
+mod relative_cursor;
 } else {
 mod clipboard_service {
 pub const NAME: &'static str = "";

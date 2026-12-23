@@ -5751,6 +5751,9 @@ pub fn send_mouse(
         mask,
         x,
         y,
+        // The mobile page draws the pointer of a relative session by these reports.
+        report_cursor: cfg!(any(target_os = "android", target_os = "ios"))
+            && mask & crate::input::MOUSE_TYPE_MASK == crate::input::MOUSE_TYPE_MOVE_RELATIVE,
         ..Default::default()
     };
     if alt {

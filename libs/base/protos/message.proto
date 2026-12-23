@@ -211,6 +211,9 @@ message MouseEvent {
   sint32 x = 2;
   sint32 y = 3;
   repeated ControlKey modifiers = 4;
+  // Fork extension, set by the controlling side in a relative move: it draws the pointer by the
+  // `CursorPosition.visibility` reports it asks for with this.
+  bool report_cursor = 100;
 }
 
 enum KeyboardMode{
@@ -337,9 +340,19 @@ message CursorData {
   bytes colors = 6;
 }
 
+// Fork extension.
+enum CursorVisibility {
+  CursorVisibilityUnknown = 0;
+  CursorShown = 1;
+  // x and y mean nothing then.
+  CursorHidden = 2;
+}
+
 message CursorPosition {
   sint32 x = 1;
   sint32 y = 2;
+  // Fork extension, set only in the reports `MouseEvent.report_cursor` asks for.
+  CursorVisibility visibility = 100;
 }
 
 message Hash {

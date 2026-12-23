@@ -316,5 +316,6 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("quality-needs-direct-tip", "Needs a direct connection; this one goes through the relay."),
         ("quality-needs-new-peer-tip", "Through the relay this needs a newer version on the controlled side."),
         ("option-set-by-org-tip", "Set by your organization; it cannot be changed here."),
+        ("key-capture-service-tip", "To send Alt+Tab, the Windows key and similar keys to the remote computer, turn on \"Keyboard capture\" in the accessibility settings."),
     ].iter().cloned().collect();
 }

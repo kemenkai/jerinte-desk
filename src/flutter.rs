@@ -703,7 +703,11 @@ impl InvokeUiSession for FlutterHandler {
     fn set_cursor_position(&self, cp: CursorPosition) {
         self.push_event(
             "cursor_position",
-            &[("x", &cp.x.to_string()), ("y", &cp.y.to_string())],
+            &[
+                ("x", &cp.x.to_string()),
+                ("y", &cp.y.to_string()),
+                ("visibility", &cp.visibility.value().to_string()),
+            ],
             &[],
         );
     }

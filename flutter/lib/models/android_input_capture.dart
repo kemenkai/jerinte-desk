@@ -74,6 +74,10 @@ class AndroidInputCapture {
     await _channel.invokeMethod<bool>('set_enabled', false);
   }
 
+  /// Whether Alt+Tab and the like reach the session: the user turned the key service on.
+  static Future<bool> keyServiceEnabled() async =>
+      await _channel.invokeMethod<bool>('key_service_enabled') ?? false;
+
   static Future<void> _onCall(MethodCall call) async {
     final mouse = _active?._mouse;
     if (mouse == null) return;

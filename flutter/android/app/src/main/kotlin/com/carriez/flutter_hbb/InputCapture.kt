@@ -2,6 +2,7 @@ package com.carriez.flutter_hbb
 
 import android.accessibilityservice.AccessibilityService
 import android.app.Activity
+import android.content.Intent
 import android.os.Build
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -31,6 +32,7 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
         channel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "set_enabled" -> result.success(setEnabled(call.arguments == true))
+                "key_service_enabled" -> result.success(KeyCaptureService.connected)
                 else -> result.notImplemented()
             }
         }
@@ -188,4 +190,20 @@ class KeyCaptureService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent) {}
 
     override fun onInterrupt() {}
+
+    override fun onServiceConnected() {
+        connected = true
+    }
+
+    override fun onUnbind(intent: Intent?): Boolean {
+        connected = false
+        return super.onUnbind(intent)
+    }
+
+    companion object {
+        /** Whether the user has the service turned on. */
+        @Volatile
+        var connected = false
+            private set
+    }
 }
