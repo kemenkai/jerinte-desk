@@ -229,6 +229,21 @@ jobs:
         with:
           version: ${{ env.LLVM_VERSION }}
 
+      - name: Provide unzip for the flutter action
+        # Git for Windows 2.56.1.2 dropped unzip, which this version of the action calls as
+        # `unzip -q -o <archive> -d <dir>`; without it the step still passes, with no flutter installed.
+        # Newer versions of the action install to another directory than the one used below.
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/unzip-shim"
+          cat > "$RUNNER_TEMP/unzip-shim/unzip" <<'EOF'
+          #!/bin/bash
+          [[ $# == 5 && "$1 $2 $4" == "-q -o -d" ]] || { echo "unzip shim: unexpected arguments: $*" >&2; exit 2; }
+          exec 7z x -y -bso0 -bsp0 "-o$5" "$3"
+          EOF
+          chmod +x "$RUNNER_TEMP/unzip-shim/unzip"
+          echo "$RUNNER_TEMP/unzip-shim" >> "$GITHUB_PATH"
+
       - name: Install flutter
         id: flutter
         # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
