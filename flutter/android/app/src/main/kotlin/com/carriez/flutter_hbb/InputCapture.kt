@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.content.Intent
 import android.os.Build
+import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -152,12 +153,23 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
         val keys = heldKeys.values.toList()
         heldKeys.clear()
         for (down in keys) {
-            activity.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+            // The down of a modifier says that it is held. Flutter would take that from its up as
+            // well and press it again. Without the locks it would toggle them.
+            val locks = down.metaState and LOCKS
+            activity.dispatchKeyEvent(
+                KeyEvent(
+                    down.downTime, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, down.keyCode, 0,
+                    locks, down.deviceId, down.scanCode, down.flags, down.source
+                )
+            )
         }
     }
 
     companion object {
         private const val CHANNEL = "jerinte/input_capture"
+
+        private const val LOCKS =
+            KeyEvent.META_CAPS_LOCK_ON or KeyEvent.META_NUM_LOCK_ON or KeyEvent.META_SCROLL_LOCK_ON
 
         /** Keys that stay with this device: the user must always be able to leave. */
         private val LOCAL_KEYS = setOf(

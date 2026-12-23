@@ -76,8 +76,11 @@
                 android:resource="@xml/key_capture_service_config" />
         </service>
 
+        <!-- With the Back callback, Android 16 no longer sends the activity Back as a key, and a side
+             button of a captured mouse could not be told from it; see InputCapture.kt. -->
         <activity
             android:name=".MainActivity"
+            android:enableOnBackInvokedCallback="false"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode|navigation"
             android:exported="true"
             android:hardwareAccelerated="true"
