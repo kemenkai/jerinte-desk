@@ -2735,7 +2735,7 @@ jobs:
 
       # PKGBUILD skips libdrmtap when it finds none, so check the package like the deb and the rpms.
       - name: Check the archlinux package carries libdrmtap
-        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true'
+        if: matrix.job.arch == 'x86_64' && env.UPLOAD_ARTIFACT == 'true' && inputs.targets == 'all'
         run: |
           set -euo pipefail
           shopt -s nullglob

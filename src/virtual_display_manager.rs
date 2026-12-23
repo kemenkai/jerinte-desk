@@ -451,7 +451,7 @@ pub mod amyuni_idd {
     /// Installs the driver for the backend if it is not there.
     pub(crate) fn ensure_driver() -> ResultType<()> {
         let mut is_async = false;
-        check_install_driver(&mut is_async)
+        check_install_driver(&mut is_async).map(|_| ())
     }
 
     /// Plugs a monitor in or out for the backend. Unlike `plug_monitor_` it leaves
