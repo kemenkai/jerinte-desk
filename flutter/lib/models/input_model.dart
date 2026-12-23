@@ -1610,13 +1610,21 @@ class InputModel {
     _relativeMouse.setRelativeMouseMode(false);
   }
 
-  void disposeRelativeMouseMode() {
-    _relativeMouse.dispose();
+  /// With [reused] the next session gets this model too, so the mode is only left: neither the
+  /// observer nor [_relativeMouse] could be set up again.
+  void disposeRelativeMouseMode({required bool reused}) {
+    if (reused) {
+      _relativeMouse.setRelativeMouseMode(false);
+    } else {
+      _relativeMouse.dispose();
+    }
     _androidCapture?.disable();
     onRelativeMouseModeDisabled = null;
     // Cancel the relative mouse mode observer and clean up global state.
-    _relativeMouseModeDisposer?.dispose();
-    _relativeMouseModeDisposer = null;
+    if (!reused) {
+      _relativeMouseModeDisposer?.dispose();
+      _relativeMouseModeDisposer = null;
+    }
     final peerId = id;
     if (peerId.isNotEmpty) {
       stateGlobal.relativeMouseModeState.remove(peerId);
