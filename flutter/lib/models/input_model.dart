@@ -20,6 +20,7 @@ import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
+import 'android_input_capture.dart';
 import 'relative_mouse_model.dart';
 import '../common.dart';
 import '../consts.dart';
@@ -479,6 +480,9 @@ class InputModel {
   VoidCallback? onRelativeMouseModeDisabled;
   // Disposer for the relativeMouseMode observer (to prevent memory leaks).
   Worker? _relativeMouseModeDisposer;
+  // The mouse attached to an Android device, taken over in relative mouse mode.
+  late final AndroidInputCapture? _androidCapture =
+      isAndroid ? AndroidInputCapture(_capturedMouse()) : null;
 
   bool _queryOtherWindowCoords = false;
   Rect? _windowRect;
@@ -527,7 +531,31 @@ class InputModel {
       if (peerId.isNotEmpty) {
         stateGlobal.relativeMouseModeState[peerId] = value;
       }
+      value ? _androidCapture?.enable() : _androidCapture?.disable();
     });
+    if (isAndroid) {
+      _relativeMouse.onExitShortcut = exitRelativeMouseModeWithKeyRelease;
+    }
+  }
+
+  CapturedMouse _capturedMouse() {
+    const buttons = {
+      1: MouseButtons.left,
+      2: MouseButtons.right,
+      4: MouseButtons.wheel,
+      8: MouseButtons.back,
+      16: MouseButtons.forward,
+    };
+    return CapturedMouse(
+      move: sendMobileRelativeMouseMove,
+      button: (b, down) => sendMouse(down ? 'down' : 'up', buttons[b]!),
+      wheel: (x, y) {
+        if (!keyboardPerm || isViewCamera) return;
+        bind.sessionSendMouse(
+            sessionId: sessionId,
+            msg: json.encode(modify({'type': 'wheel', 'x': '$x', 'y': '$y'})));
+      },
+    );
   }
 
   // https://github.com/flutter/flutter/issues/157241
@@ -1584,6 +1612,7 @@ class InputModel {
 
   void disposeRelativeMouseMode() {
     _relativeMouse.dispose();
+    _androidCapture?.disable();
     onRelativeMouseModeDisabled = null;
     // Cancel the relative mouse mode observer and clean up global state.
     _relativeMouseModeDisposer?.dispose();

@@ -1,0 +1,191 @@
+package com.carriez.flutter_hbb
+
+import android.accessibilityservice.AccessibilityService
+import android.app.Activity
+import android.os.Build
+import android.view.InputDevice
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.View
+import android.view.accessibility.AccessibilityEvent
+import androidx.annotation.RequiresApi
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodChannel
+
+/**
+ * Takes over a mouse and keyboard attached to this device while a remote session asks for it.
+ *
+ * The mouse goes through Android's pointer capture: the local pointer disappears and the mouse
+ * reports how far it moved, with no screen edge to stop at. Keys the system would act on itself
+ * (Alt+Tab, the Meta key) reach the session through [KeyCaptureService], if the user enabled it.
+ */
+class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
+    private val channel = MethodChannel(messenger, CHANNEL)
+    private var wanted = false
+
+    /** Keys whose down came through [KeyCaptureService]; their up must come the same way. */
+    private val heldKeys = LinkedHashMap<Int, KeyEvent>()
+
+    init {
+        channel.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "set_enabled" -> result.success(setEnabled(call.arguments == true))
+                else -> result.notImplemented()
+            }
+        }
+        current = this
+    }
+
+    fun dispose() {
+        setEnabled(false)
+        channel.setMethodCallHandler(null)
+        if (current === this) current = null
+    }
+
+    /** False when this Android version has no pointer capture. */
+    private fun setEnabled(on: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        wanted = on
+        if (on) {
+            capture()
+        } else {
+            releaseHeldKeys()
+            flutterView()?.let {
+                it.setOnCapturedPointerListener(null)
+                it.releasePointerCapture()
+            }
+        }
+        return true
+    }
+
+    /** Android drops the capture with the window's focus, so it is asked for again on return. */
+    fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!wanted || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (hasFocus) {
+            capture()
+        } else {
+            releaseHeldKeys()
+            // Whatever is released while another window has the focus is never reported here.
+            channel.invokeMethod("on_lost", null)
+        }
+    }
+
+    /**
+     * Android also reports a mouse's side buttons as Back and Forward keys. While captured, the
+     * button itself is sent, and the key would leave the session.
+     */
+    fun isMouseButtonKey(event: KeyEvent): Boolean =
+        wanted &&
+            (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD) &&
+            (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
+                event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun capture() {
+        val view = flutterView() ?: return
+        view.setOnCapturedPointerListener { _, event -> onCapturedPointer(event) }
+        // Captured events go to the focused view only.
+        view.requestFocus()
+        view.requestPointerCapture()
+    }
+
+    private fun flutterView(): View? = activity.findViewById(FlutterActivity.FLUTTER_VIEW_ID)
+
+    private fun onCapturedPointer(event: MotionEvent): Boolean {
+        if (!wanted) return false
+        var dx = 0f
+        var dy = 0f
+        if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
+            // Positions are absolute here. With more fingers down it is a gesture, not a move.
+            if (event.actionMasked == MotionEvent.ACTION_MOVE && event.pointerCount == 1) {
+                for (i in 0 until event.historySize) {
+                    dx += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, i)
+                    dy += event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_Y, i)
+                }
+                dx += event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                dy += event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+            }
+        } else if (event.actionMasked == MotionEvent.ACTION_MOVE) {
+            // A mouse's x and y are the distance moved; samples between two frames are batched.
+            for (i in 0 until event.historySize) {
+                dx += event.getHistoricalX(i)
+                dy += event.getHistoricalY(i)
+            }
+            dx += event.x
+            dy += event.y
+        }
+        val scroll = event.actionMasked == MotionEvent.ACTION_SCROLL
+        channel.invokeMethod(
+            "on_mouse",
+            listOf(
+                dx.toDouble(),
+                dy.toDouble(),
+                event.buttonState,
+                if (scroll) event.getAxisValue(MotionEvent.AXIS_HSCROLL).toDouble() else 0.0,
+                if (scroll) event.getAxisValue(MotionEvent.AXIS_VSCROLL).toDouble() else 0.0
+            )
+        )
+        return true
+    }
+
+    /** True when the key was taken from the system and given to the session. */
+    private fun onSystemKey(event: KeyEvent): Boolean {
+        val held = heldKeys.containsKey(event.keyCode)
+        if (event.action == KeyEvent.ACTION_UP) {
+            // The up of a key pressed before the capture belongs to whoever got its down.
+            if (!held) return false
+            heldKeys.remove(event.keyCode)
+        } else {
+            if (!wanted || !activity.hasWindowFocus() || event.keyCode in LOCAL_KEYS) return false
+            // A repeat of a key pressed before the capture stays with that press.
+            if (!held && event.repeatCount > 0) return false
+            heldKeys[event.keyCode] = KeyEvent(event)
+        }
+        activity.dispatchKeyEvent(KeyEvent(event))
+        return true
+    }
+
+    private fun releaseHeldKeys() {
+        val keys = heldKeys.values.toList()
+        heldKeys.clear()
+        for (down in keys) {
+            activity.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+        }
+    }
+
+    companion object {
+        private const val CHANNEL = "jerinte/input_capture"
+
+        /** Keys that stay with this device: the user must always be able to leave. */
+        private val LOCAL_KEYS = setOf(
+            KeyEvent.KEYCODE_HOME,
+            KeyEvent.KEYCODE_BACK,
+            KeyEvent.KEYCODE_POWER,
+            KeyEvent.KEYCODE_SLEEP,
+            KeyEvent.KEYCODE_WAKEUP,
+            KeyEvent.KEYCODE_VOLUME_UP,
+            KeyEvent.KEYCODE_VOLUME_DOWN,
+            KeyEvent.KEYCODE_VOLUME_MUTE,
+            KeyEvent.KEYCODE_BRIGHTNESS_UP,
+            KeyEvent.KEYCODE_BRIGHTNESS_DOWN
+        )
+
+        private var current: InputCapture? = null
+
+        fun onSystemKey(event: KeyEvent): Boolean = current?.onSystemKey(event) ?: false
+    }
+}
+
+/**
+ * Sees hardware keys before the system does. Separate from [InputService] on purpose: that one
+ * lets other devices control this one, which taking over a local keyboard must not require.
+ * It reads no window content and passes on every key unless a session has captured the input.
+ */
+class KeyCaptureService : AccessibilityService() {
+    override fun onKeyEvent(event: KeyEvent): Boolean = InputCapture.onSystemKey(event)
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent) {}
+
+    override fun onInterrupt() {}
+}

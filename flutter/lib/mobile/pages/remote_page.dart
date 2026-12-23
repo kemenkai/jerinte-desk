@@ -675,6 +675,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                 onPressed: () => setState(
                                     () => _showGestureHelp = !_showGestureHelp),
                               ),
+                              if (isAndroid &&
+                                  inputModel.isRelativeMouseModeSupported)
+                                Obx(() => IconButton(
+                                      color: inputModel.relativeMouseMode.value
+                                          ? Colors.amber
+                                          : Colors.white,
+                                      icon: const Icon(Icons.sports_esports),
+                                      tooltip: translate('Relative mouse mode'),
+                                      onPressed: _toggleInputCapture,
+                                    )),
                             ]) +
                   (isWeb
                       ? []
@@ -717,6 +727,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         ],
       ),
     );
+  }
+
+  /// The attached mouse and keyboard work on the remote machine only, for games; Ctrl+Alt or the
+  /// same button gives them back.
+  void _toggleInputCapture() {
+    inputModel.toggleRelativeMouseMode();
+    if (!inputModel.relativeMouseMode.value) return;
+    setState(() => _showBar = false);
+    showToast(translate('rel-mouse-exit-{Ctrl+Alt}-tip'));
   }
 
   bool get showCursorPaint =>
@@ -769,9 +788,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ).workaroundFreezeLinuxMint(),
             ),
           ];
-          if (showCursorPaint) {
-            paints.add(CursorPaint(widget.id));
-          }
+          paints.add(Obx(() {
+            // Read first: an Obx that reads nothing observable throws.
+            final relative = inputModel.relativeMouseMode.value;
+            return !relative && showCursorPaint
+                ? CursorPaint(widget.id)
+                : const Offstage();
+          }));
           if (gFFI.ffiModel.touchMode) {
             paints.add(FloatingMouse(
               ffi: gFFI,

@@ -187,6 +187,10 @@ class RelativeMouseModel {
   // Callback to cancel external throttle timer when relative mouse mode is disabled.
   VoidCallback? onDisabled;
 
+  // Android: leaves the mode in place of `setRelativeMouseMode(false)`. The first key of the
+  // shortcut has been sent to the peer there and has to be released.
+  VoidCallback? onExitShortcut;
+
   bool get isSupported {
     // On Linux/Wayland, cursor warping is not supported, hide the option entirely.
     if (isDesktop && isLinux && bind.mainCurrentIsWayland()) {
@@ -236,7 +240,9 @@ class RelativeMouseModel {
     required bool altPressed,
     required bool commandPressed,
   }) {
-    if (!isDesktop || !keyboardPerm() || isViewCamera()) return false;
+    if (!(isDesktop || isAndroid) || !keyboardPerm() || isViewCamera()) {
+      return false;
+    }
 
     // Only handle exit shortcuts when relative mouse mode is active
     if (!enabled.value) return false;
@@ -270,7 +276,8 @@ class RelativeMouseModel {
     // When Ctrl is pressed and Alt is already down, or vice versa
     if ((isCtrlKey && altPressed) || (isAltKey && ctrlPressed)) {
       _exitShortcutKeyDown = true;
-      setRelativeMouseMode(false);
+      final exit = onExitShortcut;
+      exit != null ? exit() : setRelativeMouseMode(false);
       return true;
     }
 
