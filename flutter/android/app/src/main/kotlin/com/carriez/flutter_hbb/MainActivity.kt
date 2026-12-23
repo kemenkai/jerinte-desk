@@ -121,6 +121,10 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (inputCapture?.isMouseButtonKey(event) == true) return true
+        if (event.action == KeyEvent.ACTION_UP && event.isCanceled) {
+            // Android lets go of the held keys this way when another window gets the focus.
+            return super.dispatchKeyEvent(InputCapture.upWithoutModifiers(event, event.eventTime))
+        }
         if (event.action == KeyEvent.ACTION_DOWN &&
             KeyEvent.isModifierKey(event.keyCode) && currentFocus == null) {
             // Android can drop modifier-first input when the native view has no focus.
