@@ -93,6 +93,8 @@ class MainActivity : FlutterActivity() {
             channelTag
         )
         initFlutterChannel(flutterMethodChannel!!)
+        // Left over from a UI that Android destroyed: the new one knows of no session.
+        SessionService.stop(this)
         inputCapture = InputCapture(this, flutterEngine.dartExecutor.binaryMessenger)
         thread {
             try {
@@ -292,6 +294,7 @@ class MainActivity : FlutterActivity() {
         // which must not tear down a live session.
         if (isFinishing) {
             FFI.closeAllSessions()
+            SessionService.stop(this)
         }
         mainService?.let {
             unbindService(serviceConnection)
@@ -418,6 +421,14 @@ class MainActivity : FlutterActivity() {
                     }
                     result.success(true)
 
+                }
+                "keep_sessions_alive" -> {
+                    if (call.arguments as Boolean) {
+                        result.success(SessionService.start(this))
+                    } else {
+                        SessionService.stop(this)
+                        result.success(true)
+                    }
                 }
                 "try_sync_clipboard" -> {
                     rdClipboardManager?.syncClipboard(true)

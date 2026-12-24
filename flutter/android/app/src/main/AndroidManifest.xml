@@ -117,6 +117,16 @@
                 android:value="@string/foreground_service_special_use_subtype" />
         </service>
 
+        <!-- Keeps a session to another device connected in the background; see SessionService.kt. -->
+        <service
+            android:name=".SessionService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="@string/session_service_special_use_subtype" />
+        </service>
+
         <service
             android:name=".FloatingWindowService"
             android:enabled="true" />

@@ -4,4 +4,7 @@
     <string name="foreground_service_special_use_subtype">Keeps the RustDesk remote desktop host available for authorized unattended connections and foreground notifications without starting screen capture before user approval.</string>
     <string name="key_capture_service_label">Keyboard capture</string>
     <string name="key_capture_service_description">While you control a remote computer with keyboard and mouse capture on, sends it the keys Android would act on itself, such as Alt+Tab and the Windows key. Does not read the screen and does not let other devices control this one.</string>
+    <string name="session_service_channel">Remote session</string>
+    <string name="session_service_text">Remote session in progress. Tap to go back to it.</string>
+    <string name="session_service_special_use_subtype">Keeps a remote control session that the user started connected while the user looks at another app.</string>
 </resources>

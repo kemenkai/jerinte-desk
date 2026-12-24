@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/chat_model.dart';
 import 'package:flutter_hbb/models/cm_file_model.dart';
 import 'package:flutter_hbb/models/file_model.dart';
 import 'package:flutter_hbb/models/group_model.dart';
+import 'package:flutter_hbb/models/outgoing_sessions.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 import 'package:flutter_hbb/models/peer_tab_model.dart';
 import 'package:flutter_hbb/models/printer_model.dart';
@@ -4224,6 +4225,10 @@ class FFI {
   var connType = ConnType.defaultConn;
   var closed = false;
 
+  // Fork: keeps Android from cutting the sessions off in the background.
+  static final _outgoing = OutgoingSessions(
+      (on) => platformFFI.invokeMethod('keep_sessions_alive', on));
+
   /// dialogManager use late to ensure init after main page binding [globalKey]
   late final dialogManager = OverlayDialogManager();
 
@@ -4319,6 +4324,7 @@ class FFI {
     String loginMethod = '',
   }) {
     closed = false;
+    if (isAndroid) _outgoing.started(this);
     if (isMobile) mobileReset();
     assert(
         (!(isPortForward && isViewCamera)) &&
@@ -4570,6 +4576,7 @@ class FFI {
   /// Close the remote session.
   Future<void> close({bool closeSession = true}) async {
     closed = true;
+    if (isAndroid) _outgoing.ended(this);
     if (isWeb) {
       platformFFI.clearVideoFrameCallback();
     }

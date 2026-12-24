@@ -2,4 +2,6 @@
     <string name="accessibility_service_description">建立屏幕共享后，允许其他设备通过模拟触摸控制本机</string>
     <string name="key_capture_service_label">键盘接管</string>
     <string name="key_capture_service_description">远程控制电脑并开启键鼠接管时，把 Alt+Tab、Win 等原本由安卓处理的按键发给对方电脑。不读取屏幕内容，也不会让其他设备控制本机。</string>
+    <string name="session_service_channel">远程会话</string>
+    <string name="session_service_text">正在远程控制，点按返回</string>
 </resources>
