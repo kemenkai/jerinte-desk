@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/models/android_input_capture.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -70,17 +72,97 @@ void main() {
         messenger.handlePlatformMessage(channel.name,
             channel.codec.encodeMethodCall(MethodCall(method, args)), (_) {});
 
+    test('optional shortcut service check does not block ordinary keys',
+        () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'key_service_enabled') {
+          throw PlatformException(code: 'unavailable');
+        }
+        return true;
+      });
+      expect(await AndroidInputCapture.keyServiceEnabled(), isFalse);
+      final capture = AndroidInputCapture(mouse());
+      expect(await capture.enable(), isTrue);
+      await capture.disable();
+    });
+
+    test('only Android confirms capture, including after a focus change',
+        () async {
+      final capture = AndroidInputCapture(mouse(),
+          onCaptured: (value) => log.add('captured $value'));
+      await capture.enable();
+      expect(log, isEmpty);
+      await fromAndroid('on_captured', true);
+      await fromAndroid('on_mouse', [0.0, 0.0, 1, 0.0, 0.0]);
+      await fromAndroid('on_captured', false);
+      await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
+      await fromAndroid('on_captured', true);
+      await capture.disable();
+      await fromAndroid('on_captured', true);
+      expect(log, [
+        'captured true',
+        'down 1',
+        'up 1',
+        'captured false',
+        'captured true',
+        'captured false',
+      ]);
+    });
+
+    test('active capture failure releases the mouse and ends forwarding',
+        () async {
+      final capture =
+          AndroidInputCapture(mouse(), onFailed: () => log.add('failed'));
+      await capture.enable();
+      await fromAndroid('on_captured', true);
+      await fromAndroid('on_mouse', [0.0, 0.0, 1, 0.0, 0.0]);
+      await fromAndroid('on_capture_failed');
+      await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
+      expect(log, ['down 1', 'up 1', 'failed']);
+      await capture.disable();
+    });
+
+    test('a rejected request reports failure without forwarding input',
+        () async {
+      messenger.setMockMethodCallHandler(channel, (call) async => false);
+      final capture =
+          AndroidInputCapture(mouse(), onFailed: () => log.add('failed'));
+      expect(await capture.enable(), isFalse);
+      await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
+      expect(log, ['failed']);
+    });
+
+    test('late rejection cannot cancel a new request on a reused session',
+        () async {
+      final first = Completer<bool>();
+      final capture =
+          AndroidInputCapture(mouse(), onFailed: () => log.add('failed'));
+      messenger.setMockMethodCallHandler(channel, (call) => first.future);
+      final pending = capture.enable();
+      messenger.setMockMethodCallHandler(channel, (call) async => true);
+      await capture.disable();
+      await capture.enable();
+      first.complete(false);
+      await pending;
+      await fromAndroid('on_captured', true);
+      await fromAndroid('on_mouse', [1.0, 0.0, 0, 0.0, 0.0]);
+      expect(log, ['move 1.0 0.0']);
+      await capture.disable();
+    });
+
     test('events reach the session that holds the capture, until it ends',
         () async {
       final a = AndroidInputCapture(mouse('a '));
       final b = AndroidInputCapture(mouse('b '));
       await a.enable();
+      await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
       await b.enable();
+      await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [2.0, 0.0, 2, 0.0, 0.0]);
       // The session that lost the capture must not end the other's.
       await a.disable();
-      await fromAndroid('on_lost');
+      await fromAndroid('on_captured', false);
       await b.disable();
       await fromAndroid('on_mouse', [3.0, 0.0, 1, 0.0, 0.0]);
       expect(log, [

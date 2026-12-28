@@ -4,6 +4,8 @@ import android.accessibilityservice.AccessibilityService
 import android.app.Activity
 import android.content.Intent
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -25,6 +27,9 @@ import io.flutter.plugin.common.MethodChannel
 class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, CHANNEL)
     private var wanted = false
+    private var captured = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val captureTimeout = Runnable { checkCapture() }
 
     /** Keys whose down came through [KeyCaptureService]; their up must come the same way. */
     private val heldKeys = LinkedHashMap<Int, KeyEvent>()
@@ -46,32 +51,67 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
         if (current === this) current = null
     }
 
-    /** False when this Android version has no pointer capture. */
+    /** The request is accepted here. Android confirms capture separately. */
     private fun setEnabled(on: Boolean): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
-        wanted = on
-        if (on) {
-            capture()
-        } else {
-            releaseHeldKeys()
-            flutterView()?.let {
-                it.setOnCapturedPointerListener(null)
-                it.releasePointerCapture()
-            }
+        handler.removeCallbacks(captureTimeout)
+        val view = flutterView()
+        if (on && view != null) {
+            wanted = true
+            if (activity.hasWindowFocus()) capture(view)
+            return true
         }
-        return true
+        wanted = false
+        captured = false
+        releaseHeldKeys()
+        view?.setOnCapturedPointerListener(null)
+        view?.releasePointerCapture()
+        return !on
+    }
+
+    private fun failCapture() {
+        setEnabled(false)
+        channel.invokeMethod("on_capture_failed", null)
+    }
+
+    private fun checkCapture() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O ||
+            !wanted || captured || !activity.hasWindowFocus()) return
+        // A quick off/on can leave the same window captured without a fresh callback.
+        if (flutterView()?.hasPointerCapture() == true) {
+            onPointerCaptureChanged(true)
+        } else {
+            failCapture()
+        }
     }
 
     /** Android drops the capture with the window's focus, so it is asked for again on return. */
     fun onWindowFocusChanged(hasFocus: Boolean) {
         if (!wanted || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (hasFocus) {
-            capture()
+            if (!setEnabled(true)) failCapture()
         } else {
+            handler.removeCallbacks(captureTimeout)
+            captured = false
             releaseHeldKeys()
-            // Whatever is released while another window has the focus is never reported here.
-            channel.invokeMethod("on_lost", null)
+            channel.invokeMethod("on_captured", false)
         }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    fun onPointerCaptureChanged(hasCapture: Boolean) {
+        if (!wanted || !activity.hasWindowFocus()) {
+            if (hasCapture) flutterView()?.releasePointerCapture()
+            return
+        }
+        handler.removeCallbacks(captureTimeout)
+        captured = hasCapture
+        if (!hasCapture) {
+            releaseHeldKeys()
+            // Android can report capture loss before window focus loss, or before a new grant.
+            handler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
+        }
+        channel.invokeMethod("on_captured", hasCapture)
     }
 
     /**
@@ -79,24 +119,30 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
      * button itself is sent, and the key would leave the session.
      */
     fun isMouseButtonKey(event: KeyEvent): Boolean =
-        wanted &&
+        captured &&
             (event.keyCode == KeyEvent.KEYCODE_BACK || event.keyCode == KeyEvent.KEYCODE_FORWARD) &&
             (event.isFromSource(InputDevice.SOURCE_MOUSE) ||
                 event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE))
 
     @RequiresApi(Build.VERSION_CODES.O)
-    private fun capture() {
-        val view = flutterView() ?: return
+    private fun capture(view: View) {
         view.setOnCapturedPointerListener { _, event -> onCapturedPointer(event) }
         // Captured events go to the focused view only.
         view.requestFocus()
-        view.requestPointerCapture()
+        if (captured) {
+            // Dart may have switched sessions while keeping capture on this window.
+            channel.invokeMethod("on_captured", true)
+        } else {
+            view.requestPointerCapture()
+            // Unfocused or ineligible displays can silently ignore the request.
+            handler.postDelayed(captureTimeout, CAPTURE_TIMEOUT_MS)
+        }
     }
 
     private fun flutterView(): View? = activity.findViewById(FlutterActivity.FLUTTER_VIEW_ID)
 
     private fun onCapturedPointer(event: MotionEvent): Boolean {
-        if (!wanted) return false
+        if (!captured) return false
         var dx = 0f
         var dy = 0f
         if (event.isFromSource(InputDevice.SOURCE_TOUCHPAD)) {
@@ -140,7 +186,7 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
             if (!held) return false
             heldKeys.remove(event.keyCode)
         } else {
-            if (!wanted || !activity.hasWindowFocus() || event.keyCode in LOCAL_KEYS) return false
+            if (!captured || !activity.hasWindowFocus() || event.keyCode in LOCAL_KEYS) return false
             // A repeat of a key pressed before the capture stays with that press.
             if (!held && event.repeatCount > 0) return false
             heldKeys[event.keyCode] = KeyEvent(event)
@@ -159,6 +205,7 @@ class InputCapture(private val activity: Activity, messenger: BinaryMessenger) {
 
     companion object {
         private const val CHANNEL = "jerinte/input_capture"
+        private const val CAPTURE_TIMEOUT_MS = 1000L
 
         private const val LOCKS =
             KeyEvent.META_CAPS_LOCK_ON or KeyEvent.META_NUM_LOCK_ON or KeyEvent.META_SCROLL_LOCK_ON

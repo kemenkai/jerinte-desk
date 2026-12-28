@@ -121,6 +121,11 @@ class MainActivity : FlutterActivity() {
         inputCapture?.onWindowFocusChanged(hasFocus)
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
+    override fun onPointerCaptureChanged(hasCapture: Boolean) {
+        inputCapture?.onPointerCaptureChanged(hasCapture)
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (inputCapture?.isMouseButtonKey(event) == true) return true
         if (event.action == KeyEvent.ACTION_UP && event.isCanceled) {

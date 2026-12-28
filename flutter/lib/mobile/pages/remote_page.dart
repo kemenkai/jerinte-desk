@@ -96,6 +96,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Orientation? _currentOrientation;
   final _uniqueKey = UniqueKey();
   Timer? _iosKeyboardWorkaroundTimer;
+  bool _enablingInputCapture = false;
 
   final _blockableOverlayState = BlockableOverlayState();
 
@@ -189,6 +190,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Future<void> dispose() async {
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
+    _timer?.cancel();
+    if (isAndroid && inputModel.relativeMouseMode.value) {
+      inputModel.exitRelativeMouseModeWithKeyRelease();
+    }
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
     // after several awaits (canvas save, image update, the `enable_soft_keyboard`
     // platform call), so if the app is backgrounded while this page is disposing,
@@ -210,7 +215,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
     await gFFI.close();
-    _timer?.cancel();
     _iosKeyboardWorkaroundTimer?.cancel();
     gFFI.dialogManager.dismissAll();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
@@ -315,7 +319,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           });
         });
       }
-    } else {
+    } else if (!isAndroid || !inputModel.relativeMouseMode.value || _showEdit) {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
@@ -691,7 +695,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               if (isAndroid &&
                                   inputModel.isRelativeMouseModeSupported)
                                 Obx(() => IconButton(
-                                      color: inputModel.relativeMouseMode.value
+                                      color: inputModel.androidInputCaptured.value
                                           ? Colors.amber
                                           : Colors.white,
                                       icon: const Icon(Icons.sports_esports),
@@ -742,36 +746,67 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     );
   }
 
-  /// The attached mouse and keyboard work on the remote machine only, for games; Ctrl+Alt or the
-  /// same button gives them back.
-  void _toggleInputCapture() {
-    inputModel.toggleRelativeMouseMode();
-    if (!inputModel.relativeMouseMode.value) return;
-    setState(() => _showBar = false);
-    showToast(translate('rel-mouse-exit-{Ctrl+Alt}-tip'));
-    _offerKeyCaptureService();
+  /// Ctrl+Alt or the same button releases the attached mouse and keyboard.
+  Future<void> _toggleInputCapture() async {
+    if (inputModel.relativeMouseMode.value) {
+      inputModel.exitRelativeMouseModeWithKeyRelease();
+      return;
+    }
+    if (_enablingInputCapture) return;
+    _enablingInputCapture = true;
+    final captureSessionId = sessionId;
+    try {
+      final openSettings = await _offerKeyCaptureService();
+      if (openSettings == null ||
+          !mounted ||
+          captureSessionId != sessionId ||
+          ModalRoute.of(context)?.isCurrent == false ||
+          !gFFI.ffiModel.pi.isSet.value ||
+          gFFI.ffiModel.viewOnly ||
+          gFFI.chatModel.inputNode.hasFocus ||
+          !inputModel.setRelativeMouseMode(true)) {
+        return;
+      }
+      _timer?.cancel();
+      setState(() {
+        _showBar = false;
+        _showEdit = false;
+      });
+      gFFI.invokeMethod('enable_soft_keyboard', false);
+      _mobileFocusNode.unfocus();
+      _physicalFocusNode.requestFocus();
+      if (openSettings) {
+        // Android releases the pointer while Settings has focus. The native
+        // handler requests it again when this window regains focus.
+        AndroidPermissionManager.startAction(kActionAccessibilitySettings);
+      }
+    } finally {
+      _enablingInputCapture = false;
+    }
   }
 
-  /// Once: the capture works without the service, only the system's own keys stay here.
-  Future<void> _offerKeyCaptureService() async {
+  /// Offer system shortcut forwarding before the local pointer is captured.
+  /// A dismissed dialog cancels the request. Continue enables ordinary keys.
+  Future<bool?> _offerKeyCaptureService() async {
     const asked = 'key-capture-service-asked';
-    if (bind.mainGetLocalOption(key: asked) == 'Y') return;
-    if (await AndroidInputCapture.keyServiceEnabled() || !mounted) return;
-    await bind.mainSetLocalOption(key: asked, value: 'Y');
-    // The dialog needs a pointer; the button takes the mouse over again.
-    inputModel.setRelativeMouseMode(false);
-    gFFI.dialogManager.show((setState, close, context) {
-      return CustomAlertDialog(
+    if (bind.mainGetLocalOption(key: asked) == 'Y') return false;
+    if (await AndroidInputCapture.keyServiceEnabled()) return false;
+    if (!mounted || ModalRoute.of(context)?.isCurrent == false) return null;
+    final openSettings = await gFFI.dialogManager.show<bool>(
+      (setState, close, context) => CustomAlertDialog(
         content: Text(translate('key-capture-service-tip')),
         actions: [
-          dialogButton('Cancel', onPressed: close, isOutline: true),
-          dialogButton('Settings', onPressed: () {
-            close();
-            AndroidPermissionManager.startAction(kActionAccessibilitySettings);
-          }),
+          dialogButton('Continue',
+              onPressed: () => close(false), isOutline: true),
+          dialogButton('Settings', onPressed: () => close(true)),
         ],
-      );
-    });
+      ),
+      backDismiss: true,
+    );
+    if (openSettings != null) {
+      await bind.mainSetLocalOption(key: asked, value: 'Y');
+    }
+    return openSettings;
   }
 
   bool get showCursorPaint =>
@@ -800,9 +835,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           return showCursorPaint ? CursorPaint(widget.id) : const Offstage();
         }),
         if (gFFI.ffiModel.touchMode)
-          FloatingMouse(
-            ffi: gFFI,
-          ),
+          Obx(() => inputModel.androidInputCaptured.value
+              ? const Offstage()
+              : FloatingMouse(ffi: gFFI)),
       ]);
 
   Widget getBodyForMobile() {
@@ -845,9 +880,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           // Holding a virtual button while another finger drags needs both pointers in the canvas
           // recognizers (isSpecialHoldDragActive), so these stay inside the gesture region.
           if (!gFFI.ffiModel.touchMode) {
-            paints.add(FloatingMouseWidgets(
-              ffi: gFFI,
-            ));
+            paints.add(Obx(() => inputModel.androidInputCaptured.value
+                ? const Offstage()
+                : FloatingMouseWidgets(ffi: gFFI)));
           }
           return paints;
         }()));

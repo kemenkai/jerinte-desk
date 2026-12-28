@@ -481,8 +481,20 @@ class InputModel {
   // Disposer for the relativeMouseMode observer (to prevent memory leaks).
   Worker? _relativeMouseModeDisposer;
   // The mouse attached to an Android device, taken over in relative mouse mode.
-  late final AndroidInputCapture? _androidCapture =
-      isAndroid ? AndroidInputCapture(_capturedMouse()) : null;
+  final androidInputCaptured = false.obs;
+  late final AndroidInputCapture? _androidCapture = isAndroid
+      ? AndroidInputCapture(
+          _capturedMouse(),
+          onCaptured: (value) {
+            androidInputCaptured.value = value;
+            if (value) showToast(translate('rel-mouse-exit-{Ctrl+Alt}-tip'));
+          },
+          onFailed: () {
+            exitRelativeMouseModeWithKeyRelease();
+            showToast(translate('rel-mouse-not-ready-tip'));
+          },
+        )
+      : null;
 
   bool _queryOtherWindowCoords = false;
   Rect? _windowRect;
