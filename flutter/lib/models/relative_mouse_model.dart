@@ -240,7 +240,9 @@ class RelativeMouseModel {
     required bool altPressed,
     required bool commandPressed,
   }) {
-    if (!(isDesktop || isAndroid) || !keyboardPerm() || isViewCamera()) {
+    if (!(isDesktop || (isAndroid && onExitShortcut != null)) ||
+        !keyboardPerm() ||
+        isViewCamera()) {
       return false;
     }
 
@@ -275,9 +277,15 @@ class RelativeMouseModel {
 
     // When Ctrl is pressed and Alt is already down, or vice versa
     if ((isCtrlKey && altPressed) || (isAltKey && ctrlPressed)) {
-      _exitShortcutKeyDown = true;
       final exit = onExitShortcut;
-      exit != null ? exit() : setRelativeMouseMode(false);
+      if (exit != null) {
+        // Android explicitly releases both modifiers. The joystick can keep
+        // relative mode active, so never latch a key-up for the next capture.
+        exit();
+      } else {
+        _exitShortcutKeyDown = true;
+        setRelativeMouseMode(false);
+      }
       return true;
     }
 

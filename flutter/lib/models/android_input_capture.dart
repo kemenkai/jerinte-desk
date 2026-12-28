@@ -64,6 +64,9 @@ class AndroidInputCapture {
   static const _channel = MethodChannel('jerinte/input_capture');
   static AndroidInputCapture? _active;
 
+  // Keep the user's request while Android temporarily releases the pointer.
+  bool get requested => _active == this;
+
   /// Returns whether Android accepted the request. Only on_captured confirms it.
   Future<bool> enable() async {
     final request = ++_request;
@@ -86,7 +89,13 @@ class AndroidInputCapture {
     if (_active != this) return;
     _active = null;
     _setCaptured(false);
-    await _channel.invokeMethod<bool>('set_enabled', false);
+    try {
+      await _channel.invokeMethod<bool>('set_enabled', false);
+    } on PlatformException catch (error) {
+      debugPrint('Could not release Android pointer capture: $error');
+    } on MissingPluginException catch (error) {
+      debugPrint('Android pointer capture is unavailable: $error');
+    }
   }
 
   /// Whether the user has enabled forwarding of system shortcuts such as Alt+Tab.

@@ -482,6 +482,8 @@ class InputModel {
   Worker? _relativeMouseModeDisposer;
   // The mouse attached to an Android device, taken over in relative mouse mode.
   final androidInputCaptured = false.obs;
+  bool get androidCaptureRequested => _androidCapture?.requested ?? false;
+  bool _restoreJoystick = false;
   late final AndroidInputCapture? _androidCapture = isAndroid
       ? AndroidInputCapture(
           _capturedMouse(),
@@ -490,7 +492,7 @@ class InputModel {
             if (value) showToast(translate('rel-mouse-exit-{Ctrl+Alt}-tip'));
           },
           onFailed: () {
-            exitRelativeMouseModeWithKeyRelease();
+            stopAndroidInputCapture();
             showToast(translate('rel-mouse-not-ready-tip'));
           },
         )
@@ -543,11 +545,37 @@ class InputModel {
       if (peerId.isNotEmpty) {
         stateGlobal.relativeMouseModeState[peerId] = value;
       }
-      value ? _androidCapture?.enable() : _androidCapture?.disable();
+      if (!value && isAndroid) {
+        if (androidCaptureRequested) _releaseRelativeMouseModifiers();
+        _clearAndroidInputCapture();
+      }
     });
-    if (isAndroid) {
-      _relativeMouse.onExitShortcut = exitRelativeMouseModeWithKeyRelease;
-    }
+  }
+
+  // The on-screen joystick also sends relative moves. Only the toolbar
+  // requests Android pointer capture, even if relative mode is already on.
+  bool startAndroidInputCapture() {
+    final capture = _androidCapture;
+    if (capture == null || capture.requested) return false;
+    final joystick = relativeMouseMode.value;
+    if (!_relativeMouse.setRelativeMouseMode(true)) return false;
+    _restoreJoystick = joystick;
+    _relativeMouse.onExitShortcut = stopAndroidInputCapture;
+    capture.enable();
+    return true;
+  }
+
+  void _clearAndroidInputCapture() {
+    _restoreJoystick = false;
+    _relativeMouse.onExitShortcut = null;
+    _androidCapture?.disable();
+  }
+
+  void stopAndroidInputCapture() {
+    final restoreJoystick = _restoreJoystick;
+    _clearAndroidInputCapture();
+    _releaseRelativeMouseModifiers();
+    if (!restoreJoystick) _relativeMouse.setRelativeMouseMode(false);
   }
 
   CapturedMouse _capturedMouse() {
@@ -1587,7 +1615,12 @@ class InputModel {
   /// blocked some key events, leaving the remote in a state where modifiers are stuck.
   void exitRelativeMouseModeWithKeyRelease() {
     if (!_relativeMouse.enabled.value) return;
+    if (isAndroid) _clearAndroidInputCapture();
+    _releaseRelativeMouseModifiers();
+    _relativeMouse.setRelativeMouseMode(false);
+  }
 
+  void _releaseRelativeMouseModifiers() {
     // First, send release events for all modifier keys to the remote.
     // This ensures the remote doesn't have stuck modifier keys after exiting.
     // Use press: false, down: false to send key-up events without modifiers attached.
@@ -1617,9 +1650,6 @@ class InputModel {
 
     // Reset local modifier state
     resetModifiers();
-
-    // Now exit relative mouse mode
-    _relativeMouse.setRelativeMouseMode(false);
   }
 
   /// With [reused] the next session gets this model too, so the mode is only left: neither the

@@ -319,7 +319,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           });
         });
       }
-    } else if (!isAndroid || !inputModel.relativeMouseMode.value || _showEdit) {
+    } else if (!isAndroid || !inputModel.androidCaptureRequested || _showEdit) {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
@@ -748,8 +748,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   /// Ctrl+Alt or the same button releases the attached mouse and keyboard.
   Future<void> _toggleInputCapture() async {
-    if (inputModel.relativeMouseMode.value) {
-      inputModel.exitRelativeMouseModeWithKeyRelease();
+    if (inputModel.androidCaptureRequested) {
+      inputModel.stopAndroidInputCapture();
       return;
     }
     if (_enablingInputCapture) return;
@@ -764,7 +764,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           !gFFI.ffiModel.pi.isSet.value ||
           gFFI.ffiModel.viewOnly ||
           gFFI.chatModel.inputNode.hasFocus ||
-          !inputModel.setRelativeMouseMode(true)) {
+          !inputModel.startAndroidInputCapture()) {
         return;
       }
       _timer?.cancel();

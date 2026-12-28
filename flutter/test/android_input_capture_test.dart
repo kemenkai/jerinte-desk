@@ -90,14 +90,18 @@ void main() {
         () async {
       final capture = AndroidInputCapture(mouse(),
           onCaptured: (value) => log.add('captured $value'));
+      expect(capture.requested, isFalse);
       await capture.enable();
+      expect(capture.requested, isTrue);
       expect(log, isEmpty);
       await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [0.0, 0.0, 1, 0.0, 0.0]);
       await fromAndroid('on_captured', false);
+      expect(capture.requested, isTrue);
       await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
       await fromAndroid('on_captured', true);
       await capture.disable();
+      expect(capture.requested, isFalse);
       await fromAndroid('on_captured', true);
       expect(log, [
         'captured true',
@@ -117,6 +121,7 @@ void main() {
       await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [0.0, 0.0, 1, 0.0, 0.0]);
       await fromAndroid('on_capture_failed');
+      expect(capture.requested, isFalse);
       await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
       expect(log, ['down 1', 'up 1', 'failed']);
       await capture.disable();
@@ -158,6 +163,8 @@ void main() {
       await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [1.0, 0.0, 1, 0.0, 0.0]);
       await b.enable();
+      expect(a.requested, isFalse);
+      expect(b.requested, isTrue);
       await fromAndroid('on_captured', true);
       await fromAndroid('on_mouse', [2.0, 0.0, 2, 0.0, 0.0]);
       // The session that lost the capture must not end the other's.
