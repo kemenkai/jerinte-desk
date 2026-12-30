@@ -265,7 +265,16 @@ pub fn set_local_option(key: String, value: String) {
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
     }
-    LocalConfig::set_option(key.clone(), value);
+    let prev_token = if key == "access_token" {
+        Some(LocalConfig::get_option("access_token"))
+    } else {
+        None
+    };
+    let next_token = prev_token.as_ref().map(|_| value.clone());
+    LocalConfig::set_option(key, value);
+    if let (Some(prev), Some(next)) = (prev_token, next_token) {
+        crate::service_login::on_local_token_updated(&prev, &next);
+    }
 }
 
 /// Resolve relative avatar path (e.g. "/avatar/xxx") to absolute URL
@@ -1451,6 +1460,11 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
+            if !is_cm && crate::common::is_main() {
+                if let Some(msg) = crate::service_login::initial_ipc_message() {
+                    allow_err!(c.send(&msg).await);
+                }
+            }
             // The status report says whether the app reaches its service.
             crate::client_status::set_service_up(true);
             let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));

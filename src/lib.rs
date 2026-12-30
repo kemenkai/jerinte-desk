@@ -30,6 +30,8 @@ mod server_entries;
 // Recorded by the registration loop, which iOS has none of.
 #[cfg_attr(target_os = "ios", allow(dead_code))]
 mod service_status;
+#[cfg_attr(target_os = "ios", allow(dead_code))]
+mod service_login;
 mod client_status;
 /// cbindgen:ignore
 pub mod common;

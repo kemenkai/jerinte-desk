@@ -899,5 +899,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode 入力を有効にする"),
         ("unicode-input-tip", "KeePassXC Auto-Type などのツールが送信する Unicode テキストを取り込みます。入力ソース 1 が必要です。"),
         ("Remote terminal access requires an active desktop session", "ターミナルへのリモートアクセスには、アクティブなデスクトップセッションが必要です"),
+        ("Please log in first", ""),
+        ("Temporarily unable to verify login", ""),
+        ("Connection failed, please login!", ""),
+        ("Token error, please log out and log back in!", ""),
+        ("The login cannot be checked right now, please try again later", ""),
     ].iter().cloned().collect();
 }

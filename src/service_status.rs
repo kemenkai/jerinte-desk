@@ -7,6 +7,7 @@
 //! out as host and port, never with a URL's path, which may be a prefix the servers' proxy keeps
 //! unlisted.
 
+use crate::service_login::LoginRejectReason;
 use hbb_common::{
     config::{Config, ServerEntry, RENDEZVOUS_PORT},
     socket_client::check_port,
@@ -65,6 +66,7 @@ struct Record {
     retry_at: Option<Instant>,
     /// The last error a round ended with, until a registration succeeds.
     failure: Option<Failure>,
+    login_error: Option<LoginRejectReason>,
     /// The round ended after a registration: the wait after it is for a connection that dropped,
     /// not for a server that could not be reached.
     dropped: bool,
@@ -130,6 +132,7 @@ impl Record {
         self.state = Some(State::Registered);
         self.registered_at = Some(now);
         self.failure = None;
+        self.login_error = None;
     }
 
     fn ended(&mut self, error: Option<&str>, now: Instant) {
@@ -204,6 +207,9 @@ impl Record {
                 "ago_s": since(Some(failure.at), now),
                 "target": failure.target.as_ref().map(Target::json),
             });
+        }
+        if let Some(reason) = self.login_error {
+            v["login_error"] = json!(reason.as_str());
         }
         let heartbeat = self
             .heartbeat
@@ -315,6 +321,18 @@ pub fn registered() {
         );
         crate::client_status::event("reg_ok", fields);
     }
+}
+
+pub fn set_login_error(reason: LoginRejectReason) {
+    let mut record = record();
+    if record.several || record.state == Some(State::Stopped) {
+        return;
+    }
+    record.login_error = Some(reason);
+}
+
+pub fn clear_login_error() {
+    record().login_error = None;
 }
 
 /// `Self::start` returned: with an error, a failure; `Ok`, a restart or another entry's turn.
@@ -631,5 +649,40 @@ mod tests {
         assert_eq!(proxy_host_port("1.2.3.4:1080").as_deref(), Some("1.2.3.4:1080"));
         assert_eq!(proxy_host_port("http://p.example.com:8080/").as_deref(), Some("p.example.com:8080"));
         assert_eq!(proxy_host_port(""), None);
+    }
+
+    #[test]
+    fn login_error_appears_in_snapshot_and_clears_on_registered_or_stopped() {
+        let now = Instant::now();
+        let mut r = Record::default();
+        r.round(false);
+        r.connecting(tcp(WAN));
+        r.login_error = Some(LoginRejectReason::NotLoggedIn);
+        r.ended(Some("registration login rejected: not_logged_in"), now);
+        r.waiting(Duration::from_secs(5), now);
+        assert_eq!(
+            r.snapshot(0, "", now).unwrap()["login_error"],
+            "not_logged_in"
+        );
+
+        // Starting another retry round keeps the reason visible until registered or restarted.
+        r.round(false);
+        r.connecting(tcp(WAN));
+        assert_eq!(
+            r.snapshot(0, "", now).unwrap()["login_error"],
+            "not_logged_in"
+        );
+
+        r.registered(now);
+        assert!(r.snapshot(100, "", now).unwrap().get("login_error").is_none());
+
+        r.ended(Some("rejected"), now);
+        r.login_error = Some(LoginRejectReason::InvalidLogin);
+        assert_eq!(
+            r.snapshot(0, "", now).unwrap()["login_error"],
+            "invalid_token"
+        );
+        r.stopped();
+        assert!(r.snapshot(0, "", now).unwrap().get("login_error").is_none());
     }
 }

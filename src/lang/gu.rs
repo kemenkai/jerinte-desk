@@ -899,5 +899,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode ઇનપુટ સક્ષમ કરો"),
         ("unicode-input-tip", "KeePassXC Auto-Type જેવા સાધનો દ્વારા મોકલાયેલ Unicode લખાણ કૅપ્ચર કરો. ઇનપુટ સ્રોત 1 જરૂરી છે."),
         ("Remote terminal access requires an active desktop session", "ટર્મિનલને રિમોટ રીતે ઍક્સેસ કરવા માટે સક્રિય ડેસ્કટોપ સત્ર જરૂરી છે"),
+        ("Please log in first", ""),
+        ("Temporarily unable to verify login", ""),
+        ("Connection failed, please login!", ""),
+        ("Token error, please log out and log back in!", ""),
+        ("The login cannot be checked right now, please try again later", ""),
     ].iter().cloned().collect();
 }

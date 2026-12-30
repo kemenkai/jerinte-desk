@@ -899,5 +899,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Unicode შეყვანის ჩართვა"),
         ("unicode-input-tip", "Unicode ტექსტის მიღება, რომელსაც აგზავნიან ისეთი ხელსაწყოები, როგორიცაა KeePassXC Auto-Type. საჭიროა შეყვანის წყარო 1."),
         ("Remote terminal access requires an active desktop session", "ტერმინალზე დისტანციური წვდომისთვის საჭიროა სამუშაო მაგიდის აქტიური სესია"),
+        ("Please log in first", ""),
+        ("Temporarily unable to verify login", ""),
+        ("Connection failed, please login!", ""),
+        ("Token error, please log out and log back in!", ""),
+        ("The login cannot be checked right now, please try again later", ""),
     ].iter().cloned().collect();
 }

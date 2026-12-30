@@ -9,6 +9,7 @@ import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 
 import '../../common.dart';
+import '../../common/service_status.dart';
 import '../../common/widgets/dialog.dart';
 import '../../consts.dart';
 import '../../models/platform_model.dart';
@@ -520,7 +521,18 @@ class ServerInfo extends StatelessWidget {
     }
 
     Widget ConnectionStateNotification() {
-      if (serverModel.connectStatus == -1) {
+      final loginPrompt = serverModel.loginError == null
+          ? ''
+          : serviceLoginPrompt(
+              {'login_error': serverModel.loginError}, translate);
+      if (loginPrompt.isNotEmpty) {
+        return Row(children: [
+          const Icon(Icons.warning_amber_sharp,
+                  color: colorNegative, size: iconSize)
+              .marginOnly(right: iconMarginRight),
+          Expanded(child: Text(loginPrompt))
+        ]);
+      } else if (serverModel.connectStatus == -1) {
         return Row(children: [
           const Icon(Icons.warning_amber_sharp,
                   color: colorNegative, size: iconSize)

@@ -899,5 +899,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Gaitu Unicode sarrera"),
         ("unicode-input-tip", "Atzeman KeePassXC Auto-Type bezalako tresnek bidalitako Unicode testua. 1. sarrera-iturria behar du."),
         ("Remote terminal access requires an active desktop session", "Terminalera urrunetik sartzeko, mahaigaineko saio aktibo bat behar da"),
+        ("Please log in first", ""),
+        ("Temporarily unable to verify login", ""),
+        ("Connection failed, please login!", ""),
+        ("Token error, please log out and log back in!", ""),
+        ("The login cannot be checked right now, please try again later", ""),
     ].iter().cloned().collect();
 }

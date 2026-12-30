@@ -1110,6 +1110,18 @@ async fn handle(data: Data, stream: &mut Connection) {
                     crate::audio_service::set_voice_call_input_device(Some(value), true);
                 } else if name == "unlock-pin" {
                     Config::set_unlock_pin(&value);
+                } else if name == crate::service_login::IPC_SET_TOKEN {
+                    updated = crate::service_login::has_account()
+                        && crate::service_login::set_token(&value);
+                    if updated {
+                        crate::service_login::login_changed();
+                    }
+                } else if name == crate::service_login::IPC_CLEAR_TOKEN {
+                    updated = crate::service_login::has_account()
+                        && crate::service_login::clear_token(&value);
+                    if updated {
+                        crate::service_login::login_changed();
+                    }
                 } else {
                     return;
                 }

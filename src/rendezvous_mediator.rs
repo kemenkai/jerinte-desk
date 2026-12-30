@@ -322,6 +322,7 @@ pub struct RendezvousMediator {
 
 impl RendezvousMediator {
     pub fn restart() {
+        crate::service_status::clear_login_error();
         SHOULD_EXIT.store(true, Ordering::SeqCst);
         MANUAL_RESTARTED.store(true, Ordering::SeqCst);
         // Ends a wait between rounds too, which is where a restart would otherwise sit.
@@ -650,6 +651,18 @@ impl RendezvousMediator {
                         Config::set_host_key_confirmed(&self.host_prefix, false);
                         #[cfg(target_os = "android")]
                         notify_android_needs_deploy();
+                    }
+                    Ok(register_pk_response::Result::NOT_SUPPORT) => {
+                        if let Some(reason) = crate::service_login::parse_reject_reason(&rpr) {
+                            log::warn!("Registration rejected by server: {:?}", reason);
+                            Config::set_key_confirmed(false);
+                            Config::set_host_key_confirmed(&self.host_prefix, false);
+                            Config::update_latency(&self.host, -1);
+                            crate::service_status::set_login_error(reason);
+                            bail!("registration login rejected: {}", reason.as_str());
+                        } else {
+                            log::error!("unknown RegisterPkResponse");
+                        }
                     }
                     _ => {
                         log::error!("unknown RegisterPkResponse");
@@ -1848,6 +1861,11 @@ impl RendezvousMediator {
             &mut rk,
             crate::sym_punch::plan::registration_capability().await,
         );
+        let encrypted_stream = match &socket {
+            Sink::Framed(_, _) => false,
+            Sink::Stream(stream) => stream_allows_login_token(stream, &self.host),
+        };
+        crate::service_login::mark_register_pk(&mut rk, encrypted_stream);
         msg_out.set_register_pk(rk);
         socket.send(&msg_out).await?;
         SENT_REGISTER_PK.store(true, Ordering::SeqCst);
@@ -2011,6 +2029,18 @@ async fn direct_server(server: ServerPtr) {
 enum Sink<'a> {
     Framed(&'a mut FramedSocket, &'a TargetAddr<'a>),
     Stream(&'a mut Stream),
+}
+
+fn stream_allows_login_token(stream: &Stream, host: &str) -> bool {
+    match stream {
+        Stream::WebSocket(_) => stream.is_secured() || ws_endpoint_allows_login_token(host),
+        _ => stream.is_secured(),
+    }
+}
+
+#[inline]
+fn ws_endpoint_allows_login_token(host: &str) -> bool {
+    hbb_common::websocket::check_ws(host).starts_with("wss://")
 }
 
 impl Sink<'_> {
@@ -2808,5 +2838,25 @@ mod tests {
             "refreshed-relay.example",
             past_again
         ));
+    }
+
+    #[tokio::test]
+    async fn login_token_requires_encrypted_stream_or_wss() {
+        let listener = hbb_common::tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let tcp = hbb_common::tokio::net::TcpStream::connect(addr)
+            .await
+            .unwrap();
+        let mut stream = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(tcp, addr));
+        assert!(!super::stream_allows_login_token(&stream, "127.0.0.1:21116"));
+
+        let key = hbb_common::sodiumoxide::crypto::secretbox::gen_key();
+        stream.set_key(key);
+        assert!(super::stream_allows_login_token(&stream, "127.0.0.1:21116"));
+
+        assert!(super::ws_endpoint_allows_login_token("wss://id.example.com:4443/ws"));
+        assert!(!super::ws_endpoint_allows_login_token("ws://127.0.0.1:21116/ws"));
     }
 }

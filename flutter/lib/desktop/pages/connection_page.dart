@@ -17,6 +17,7 @@ import 'package:flutter_hbb/models/peer_model.dart';
 import '../../common.dart';
 import '../../common/formatter/id_formatter.dart';
 import '../../common/service_status.dart';
+import '../../common/widgets/login.dart';
 import '../../common/widgets/peer_tab_page.dart';
 import '../../common/widgets/autocomplete.dart';
 import '../../models/platform_model.dart';
@@ -167,15 +168,25 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
   /// The snapshot to show after the status word, none on the public server, whose guide shows
   /// there, nor on a customer's client.
-  Map<String, dynamic>? _shownServices() =>
-      _svcStopped.value || _svcIsUsingPublicServer.value || _isCustomersClient
-          ? null
-          : _services.value;
+  Map<String, dynamic>? _shownServices() {
+    if (_svcStopped.value || _isCustomersClient) return null;
+    final services = _services.value;
+    if (_svcIsUsingPublicServer.value) {
+      final loginError = serviceLoginError(services);
+      if (loginError == null) return null;
+      return {
+        'state': services?['state'],
+        'login_error': loginError,
+      };
+    }
+    return services;
+  }
 
   _buildConnStatusMsg(Map<String, dynamic>? services) {
     widget.onSvcStatusChanged?.call();
     final summary = serviceSummary(services, translate);
     final status = stateGlobal.svcStatus.value;
+    final needsLogin = serviceNeedsLoginAction(services);
     // Followed by the summary, the words are short.
     final word = _svcStopped.value
         ? translate("Service is not running")
@@ -187,12 +198,25 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                 ? translate(summary.isEmpty ? "not_ready_status" : "Not ready")
                 : translate('Ready');
     // One line only with the summary, the tooltip telling the rest; upstream's words wrap.
-    final text = Text(
+    Widget text = Text(
       summary.isEmpty ? word : '$word · $summary',
       maxLines: summary.isEmpty ? null : 1,
       overflow: summary.isEmpty ? null : TextOverflow.ellipsis,
-      style: TextStyle(fontSize: em),
+      style: TextStyle(
+        fontSize: em,
+        decoration: needsLogin ? TextDecoration.underline : null,
+      ),
     );
+    if (needsLogin) {
+      text = MouseRegion(
+        cursor: SystemMouseCursors.click,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: loginDialog,
+          child: text,
+        ),
+      );
+    }
     final details = serviceDetails(services, translate);
     return details.isEmpty ? text : Tooltip(message: details, child: text);
   }

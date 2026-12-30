@@ -257,9 +257,9 @@ pub fn woken() {
     let _ = WAKE.notified().now_or_never();
 }
 
-/// Restarts registration for a new network: the backoff starts over, and what failed on the old
-/// network may work on this one.
-fn repick() {
+/// Restarts registration for a new network or another login: the backoff starts over, and what
+/// failed before, or refused the registration for want of a login, may work now.
+pub(crate) fn repick() {
     FAILED.lock().unwrap().clear();
     FRESH.store(true, Ordering::SeqCst);
     #[cfg(target_os = "android")]
@@ -667,6 +667,15 @@ mod tests {
             id: id.to_owned(),
             relay: String::new(),
         }
+    }
+
+    #[test]
+    fn repicking_forgets_what_failed() {
+        let public = entry("repick-test", "wss://repick.example.com/ws/id");
+        failed(&public);
+        assert!(FAILED.lock().unwrap().contains_key(&public.id));
+        repick();
+        assert!(!FAILED.lock().unwrap().contains_key(&public.id));
     }
 
     fn choose(ends: &[(usize, bool)]) -> Option<usize> {

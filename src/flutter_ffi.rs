@@ -1206,6 +1206,16 @@ pub fn main_get_connect_status() -> String {
         if state > 0 {
             state = 1;
         }
+        #[cfg(target_os = "android")]
+        if let Some(services) = crate::service_status::snapshot()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        {
+            return serde_json::json!({
+                "status_num": state,
+                "services": services,
+            })
+            .to_string();
+        }
         serde_json::json!({ "status_num": state }).to_string()
     }
 }

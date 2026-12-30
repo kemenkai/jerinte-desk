@@ -4,6 +4,34 @@
 
 typedef Translate = String Function(String);
 
+String? serviceLoginError(Map<String, dynamic>? s) {
+  switch (s?['login_error']) {
+    case 'not_logged_in':
+      return 'not_logged_in';
+    case 'invalid_token':
+      return 'invalid_token';
+    case 'verify_unavailable':
+      return 'verify_unavailable';
+  }
+  return null;
+}
+
+bool serviceNeedsLoginAction(Map<String, dynamic>? s) {
+  final err = serviceLoginError(s);
+  return err == 'not_logged_in' || err == 'invalid_token';
+}
+
+String serviceLoginPrompt(Map<String, dynamic>? s, Translate tr) {
+  switch (serviceLoginError(s)) {
+    case 'not_logged_in':
+    case 'invalid_token':
+      return tr('Please log in first');
+    case 'verify_unavailable':
+      return tr('Temporarily unable to verify login');
+  }
+  return '';
+}
+
 /// The status word the snapshot says, 'ready', 'connecting' or 'notReady'; null to go by
 /// `status_num` as upstream does: no snapshot, from a service before it, or the service stopped.
 String? serviceWord(Map<String, dynamic>? s) {
@@ -12,7 +40,7 @@ String? serviceWord(Map<String, dynamic>? s) {
       return 'ready';
     case 'picking':
     case 'connecting':
-      return 'connecting';
+      return serviceLoginError(s) != null ? 'notReady' : 'connecting';
     case 'unanswered':
     case 'waiting':
       return 'notReady';
@@ -22,6 +50,12 @@ String? serviceWord(Map<String, dynamic>? s) {
 
 /// What follows the status word, only what is true now; empty for nothing to say.
 String serviceSummary(Map<String, dynamic>? s, Translate tr) {
+  final loginPrompt = serviceLoginPrompt(s, tr);
+  if (loginPrompt.isNotEmpty &&
+      s?['state'] != 'stopped' &&
+      s?['state'] != 'registered') {
+    return loginPrompt;
+  }
   final id = _map(s?['id']);
   switch (s?['state']) {
     case 'picking':
@@ -55,6 +89,10 @@ String serviceDetails(Map<String, dynamic>? s, Translate tr) {
   final id = _map(s['id']);
   final entry = id?['entry'];
   final lines = <String>[];
+  final loginPrompt = serviceLoginPrompt(s, tr);
+  if (state != 'registered' && loginPrompt.isNotEmpty) {
+    lines.add(loginPrompt);
+  }
   if (entry is String) {
     final label = tr(entry);
     lines.add(

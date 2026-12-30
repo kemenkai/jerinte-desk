@@ -28,6 +28,8 @@ const cn = {
   '{} s': '{} 秒',
   '{} min': '{} 分钟',
   '{} h': '{} 小时',
+  'Please log in first': '请先登录',
+  'Temporarily unable to verify login': '暂时无法核实登录',
 };
 
 String tr(String name) {
@@ -175,5 +177,41 @@ void main() {
     };
     expect(serviceSummary(office, tr), 'office TCP 21116');
     expect(serviceDetails(office, tr).split('\n').first, '入口：office');
+  });
+
+  test('login rejection shows prompt until registered or stopped', () {
+    final notLoggedIn = {
+      'state': 'waiting',
+      'retry_in_s': 5,
+      'id': {'via': 'tcp', 'host': '10.1.2.3', 'port': 21116, 'proxy': null},
+      'login_error': 'not_logged_in',
+    };
+    expect(serviceWord(notLoggedIn), 'notReady');
+    expect(serviceLoginError(notLoggedIn), 'not_logged_in');
+    expect(serviceNeedsLoginAction(notLoggedIn), true);
+    expect(serviceSummary(notLoggedIn, tr), '请先登录');
+    expect(serviceDetails(notLoggedIn, tr), startsWith('请先登录\n'));
+
+    final connectingInvalid = {
+      'state': 'connecting',
+      'login_error': 'invalid_token',
+    };
+    expect(serviceWord(connectingInvalid), 'notReady');
+    expect(serviceNeedsLoginAction(connectingInvalid), true);
+    expect(serviceSummary(connectingInvalid, tr), '请先登录');
+
+    final verifyUnavailable = {
+      'state': 'waiting',
+      'retry_in_s': 10,
+      'login_error': 'verify_unavailable',
+    };
+    expect(serviceWord(verifyUnavailable), 'notReady');
+    expect(serviceNeedsLoginAction(verifyUnavailable), false);
+    expect(serviceSummary(verifyUnavailable, tr), '暂时无法核实登录');
+    expect(serviceDetails(verifyUnavailable, tr), '暂时无法核实登录');
+
+    expect(serviceWord({'state': 'registered'}), 'ready');
+    expect(serviceNeedsLoginAction({'state': 'registered'}), false);
+    expect(serviceSummary({'state': 'stopped', 'login_error': 'not_logged_in'}, tr), '');
   });
 }

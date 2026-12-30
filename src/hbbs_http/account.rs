@@ -327,9 +327,14 @@ impl OidcSession {
                     }
                     if auth_body.r#type == "access_token" {
                         if remember_me {
+                            let prev_token = LocalConfig::get_option("access_token");
                             LocalConfig::set_option(
                                 "access_token".to_owned(),
                                 auth_body.access_token.clone(),
+                            );
+                            crate::service_login::on_local_token_updated(
+                                &prev_token,
+                                &auth_body.access_token,
                             );
                             LocalConfig::set_option(
                                 "user_info".to_owned(),

@@ -965,5 +965,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "启用 Unicode 输入"),
         ("unicode-input-tip", "捕获 KeePassXC 自动输入等工具发送的 Unicode 文本。需要使用输入源 1。"),
         ("Remote terminal access requires an active desktop session", "访问远程终端需要一个活动的桌面会话"),
+        ("Please log in first", "请先登录"),
+        ("Temporarily unable to verify login", "暂时无法核实登录"),
+        ("Connection failed, please login!", "连接失败，请先登录！"),
+        ("Token error, please log out and log back in!", "登录已失效，请退出后重新登录！"),
+        ("The login cannot be checked right now, please try again later", "暂时无法核实登录状态，请稍后再试"),
     ].iter().cloned().collect();
 }

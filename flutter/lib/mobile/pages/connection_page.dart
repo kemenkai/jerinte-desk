@@ -171,22 +171,33 @@ class _ConnectionPageState extends State<ConnectionPage> {
                 const SizedBox(width: 16),
                 AnimatedBuilder(
                   animation: gFFI.serverModel,
-                  builder: (context, _) => Text(
-                    translate(gFFI.serverModel.isStart
-                        ? switch (stateGlobal.svcStatus.value) {
-                            SvcStatus.ready => 'Ready',
-                            SvcStatus.connecting => 'connecting_status',
-                            SvcStatus.notReady => 'not_ready_status',
-                          }
-                        : 'Service is not running'),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: gFFI.serverModel.isStart
-                          ? null
-                          : Theme.of(context).disabledColor,
-                    ),
-                  ),
+                  builder: (context, _) {
+                    final loginPrompt = gFFI.serverModel.isStart &&
+                            gFFI.serverModel.loginError != null
+                        ? serviceLoginPrompt(
+                            {'login_error': gFFI.serverModel.loginError},
+                            translate)
+                        : '';
+                    final statusText = loginPrompt.isNotEmpty
+                        ? loginPrompt
+                        : translate(gFFI.serverModel.isStart
+                            ? switch (stateGlobal.svcStatus.value) {
+                                SvcStatus.ready => 'Ready',
+                                SvcStatus.connecting => 'connecting_status',
+                                SvcStatus.notReady => 'not_ready_status',
+                              }
+                            : 'Service is not running');
+                    return Text(
+                      statusText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: gFFI.serverModel.isStart
+                            ? null
+                            : Theme.of(context).disabledColor,
+                      ),
+                    );
+                  },
                 ),
               ],
             ),
